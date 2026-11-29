@@ -160,28 +160,37 @@ export function formatDispatchSlots(available: number): string {
 	return `Dispatch slots: ${available}/${MAX_CONCURRENT_SUBAGENTS} free.`;
 }
 
+/** Concrete dispatch triggers per role, listed only for enabled roles. */
+const TYPICAL_WORK: Readonly<Record<string, string>> = {
+	researcher: "mapping unfamiliar code, finding callers or usages, reading several files, documentation or web lookups.",
+	worker: "a fix with a known location, a feature slice with acceptance criteria, tests, docs, mechanical refactors, running and fixing checks.",
+};
+
 function delegationBody(agents: AgentConfig[]): string {
 	const catalog = agents.length > 0 ? agents.map(formatCatalogEntry).join("\n") : "- (none enabled)";
-	const routing = [
-		"Main judges difficulty and owns the plan, integration, review, final checks, and release. Honor the user's scope and requests to work in main. Review-only requests authorize investigation. Implement when authorized.",
-		"Delegate simple, bounded work by default. Keep design decisions, tightly coupled work, and tasks with costly handoffs in main. Call delegation tools directly, outside `codemode`.",
+	const when = [
+		"Dispatch by default: any step you can describe as an outcome with clear evidence or acceptance criteria goes to a subagent. Doing it yourself spends the main model's budget.",
+		...agents.flatMap((agent) => TYPICAL_WORK[agent.name] ? [`Typical ${agent.name} work: ${TYPICAL_WORK[agent.name]}`] : []),
+		"Stay in main only for a direct answer, a change of one or two tool calls, a design decision the user must weigh in on, or when the user asks you to work in main. Questions and review-only requests authorize research, not edits.",
 	];
 	const dispatch = [
 		`Use \`subagent({ agent, task })\` for one phase. Batch independent phases in one \`subagent({ tasks })\` call within free slots (${MAX_CONCURRENT_SUBAGENTS} maximum). Sequence dependencies. Give each writer disjoint files and keep a change with its tests. Leave leased work to its owner.`,
-		"Start each brief with the outcome and established facts. For research, give the question, sources, and evidence needed. For implementation, give owned paths, acceptance criteria, exact checks, and when to return for replanning.",
-		"Omit `wait` in TUI/RPC and continue disjoint work or end the turn. Results wake main after integration. Use `wait: true` when the result is needed and no disjoint work remains. Avoid polling. Print/JSON waits by default.",
+		"Children see none of this conversation. Start each brief with the outcome and established facts. For research, give the question, sources, and evidence needed. For implementation, give owned paths, acceptance criteria, exact checks, and when to return for replanning.",
+		"Omit `wait` in TUI/RPC and continue disjoint work or end the turn. Results wake main after integration. Use `wait: true` when the result is needed and no disjoint work remains. Avoid polling. Call delegation tools directly, outside `codemode`.",
 	];
 	const review = [
-		"Review the integrated diff, callers, acceptance criteria, and check evidence. Reuse checks that cover the current code and retrieve linked results when needed.",
+		"Main owns the plan, review, final checks, and the answer. Review the integrated diff, callers, acceptance criteria, and check evidence. Reuse checks that cover the current code.",
 		"Use `subagent_message` to steer a running child or give a completed run a focused correction. Inspect failures and interruptions with `subagent_status` before re-briefing or taking over. Address only failed launches in a partial batch.",
-		"For an authorized push, delegate a read-only audit of the diff for unused code, files, exports, and dependencies. Audit in main if delegation is unavailable. Remove confirmed dead code and run project checks before committing and pushing.",
+		"For an authorized push, delegate a read-only audit of the diff for unused code, files, exports, and dependencies; audit in main if delegation is unavailable. Remove confirmed dead code and run project checks before committing and pushing.",
 	];
 
 	return `## Subagent orchestration
 
-### Choose scope and role
+### Roles
 ${catalog}
-${bullets(routing)}
+
+### When to dispatch
+${bullets(when)}
 
 ### Dispatch
 ${bullets(dispatch)}

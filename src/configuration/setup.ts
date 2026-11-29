@@ -1,20 +1,57 @@
-/** Independent model and thinking preferences for each built-in role. */
+/** /subagents-setup: a plain menu for each role's model and thinking level. */
 
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	BUILTIN_AGENT_NAMES, DEFAULT_AGENT_SETTINGS, DEFAULT_THINKING_LEVEL, errorMessage, getConfigPath,
-	initializeConfig, loadConfig, updateConfig, type ThinkingLevel,
+	initializeConfig, loadConfig, updateConfig, type AgentName, type SubagentsConfig, type ThinkingLevel,
 } from "./config.ts";
 import {
 	CURRENT_MAIN_MODEL, availableModelsInScope, buildModelPickerItems, currentModelRef,
 	findModelByRef, resolveThinkingLevel, supportedThinkingLevels,
 } from "./models.ts";
-import { promptSelectOne, promptSettings, type SetupItem, type SettingKey } from "./ui.ts";
+import { promptSelectOne } from "./ui.ts";
 
 const THINKING_HINTS: Record<ThinkingLevel, string> = {
-	off: "No reasoning tokens", minimal: "Minimal reasoning", low: "Light reasoning",
-	medium: "Balanced reasoning", high: "Deep reasoning", xhigh: "Extra-deep reasoning", max: "Strongest reasoning",
+	off: "no reasoning tokens", minimal: "minimal reasoning", low: "light reasoning",
+	medium: "balanced reasoning", high: "deep reasoning", xhigh: "extra-deep reasoning", max: "strongest reasoning",
 };
+const ROLE_TITLES: Record<AgentName, string> = { researcher: "Researcher", worker: "Worker" };
+const RESET_LABEL = "Reset both roles to Follow main · medium";
+const DONE_LABEL = "Done";
+
+type MenuAction = { kind: "model" | "thinking"; role: AgentName } | { kind: "reset" } | { kind: "done" };
+
+/** Each role's effective model: its pinned model, or main when it follows main. */
+function roleModel(ctx: ExtensionContext, models: readonly Model<Api>[], config: SubagentsConfig, role: AgentName) {
+	const ref = config[role].model;
+	return ref ? findModelByRef(models, ref) : ctx.model;
+}
+
+function menuEntries(ctx: ExtensionContext, models: readonly Model<Api>[], config: SubagentsConfig): Array<{ label: string; action: MenuAction }> {
+	const mainRef = currentModelRef(ctx);
+	const entries: Array<{ label: string; action: MenuAction }> = [];
+	for (const role of BUILTIN_AGENT_NAMES) {
+		const { model: ref, thinking } = config[role];
+		const model = roleModel(ctx, models, config, role);
+		const unavailable = !!ref && !model;
+		const effective = unavailable ? thinking : resolveThinkingLevel(model, thinking);
+		const title = ROLE_TITLES[role];
+		entries.push(
+			{
+				label: (title + " model").padEnd(20) + (ref ?? "Follow main" + (mainRef ? " (" + mainRef + ")" : ""))
+					+ (unavailable ? "  [unavailable]" : ""),
+				action: { kind: "model", role },
+			},
+			{
+				label: (title + " thinking").padEnd(20) + effective + (effective !== thinking ? " (" + thinking + " saved)" : ""),
+				action: { kind: "thinking", role },
+			},
+		);
+	}
+	entries.push({ label: RESET_LABEL, action: { kind: "reset" } }, { label: DONE_LABEL, action: { kind: "done" } });
+	return entries;
+}
 
 export async function runSetup(ctx: ExtensionContext, configPath: string = getConfigPath()): Promise<void> {
 	if (ctx.mode !== "tui") {
@@ -24,68 +61,45 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 	try {
 		// Setup is the explicit recovery path for a file startup kept untouched.
 		await ensureDefaultConfig(ctx, configPath, { repair: true });
-		let focus: SettingKey = "researcher.model";
-		let status = "Changes save immediately";
 		while (true) {
 			const config = await loadConfig(configPath);
 			const models = availableModelsInScope(ctx);
-			const choice = await promptSettings(ctx, {
-				main: currentModelRef(ctx) ?? "Pi default",
-				roles: BUILTIN_AGENT_NAMES.map((role) => {
-					const settings = config[role];
-					const selected = findModelByRef(models, settings.model);
-					const unavailable = !!settings.model && !selected;
-					const effective = resolveThinkingLevel(selected ?? ctx.model, settings.thinking);
-					return {
-						role, model: settings.model ?? "Follow main",
-						thinking: unavailable ? settings.thinking : effective + (effective !== settings.thinking ? " (" + settings.thinking + " requested)" : ""),
-						unavailable,
-					};
-				}),
-				status, focus,
-			});
-			if (!choice) return;
-			focus = choice;
-			const role = BUILTIN_AGENT_NAMES.find((name) => choice.startsWith(name + "."))!;
-			const title = role === "researcher" ? "Researcher" : "Worker";
+			const entries = menuEntries(ctx, models, config);
+			const choice = await ctx.ui.select("Subagents · models & thinking", entries.map((entry) => entry.label));
+			const action = entries.find((entry) => entry.label === choice)?.action;
+			if (!action || action.kind === "done") return;
+			if (action.kind === "reset") {
+				await updateConfig(configPath, (next) => {
+					for (const role of BUILTIN_AGENT_NAMES) next[role] = { ...DEFAULT_AGENT_SETTINGS };
+				});
+				continue;
+			}
+			const { role } = action;
+			const title = ROLE_TITLES[role];
 			const settings = config[role];
-			const selected = findModelByRef(models, settings.model);
-			const model = settings.model ? selected : ctx.model;
-			const effective = resolveThinkingLevel(model, settings.thinking);
-			if (choice === role + ".model") {
-				const hint = settings.model && !selected ? "Saved model unavailable. Choose an available model to resume this role."
-					: "Models available in this session";
+			if (action.kind === "model") {
+				const unavailable = !!settings.model && !findModelByRef(models, settings.model);
+				const hint = unavailable ? `Saved model ${settings.model} is unavailable; choose another to resume ${title}.`
+					: "Follow main uses whatever model the main window runs.";
 				const picked = await promptSelectOne(ctx, title + " model", hint,
-					buildModelPickerItems({ models, configuredRef: settings.model, mainRef: currentModelRef(ctx) }),
-					settings.model ?? CURRENT_MAIN_MODEL);
+					buildModelPickerItems({ models, configuredRef: settings.model, mainRef: currentModelRef(ctx) }));
 				if (picked === undefined) continue;
 				await updateConfig(configPath, (next) => {
 					if (picked === CURRENT_MAIN_MODEL) delete next[role].model;
 					else next[role].model = picked;
 				});
-				status = title + " model saved";
-			} else if (choice === role + ".thinking") {
-				const levels = supportedThinkingLevels(model);
-				if (!levels.length) {
-					ctx.ui.notify("Choose a model before changing thinking; its supported levels are not available yet.", "info");
-					continue;
-				}
-				const items: SetupItem[] = levels.map((level) => ({
-					value: level, label: level + (level === DEFAULT_THINKING_LEVEL ? " (default)" : ""),
-					description: THINKING_HINTS[level], saved: level === settings.thinking,
-				}));
-				if (!levels.includes(settings.thinking)) items.push({
-					value: settings.thinking, label: settings.thinking + " (runs as " + effective + ")",
-					description: "Saved preference; the current model clamps it.", saved: true,
-				});
-				const picked = await promptSelectOne(ctx, title + " thinking", "Reasoning effort for the selected model", items, settings.thinking);
-				if (picked === undefined) continue;
-				await updateConfig(configPath, (next) => { next[role].thinking = picked as ThinkingLevel; });
-				status = title + " thinking saved";
-			} else if (choice === role + ".reset") {
-				await updateConfig(configPath, (next) => { next[role] = { ...DEFAULT_AGENT_SETTINGS }; });
-				status = title + " defaults restored";
+				continue;
 			}
+			const levels = supportedThinkingLevels(roleModel(ctx, models, config, role));
+			if (!levels.length) {
+				ctx.ui.notify(`Choose an available ${title} model first; its thinking levels are not known yet.`, "info");
+				continue;
+			}
+			const options = levels.map((level) => level + " — " + THINKING_HINTS[level]
+				+ (level === DEFAULT_THINKING_LEVEL ? " (default)" : "") + (level === settings.thinking ? " ✓" : ""));
+			const picked = await ctx.ui.select(title + " thinking", options);
+			const level = picked === undefined ? undefined : levels[options.indexOf(picked)];
+			if (level) await updateConfig(configPath, (next) => { next[role].thinking = level; });
 		}
 	} catch (error) {
 		ctx.ui.notify("pi-subagents setup failed: " + errorMessage(error), "error");

@@ -71,28 +71,22 @@ describe("setup model catalog", () => {
 		assert.deepEqual(resolveAgentModelRoute({ selectedRef: "azure-openai-responses/gpt-5.4", mainRef: "azure/gpt-5.4", availableRefs: ["azure/gpt-5.4"] }),
 			{ primaryRef: undefined, unavailableSelectedRef: "azure-openai-responses/gpt-5.4" });
 	});
-	it("uses friendly names and providers, disambiguates duplicate names, and retains exact references", () => {
+	it("lists Follow main first, then saved and main models, labelled by exact reference", () => {
 		const entries = [
-			{ ...model("team-proxy", "deployment-a"), name: "Friendly Model", input: ["text", "image"] as ("text" | "image")[] },
+			{ ...model("team-proxy", "deployment-a"), name: "Friendly Model" },
 			{ ...model("team-proxy", "deployment-b"), name: "Friendly Model" },
-			{ ...model("other-provider", "deployment-a"), name: "Friendly Model" },
+			{ ...model("other-provider", "deployment-a"), name: "deployment-a" },
 		];
 		const items = buildModelPickerItems({ models: [...entries, entries[0]!], configuredRef: "team-proxy/deployment-b", mainRef: "team-proxy/deployment-a" });
 		assert.equal(items.length, 4, "exact duplicates are removed");
 		assert.equal(items[0]?.value, CURRENT_MAIN_MODEL);
 		assert.equal(items[0]?.saved, false);
-		assert.match(items[0]?.description ?? "", /including future changes.*team-proxy\/deployment-a/u);
-		assert.equal(items[1]?.value, "team-proxy/deployment-b", "saved model sorts first after dynamic choice");
+		assert.equal(items[0]?.label, "Follow main (now team-proxy/deployment-a)");
+		assert.deepEqual(items.slice(1).map((item) => item.value), ["team-proxy/deployment-b", "team-proxy/deployment-a", "other-provider/deployment-a"]);
 		assert.equal(items[1]?.saved, true);
-		assert.equal(new Set(items.map((item) => item.label)).size, items.length);
-		for (const entry of entries) {
-			const item = items.find((item) => item.value === entry.provider + "/" + entry.id)!;
-			assert.ok(item.label.includes(entry.name));
-			assert.ok(item.label.includes(entry.provider));
-			assert.ok(item.description?.includes(item.value));
-			assert.match(item.description ?? "", /Pins this role/u);
-		}
-		assert.match(items.find((item) => item.value === "team-proxy/deployment-a")?.description ?? "", /vision.*thinking:/u);
+		assert.equal(items[1]?.label, "team-proxy/deployment-b · Friendly Model");
+		assert.equal(items[2]?.label, "team-proxy/deployment-a · Friendly Model · main");
+		assert.equal(items[3]?.label, "other-provider/deployment-a", "a name equal to the id is not repeated");
 		const dynamic = buildModelPickerItems({ models: entries, mainRef: "team-proxy/deployment-a" });
 		assert.equal(dynamic[0]?.saved, true);
 		assert.ok(dynamic.slice(1).every((item) => item.saved === false));

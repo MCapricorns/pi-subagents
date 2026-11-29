@@ -43,15 +43,20 @@ describe("renderSections", () => {
 	it("renders the orchestration, parallel concurrency, non-duplication, and background-wait contract within budget", () => {
 		const roles = loadBuiltinAgents();
 		const directive = renderSections(roles);
-		assert.ok(directive.length < 2_100, `directive is ${directive.length} characters`);
+		assert.ok(directive.length < 2_900, `directive is ${directive.length} characters`);
 		for (const role of roles) {
 			assert.equal(directive.split(role.description).length - 1, 1);
 			assert.ok(!directive.includes(role.systemPrompt));
 		}
-		assert.match(directive, /Main judges difficulty and owns the plan, integration, review, final checks, and release/u);
+		assert.match(directive, /Dispatch by default: any step you can describe as an outcome/u);
+		assert.match(directive, /Typical researcher work:.*Typical worker work:/su);
+		assert.match(directive, /Stay in main only for a direct answer, a change of one or two tool calls/u);
+		assert.match(directive, /Questions and review-only requests authorize research, not edits/u);
+		assert.match(directive, /Main owns the plan, review, final checks, and the answer/u);
 		assert.match(directive, /Call delegation tools directly, outside `codemode`/u);
 		assert.match(directive, /Batch independent phases in one `subagent\(\{ tasks \}\)` call within free slots \(5 maximum\)\. Sequence dependencies/u);
 		assert.match(directive, /disjoint files.*Leave leased work to its owner/u);
+		assert.match(directive, /Children see none of this conversation/u);
 		assert.match(directive, /For research, give the question, sources, and evidence needed.*For implementation, give owned paths/u);
 		assert.match(directive, /Omit `wait` in TUI\/RPC.*Use `wait: true` when the result is needed and no disjoint work remains/u);
 		assert.match(directive, /Review the integrated diff, callers, acceptance criteria, and check evidence/u);

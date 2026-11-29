@@ -1,5 +1,17 @@
 # Changelog
 
+## 7.0.9
+
+- Make delegation the default. Main's contract now lists concrete researcher and
+  worker triggers and the few cases that stay in main, and the `subagent` tool
+  appears in Pi's tools section with a usage guideline. Previously the tool had no
+  prompt snippet and main rarely dispatched.
+- Replace the setup panel with a plain menu: Pi's native selector for the
+  role rows and thinking levels, and an inline searchable list for models.
+  Reset now restores both roles at once.
+- Redesign the README with a new tagline, npm download and CI badges, and a
+  shorter guide.
+
 ## 7.0.8
 
 - Shorten the main, Researcher, and Worker prompts. Keep phase ownership,

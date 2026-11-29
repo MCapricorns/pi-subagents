@@ -2,8 +2,8 @@
  * Model routing, capability-aware thinking, and setup-picker helpers.
  *
  * A configured worker never escalates to the main model automatically.
- * Setup lists only currently
- * available models and derives thinking choices from Pi's model metadata.
+ * Setup lists only currently available models and derives thinking choices
+ * from Pi's model metadata.
  */
 
 import {
@@ -22,14 +22,10 @@ export const CURRENT_MAIN_MODEL = "__current_main_model__";
 interface ModelPickerItem {
 	value: string;
 	label: string;
-	description?: string;
 	saved?: boolean;
 }
 
-type ModelListEntry = Pick<
-	Model<Api>,
-	"provider" | "id" | "name" | "input" | "reasoning" | "thinkingLevelMap"
->;
+type ModelListEntry = Pick<Model<Api>, "provider" | "id" | "name">;
 
 export interface ResolvedAgentModelRoute {
 	/** Effective first candidate. Undefined means let Pi use its normal default. */
@@ -112,58 +108,33 @@ export function resolveThinkingLevel(
 	return model ? (clampThinkingLevel(model, preferred) as ThinkingLevel) : preferred;
 }
 
-function modelCapabilities(model: ModelListEntry): string {
-	const input = model.input.includes("image") ? "vision" : "text-only";
-	const thinking = getSupportedThinkingLevels(model as Model<Api>).join("/");
-	return `${input} · thinking: ${thinking}`;
-}
-
-/** Build one searchable list for agent model selection. Only models Pi
- * currently reports as available are supplied by setup. */
+/** Build the model list for setup: Follow main first, then the saved model,
+ * the current main model, and the remaining available models by reference. */
 export function buildModelPickerItems(options: {
 	models: readonly ModelListEntry[];
 	configuredRef?: string;
 	mainRef?: string;
 }): ModelPickerItem[] {
 	const mainRef = cleanModelRef(options.mainRef);
+	const configuredRef = cleanModelRef(options.configuredRef);
 	const byRef = new Map<string, ModelListEntry>();
 	for (const model of options.models) {
 		const ref = modelRef(model);
 		if (!byRef.has(ref)) byRef.set(ref, model);
 	}
-	const nameCounts = new Map<string, number>();
-	for (const model of byRef.values()) {
-		const key = `${model.provider}\0${model.name.trim() || model.id}`;
-		nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
-	}
-	const configuredRef = cleanModelRef(options.configuredRef);
+	const rank = (ref: string) => ref === configuredRef ? 0 : ref === mainRef ? 1 : 2;
+	const refs = [...byRef.keys()].sort((left, right) => rank(left) - rank(right) || left.localeCompare(right));
 
-	const refs = [...byRef.keys()]
-		.sort((left, right) => {
-			const leftRank = left === configuredRef ? 0 : left === mainRef ? 1 : 2;
-			const rightRank = right === configuredRef ? 0 : right === mainRef ? 1 : 2;
-			return leftRank - rightRank || left.localeCompare(right);
-		});
-
-	const dynamic: ModelPickerItem = {
+	const items: ModelPickerItem[] = [{
 		value: CURRENT_MAIN_MODEL,
-		label: "Follow main (dynamic)",
-		description: "Uses the main window's model, including future changes. Now: " + (mainRef ?? "Pi default") + ". No model is pinned.",
+		label: "Follow main" + (mainRef ? " (now " + mainRef + ")" : ""),
 		saved: !configuredRef,
-	};
-	const items: ModelPickerItem[] = [dynamic];
+	}];
 	for (const ref of refs) {
 		const model = byRef.get(ref)!;
-		const tags = [ref === configuredRef ? "configured" : "", ref === mainRef ? "current main" : ""]
-			.filter(Boolean);
-		const name = model.name.trim() || model.id;
-		const duplicateName = (nameCounts.get(`${model.provider}\0${name}`) ?? 0) > 1;
-		items.push({
-			value: ref,
-			label: name + " · " + model.provider + (duplicateName ? " (" + model.id + ")" : ""),
-			description: ["Reference: " + ref, "Pins this role; failures return to main without changing models.", modelCapabilities(model), ...tags].join(" · "),
-			saved: ref === configuredRef,
-		});
+		const name = model.name.trim();
+		const tags = [name && name !== model.id ? name : "", ref === mainRef ? "main" : ""].filter(Boolean);
+		items.push({ value: ref, label: ref + (tags.length ? " · " + tags.join(" · ") : ""), saved: ref === configuredRef });
 	}
 	return items;
 }

@@ -67,8 +67,11 @@ it("resets old settings and installs live orchestration without changing the sta
 	const event = { systemPrompt: "base prompt", systemPromptOptions: { sections } };
 	assert.equal(await before(event, ctx), undefined, "section updates must not replace Pi's cached prompt");
 	const stable = sections[DELEGATION_SECTION];
-	assert.match(stable!, /Main judges difficulty/u);
-	assert.match(stable!, /Delegate simple, bounded work by default/u);
+	assert.match(stable!, /Dispatch by default/u);
+	assert.match(stable!, /Main owns the plan, review, final checks, and the answer/u);
+	const subagentTool = tools.get("subagent");
+	assert.match(subagentTool.promptSnippet, /researcher.*worker/u, "the tool is listed in Pi's tools section");
+	assert.match(subagentTool.promptGuidelines.join("\n"), /Use subagent by default/u);
 	assert.match(sections[ORCHESTRATION_SECTION]!, /researcher: fixture\/main \(follows main\)/u);
 	await updateConfig(configPath, (config) => { config.worker = { model: "fixture/worker", thinking: "low" }; });
 	await before(event, ctx);

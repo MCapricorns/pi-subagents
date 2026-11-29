@@ -167,6 +167,10 @@ export function registerSubagentTool(
 		name: "subagent",
 		label: "Subagent",
 		description: `Dispatch one bounded phase with agent and task, or batch independent phases with tasks (${MAX_CONCURRENT_SUBAGENTS} active slots total). Researcher retrieves evidence and worker implements and verifies. Assign disjoint write scopes and reuse results from owned phases. Background runs deliver automatically after integration. Main reviews the evidence and owns acceptance.`,
+		promptSnippet: "Hand research (researcher) or bounded implementation (worker) to background subagents running on their own models",
+		promptGuidelines: [
+			`Use subagent by default for self-contained research and implementation steps; batch independent steps in one subagent({ tasks }) call (up to ${MAX_CONCURRENT_SUBAGENTS}).`,
+		],
 		// Admission and lease reservation finish synchronously before child startup.
 		// Awaited runs must not block unrelated dispatch calls.
 		exposure: "model-only",
