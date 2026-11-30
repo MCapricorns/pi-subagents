@@ -11,6 +11,7 @@ import type { JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { BUILTIN_READ_ONLY_TOOL_NAMES, SUBAGENT_TOOL_NAMES, type AgentConfig } from "../delegation/agents.ts";
 import type { ThinkingLevel } from "../configuration/config.ts";
 import { createOwnedTempDir } from "../isolation/temp-hygiene.ts";
+import { RESEARCHER_GIT_TOOL_NAME } from "./git-read.ts";
 import { terminateProcessTree } from "./process-tree.ts";
 import { asPlainTextPrompt, emptyUsage, type RunControl, type AttemptControl, type RunResult, type SteeringReceipt, type SubagentLiveEvent } from "./run-control.ts";
 
@@ -27,6 +28,7 @@ const MAX_FAILED_TOOLS = 50;
 const MAX_STDOUT_LINE_CHARS = 16 * 1024 * 1024;
 export const CHILD_STDERR_MAX_CHARS = 32_000;
 const HIDDEN_CONSOLE_PATH = fileURLToPath(new URL("./hidden-console.cjs", import.meta.url));
+const RESEARCHER_GIT_EXTENSION_PATH = fileURLToPath(new URL("./researcher-git-extension.ts", import.meta.url));
 
 /** Preload before Node starts Pi; descendants inherit the same console policy. */
 function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -175,6 +177,8 @@ interface ChildLaunchOptions {
 	resumeExistingSession?: boolean;
 	/** Appended system prompt file, when the role carries one. */
 	promptPath?: string;
+	/** Extra extensions to load in the child (such as researcher's read-only Git tool). */
+	extraExtensions?: readonly string[];
 	/** Activate researcher's approved indirect tools after they register. */
 	toolActivationPath?: string;
 }
@@ -207,6 +211,7 @@ export function buildChildLaunchArgs(options: ChildLaunchOptions): string[] {
 	args.push("--exclude-tools", excludedTools.join(","));
 	// Compiled Pi runtimes may ignore NODE_OPTIONS; install before tools run too.
 	if (process.platform === "win32") args.push("--extension", HIDDEN_CONSOLE_PATH);
+	for (const extensionPath of options.extraExtensions ?? []) args.push("--extension", extensionPath);
 	if (options.toolActivationPath) args.push("--extension", options.toolActivationPath);
 	if (options.promptPath) args.push("--append-system-prompt", options.promptPath);
 	return args;
@@ -245,13 +250,17 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 			return { ...result, exitCode: 1, stopReason: "aborted", errorMessage: control?.getStopMessage() ?? "Subagent was aborted" };
 		}
 		const activateResearcherTools = agent.name === "researcher" && !!agent.tools?.length;
+		const launchTools = activateResearcherTools && !agent.tools!.includes(RESEARCHER_GIT_TOOL_NAME)
+			? [...agent.tools!, RESEARCHER_GIT_TOOL_NAME]
+			: agent.tools;
+		const launchAgent = launchTools === agent.tools ? agent : { ...agent, tools: launchTools };
 		if (agent.systemPrompt.trim() || activateResearcherTools) promptFile = await writePromptToTempFile(options.scratchRoot, agent.name, agent.systemPrompt);
 		let toolActivationPath: string | undefined;
 		if (activateResearcherTools && promptFile) {
 			toolActivationPath = join(promptFile.dir, "activate-researcher-tools.mjs");
 			await writeFile(toolActivationPath, `
 export default function (pi) {
- const approved = new Set(${JSON.stringify(agent.tools)});
+ const approved = new Set(${JSON.stringify(launchTools)});
  const builtins = new Set(${JSON.stringify(BUILTIN_READ_ONLY_TOOL_NAMES)});
  const activate = () => {
   const active = new Set(pi.getActiveTools());
@@ -286,9 +295,10 @@ export default function (pi) {
 			? findSessionFile(options.sessionDir, options.sessionId) : undefined;
 		if (sessionFile) await prepareSessionCwd(sessionFile, options.sessionId!, executionCwd);
 		const args = buildChildLaunchArgs({
-			agent, thinkingLevel: options.thinkingLevel,
+			agent: launchAgent, thinkingLevel: options.thinkingLevel,
 			sessionDir: options.sessionDir, sessionId: options.sessionId,
 			resumeExistingSession: sessionFile !== undefined,
+			extraExtensions: activateResearcherTools ? [RESEARCHER_GIT_EXTENSION_PATH] : undefined,
 			promptPath: promptFile?.filePath, toolActivationPath,
 		});
 		const invocation = getPiInvocation(args);

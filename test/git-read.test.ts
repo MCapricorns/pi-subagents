@@ -1,0 +1,146 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import {
+	buildReadOnlyGitArgs,
+	formatGitReadOutput,
+	runReadOnlyGit,
+} from "../src/execution/git-read.ts";
+
+function git(cwd: string, ...args: string[]): string {
+	return execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+}
+
+describe("buildReadOnlyGitArgs", () => {
+	it("hardens allowed read-only inspection queries", () => {
+		const diffArgs = buildReadOnlyGitArgs(["diff", "HEAD^1..HEAD"]);
+		assert.ok(diffArgs.includes("--no-pager"));
+		assert.ok(diffArgs.includes("--no-optional-locks"));
+		assert.ok(diffArgs.includes("diff.external="));
+		assert.ok(diffArgs.includes("core.fsmonitor=false"));
+		const diffIndex = diffArgs.indexOf("diff");
+		assert.deepEqual(diffArgs.slice(diffIndex), ["diff", "--no-ext-diff", "--no-textconv", "HEAD^1..HEAD"]);
+
+		const stashShow = buildReadOnlyGitArgs(["stash", "show", "-p", "stash@{0}"]);
+		const stashIndex = stashShow.indexOf("stash");
+		assert.deepEqual(stashShow.slice(stashIndex), ["stash", "show", "--no-ext-diff", "--no-textconv", "-p", "stash@{0}"]);
+
+		for (const valid of [
+			["status", "--short"],
+			["log", "-n", "10", "--oneline"],
+			["show", "HEAD^1:README.md"],
+			["blame", "-L", "1,10", "index.ts"],
+			["rev-parse", "--abbrev-ref", "HEAD"],
+			["ls-files"],
+			["grep", "-n", "researcher"],
+			["branch"],
+			["branch", "--show-current"],
+			["branch", "-a", "--contains", "HEAD"],
+			["branch", "--list", "feat/*"],
+			["tag"],
+			["tag", "-l", "v7.*"],
+			["tag", "--sort=-creatordate", "--list"],
+			["stash", "list"],
+			["worktree", "list"],
+			["reflog", "show", "-n", "5"],
+			["remote", "-v"],
+			["notes", "list"],
+			["submodule", "status"],
+			["diff", "--", "--output"],
+		]) {
+			assert.doesNotThrow(() => buildReadOnlyGitArgs(valid), JSON.stringify(valid));
+		}
+	});
+
+	it("rejects global flags, write subcommands, external helpers, and mutating sub-modes", () => {
+		for (const blocked of [
+			[],
+			["bad\0arg"],
+			["-c", "diff.external=sh", "diff"],
+			["-C", "..", "status"],
+			["--git-dir=.git", "status"],
+			["commit", "-m", "x"],
+			["reset", "--hard"],
+			["checkout", "."],
+			["switch", "main"],
+			["restore", "."],
+			["add", "."],
+			["push"],
+			["pull"],
+			["fetch"],
+			["clean", "-fd"],
+			["config", "user.name", "evil"],
+			["diff", "--output=/tmp/out.patch"],
+			["diff", "--output", "/tmp/out.patch"],
+			["diff", "--ext-diff"],
+			["log", "--textconv"],
+			["show", "--exec=sh"],
+			["grep", "-O", "vim", "foo"],
+			["grep", "-nO", "vim", "foo"],
+			["grep", "--open-files-in-pager=sh", "foo"],
+			["branch", "new-branch"],
+			["branch", "-D", "main"],
+			["branch", "--", "new-branch"],
+			["tag", "v9.9.9"],
+			["tag", "-d", "v1.0.0"],
+			["tag", "-v", "v1.0.0"],
+			["stash"],
+			["stash", "pop"],
+			["worktree", "add", "../wt"],
+			["worktree", "prune"],
+			["reflog", "expire"],
+			["remote", "add", "origin", "https://example.invalid/repo.git"],
+			["notes", "add", "-m", "hi"],
+			["submodule", "update", "--init"],
+		]) {
+			assert.throws(() => buildReadOnlyGitArgs(blocked), Error, `Expected rejection for ${JSON.stringify(blocked)}`);
+		}
+	});
+});
+
+describe("formatGitReadOutput", () => {
+	it("normalizes empty output and truncates oversized diffs cleanly", () => {
+		assert.equal(formatGitReadOutput("   \n"), "(no output)");
+		assert.equal(formatGitReadOutput("ok\n"), "ok\n");
+		const manyLines = Array.from({ length: 2_500 }, (_, i) => `line ${i}`).join("\n");
+		const truncatedLines = formatGitReadOutput(manyLines);
+		assert.match(truncatedLines, /\[Output truncated to 2000 of 2500 lines/u);
+		const wide = "x".repeat(60 * 1024);
+		const truncatedBytes = formatGitReadOutput(wide);
+		assert.match(truncatedBytes, /\[Output truncated to 51200 bytes/u);
+	});
+});
+
+describe("runReadOnlyGit", () => {
+	it("executes git diff HEAD^1..HEAD against a real repository and rejects aborted signals", async () => {
+		const repo = await mkdtemp(join(tmpdir(), "pi-subagents-git-read-"));
+		try {
+			git(repo, "init");
+			git(repo, "config", "user.name", "Test User");
+			git(repo, "config", "user.email", "test@example.invalid");
+			await writeFile(join(repo, "file.txt"), "first\n", "utf8");
+			git(repo, "add", "file.txt");
+			git(repo, "commit", "-m", "initial");
+			await writeFile(join(repo, "file.txt"), "second\n", "utf8");
+			git(repo, "add", "file.txt");
+			git(repo, "commit", "-m", "second");
+
+			const diff = await runReadOnlyGit({ args: ["diff", "HEAD^1..HEAD"], cwd: repo });
+			assert.match(diff, /-first/u);
+			assert.match(diff, /\+second/u);
+
+			const status = await runReadOnlyGit({ args: ["status", "--short"], cwd: repo });
+			assert.equal(status, "(no output)");
+
+			await assert.rejects(
+				runReadOnlyGit({ args: ["status"], cwd: repo, signal: AbortSignal.abort() }),
+				/Command aborted/u,
+			);
+		} finally {
+			await rm(repo, { recursive: true, force: true });
+		}
+	});
+});

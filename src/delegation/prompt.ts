@@ -161,7 +161,7 @@ export function formatDispatchSlots(available: number): string {
 
 /** Concrete dispatch triggers per role, listed only for enabled roles. */
 const TYPICAL_WORK: Readonly<Record<string, string>> = {
-	researcher: "mapping unfamiliar code, tracing callers or usages, reading multiple files, docs or web lookups.",
+	researcher: "mapping unfamiliar code, auditing diffs, tracing callers or usages, reading multiple files, docs or web lookups.",
 	worker: "bounded fixes, feature slices with acceptance criteria, tests, docs, mechanical refactors, running and fixing checks.",
 };
 

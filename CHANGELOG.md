@@ -1,5 +1,15 @@
 # Changelog
 
+## 7.0.11
+
+- Add a strictly read-only `git_read` tool for `researcher` subagents so they
+  can inspect diffs (`git diff HEAD^1..HEAD`), commits, history, status, blame,
+  and refs in a shell-free environment without exposing write commands, file
+  `--output` flags, or external diff/textconv hooks.
+- Update `researcher` catalog/prompt metadata and `README.md` to reflect
+  read-only Git inspection support, and add unit plus native Pi CLI
+  integration coverage for `git_read`.
+
 ## 7.0.10
 
 - Move subagent runtime storage from `~/.pi/agent/ferris-pi-subagents/` into a

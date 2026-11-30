@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { copyFile, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -203,6 +204,8 @@ export default function (pi) {
      }
      assert.ok(declared.has("read") && declared.has("mcp__visible__search"), "Parent active tools must survive");
      assert.ok(!declared.has("inactive_direct") && !declared.has("mcp__inactive__direct") && !declared.has("subagent"));
+     if (researcher) assert.ok(declared.has("git_read"), "Researcher must receive the read-only git_read tool");
+     else assert.ok(!declared.has("git_read"), "Worker must not receive researcher-only git_read");
      if (researcher) assert.ok(!declared.has("fixture_changed"), "Child tool metadata must still prove read-only access");
      let content;
      if (current === 1 && startup) {
@@ -286,4 +289,111 @@ export default function (pi) {
 			}
 		});
 	}
+
+	it("lets researcher inspect git diff HEAD^1..HEAD via git_read while blocking mutations", { timeout: 30_000 }, async () => {
+		const root = await mkdtemp(join(tmpdir(), "pi-subagents-native-git-"));
+		const agentDir = join(root, "agent");
+		const repo = join(root, "repo");
+		const previousScript = process.argv[1];
+		const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true });
+		try {
+			await mkdir(join(agentDir, "extensions"), { recursive: true });
+			await mkdir(repo, { recursive: true });
+			git("init");
+			git("config", "user.name", "Fixture User");
+			git("config", "user.email", "fixture@example.invalid");
+			await writeFile(join(repo, "sample.txt"), "before\n", "utf8");
+			git("add", "sample.txt");
+			git("commit", "-m", "initial commit");
+			await writeFile(join(repo, "sample.txt"), "after\n", "utf8");
+			git("add", "sample.txt");
+			git("commit", "-m", "second commit");
+
+			await writeFile(join(agentDir, "extensions", "git-fixture.js"), `
+import assert from "node:assert/strict";
+import { createAssistantMessageEventStream } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
+export default function (pi) {
+ let turn = 0;
+ pi.registerProvider("fixture", {
+  baseUrl: "http://127.0.0.1", apiKey: "fixture-not-a-secret", api: "fixture-git",
+  models: [{ id: "git", name: "git", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 1000 }],
+  streamSimple(model, context) {
+   const stream = createAssistantMessageEventStream();
+   const current = ++turn;
+   setTimeout(() => {
+    const message = { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: "pending", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+    stream.push({ type: "start", partial: message });
+    try {
+     let content;
+     if (current === 1) {
+      content = [
+       { type: "toolCall", id: "git-diff", name: "git_read", arguments: { args: ["diff", "HEAD^1..HEAD"] } },
+       { type: "toolCall", id: "git-commit", name: "git_read", arguments: { args: ["commit", "-m", "nope"] } },
+      ];
+     } else {
+      assert.equal(current, 2);
+      const results = context.messages.filter(m => m.role === "toolResult");
+      assert.equal(results.length, 2);
+      const diffResult = results.find(m => m.toolCallId === "git-diff");
+      const commitResult = results.find(m => m.toolCallId === "git-commit");
+      assert.equal(diffResult.isError, false);
+      assert.match(JSON.stringify(diffResult.content), /-before/u);
+      assert.match(JSON.stringify(diffResult.content), /\\+after/u);
+      assert.equal(commitResult.isError, true);
+      assert.match(JSON.stringify(commitResult.content), /not allowed/u);
+      content = [{ type: "text", text: "git_read verified" }];
+     }
+     for (const block of content) {
+      const i = message.content.length;
+      if (block.type === "toolCall") {
+       stream.push({ type: "toolcall_start", contentIndex: i, partial: message });
+       message.content.push(block);
+       stream.push({ type: "toolcall_end", contentIndex: i, toolCall: block, partial: message });
+      } else {
+       stream.push({ type: "text_start", contentIndex: i, partial: message });
+       message.content.push(block);
+       stream.push({ type: "text_delta", contentIndex: i, delta: block.text, partial: message });
+       stream.push({ type: "text_end", contentIndex: i, content: block.text, partial: message });
+      }
+     }
+     message.stopReason = content.some(block => block.type === "toolCall") ? "toolUse" : "stop";
+     stream.push({ type: "done", reason: message.stopReason, message });
+    } catch (error) {
+     message.stopReason = "error"; message.errorMessage = String(error.stack ?? error);
+     stream.push({ type: "error", reason: "error", error: message });
+    }
+    stream.end();
+   }, 20);
+   return stream;
+  }
+ });
+}
+`, "utf8");
+
+			process.argv[1] = fileURLToPath(new URL("./cli.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
+			const researcher = resolveAgentTools(
+				loadBuiltinAgents().find((entry) => entry.name === "researcher")!,
+				["read", "grep", "find", "ls", "bash", "edit", "write"],
+				[],
+			);
+			const result = await runWorker({
+				defaultCwd: repo,
+				cwd: repo,
+				agent: { ...researcher, model: "fixture/git", systemPrompt: "Inspect git history." },
+				agentName: "researcher",
+				task: "Run git diff HEAD^1..HEAD",
+				thinkingLevel: "off",
+				idleTimeoutMs: 0,
+				sessionRoot: join(root, "sessions"),
+				scratchRoot: join(root, "scratch"),
+				env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" },
+				signal: AbortSignal.timeout(25_000),
+			});
+			assert.equal(isFailedResult(result), false, getResultOutput(result) + "\n" + result.stderr);
+			assert.equal(getResultOutput(result), "git_read verified");
+		} finally {
+			process.argv[1] = previousScript;
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 });

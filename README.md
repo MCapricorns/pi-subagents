@@ -118,7 +118,7 @@ review-only requests never authorize edits.
 
 | Role | Access | Returns |
 | --- | --- | --- |
-| `researcher` | Proven read-only tools; no commands or edits | `Answer`, `Evidence`, `Gaps` |
+| `researcher` | Proven read-only tools + `git_read` (read-only Git); no edits or arbitrary commands | `Answer`, `Evidence`, `Gaps` |
 | `worker` | Main's live tools, including codemode | `Status`, `Changes`, `Checks`, `Notes` |
 
 Children never delegate, bump versions, commit, push, or release.

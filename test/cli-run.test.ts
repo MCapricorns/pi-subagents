@@ -102,6 +102,16 @@ describe("child launch arguments", () => {
 		const extension = valueOf(args, "--extension");
 		if (process.platform === "win32") assert.match(extension ?? "", /hidden-console\.cjs$/u);
 		else assert.equal(extension, undefined);
+
+		const withExtra = buildChildLaunchArgs({
+			...base,
+			agent: { tools: ["read", "git_read"] },
+			extraExtensions: ["/ext/researcher-git-extension.ts"],
+			toolActivationPath: "/tmp/activate-researcher-tools.mjs",
+		});
+		const extensions = withExtra.flatMap((entry, index) => (entry === "--extension" ? [withExtra[index + 1]] : []));
+		assert.ok(extensions.includes("/ext/researcher-git-extension.ts"));
+		assert.ok(extensions.includes("/tmp/activate-researcher-tools.mjs"));
 	});
 
 	it("starts a child without tools when the role resolved to none", () => {

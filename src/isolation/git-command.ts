@@ -9,6 +9,7 @@ interface CommandRunOptions {
 	maxOutputBytes?: number;
 	/** Extra environment overrides merged over process.env; undefined deletes an inherited key. */
 	env?: Record<string, string | undefined>;
+	signal?: AbortSignal;
 }
 
 export interface CommandResult {
@@ -42,6 +43,10 @@ function resolveCommandEnv(overrides: Record<string, string | undefined> | undef
  * memory, and timeout terminates the complete checkout-filter process tree. */
 export const runCommand: CommandRunner = (command, args, options) =>
 	new Promise<CommandResult>((resolveResult, reject) => {
+		if (options.signal?.aborted) {
+			reject(new Error("Command aborted"));
+			return;
+		}
 		const usePosixProcessGroup = process.platform !== "win32";
 		const env = resolveCommandEnv(options.env);
 		const child = spawn(command, [...args], {
@@ -86,6 +91,8 @@ export const runCommand: CommandRunner = (command, args, options) =>
 			}
 			target.push(value);
 		};
+		const onAbort = (): void => fail(new Error("Command aborted"));
+		options.signal?.addEventListener("abort", onAbort, { once: true });
 		if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
 			timeout = setTimeout(
 				() => fail(new Error(`Command timed out after ${options.timeoutMs}ms: ${command}`)),
@@ -100,6 +107,7 @@ export const runCommand: CommandRunner = (command, args, options) =>
 		child.once("close", (code) => {
 			if (finished) return;
 			finished = true;
+			options.signal?.removeEventListener("abort", onAbort);
 			if (timeout) clearTimeout(timeout);
 			if (forceKillTimer) clearTimeout(forceKillTimer);
 			if (failure) {

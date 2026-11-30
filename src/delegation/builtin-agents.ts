@@ -63,7 +63,7 @@ export const BUILTIN_AGENTS: readonly BuiltinAgentDefinition[] = [
 	{
 		name: "researcher",
 		description:
-			"Read-only retrieval in code, docs, or the web; returns an answer with citations. No commands or edits.",
+			"Read-only retrieval in code, Git diffs, docs, or the web; returns an answer with citations. No edits or shell commands.",
 		systemPrompt: RESEARCHER_SYSTEM_PROMPT,
 	},
 	{
