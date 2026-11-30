@@ -5,7 +5,7 @@
  * - Main cannot concurrently edit/write files owned by an active or settling worker.
  * - Main cannot duplicate active subagents' file reads or identical searches in parallel
  *   with a running child (while still reading result artifacts and reviewing settled work).
- * - Two concurrent workers cannot claim overlapping write files in the same workspace.
+ * - Overlapping shared workers are merged within a batch or queued serially behind live owners.
  * - Same-turn tool batches cannot collide across main tools and subagent dispatches.
  */
 
@@ -120,6 +120,12 @@ const REFERENCE_TAIL_RE =
 
 const WRITE_VERB_RE =
 	/\b(?:edit|write|fix|modify|update|create|implement|refactor|add|remove|delete|patch|rewrite|rename|move|replace|clean|wire|integrate|migrate|extract|inline|split|merge|format|document|adjust|change|tweak|polish|harden|simplify|deduplicate|stabilize|handle|support|expose|export|register|bind|extend|bump|sync|restore|rework|port|convert|upgrade)\b|改|修改|编辑|修复|更新|创建|实现|重构|新增|删除|重写|清理|重命名|移动|替换|接入|迁移|提取|合并|拆分|调整|优化|补充|完善|增加|去掉|移除|恢复|同步|升级|补测/iu;
+/** Indicative state clauses ("index.html is split into parts", "tree is clean",
+ * "styles are inline") describe existing state, not an edit. Modal passives
+ * ("must be split") still count, and regular verbs' past participles already do
+ * not match WRITE_VERB_RE so base forms ("goal is update ...") stay matched. */
+const DESCRIPTIVE_PASSIVE_RE =
+	/\b(?:is|are|was|were)\s+(?:(?:already|now|then|currently|also|not)\s+)?(?:split|clean|inline)\b/giu;
 
 const SENTENCE_END_RE = /[。!?]+|\.(?=\s|$)/u;
 const SENTENCE_SPLIT_RE = /[;；。!?]+|\.(?=\s|$)/u;
@@ -257,6 +263,18 @@ function stripNegativeTail(text: string): string {
 	return (negMatch ? text.slice(0, negMatch.index) : text).trim();
 }
 
+/** A write verb counts only in prose: file names such as `split.mjs` and
+ * descriptive state clauses never claim a write. Only classified path tokens
+ * are stripped so prose slash pairs such as `Edit/update` keep their intent. */
+function hasWriteIntent(text: string, cwd: string): boolean {
+	const prose = text
+		.replace(URL_RE, " ")
+		.replace(SLASH_PATH_RE, (token) => (classifyPathToken(token, cwd) ? " " : token))
+		.replace(BARE_FILE_RE, " ")
+		.replace(DESCRIPTIVE_PASSIVE_RE, " ");
+	return WRITE_VERB_RE.test(prose);
+}
+
 function collectExplicitWriteSegment(segment: string, cwd: string, out: ExtractedTargets): void {
 	const kept = stripNegativeTail(segment);
 	if (!kept) return;
@@ -306,10 +324,63 @@ function pruneBroadParentDirs(targets: ExtractedTargets): void {
 	}
 }
 
+const MERGED_WORKER_HEADER_RE =
+	/^One worker owns these (\d+) related parts because they write the same files \([^\n]+\)\. Complete every part as one coherent change\.\r?\n\r?\n(?=## Part 1\r?\n)/u;
+
+/** Combine overlapping same-turn worker briefs into one brief whose individual
+ * parts remain independently parseable by `extractBriefTargets`. */
+export function formatMergedWorkerTask(parts: readonly string[], overlapPaths: readonly string[]): string {
+	return [
+		`One worker owns these ${parts.length} related parts because they write the same files (${overlapPaths.join(", ")}). Complete every part as one coherent change.`,
+		...parts.map((part, index) => `## Part ${index + 1}\n${part}`),
+	].join("\n\n");
+}
+
+function splitMergedWorkerParts(task: string): string[] | undefined {
+	const header = MERGED_WORKER_HEADER_RE.exec(task);
+	if (!header) return undefined;
+	const expectedCount = Number(header[1]);
+	if (!Number.isInteger(expectedCount) || expectedCount < 2) return undefined;
+	let cursor = header[0].length;
+	const parts: string[] = [];
+	for (let index = 1; index <= expectedCount; index++) {
+		const prefix = `## Part ${index}\n`;
+		const crlfPrefix = `## Part ${index}\r\n`;
+		if (task.startsWith(prefix, cursor)) cursor += prefix.length;
+		else if (task.startsWith(crlfPrefix, cursor)) cursor += crlfPrefix.length;
+		else return undefined;
+		if (index === expectedCount) {
+			parts.push(task.slice(cursor));
+			break;
+		}
+		const nextLf = task.indexOf(`\n\n## Part ${index + 1}\n`, cursor);
+		const nextCrlf = task.indexOf(`\r\n\r\n## Part ${index + 1}\r\n`, cursor);
+		const next = nextLf === -1 ? nextCrlf : nextCrlf === -1 ? nextLf : Math.min(nextLf, nextCrlf);
+		if (next === -1) return undefined;
+		parts.push(task.slice(cursor, next));
+		cursor = next + (next === nextCrlf ? 4 : 2);
+	}
+	return parts;
+}
+
 /** Extract claimed file and specific directory targets from a subagent brief,
  * ignoring negative/out-of-scope sections and (for write mode) context/check
  * sections, reference phrases, and non-write clauses. */
 export function extractBriefTargets(task: string, cwd: string, mode: "read" | "write"): ExtractedTargets {
+	const mergedParts = splitMergedWorkerParts(task);
+	if (mergedParts) {
+		const combined = emptyTargets();
+		for (const part of mergedParts) {
+			const partTargets = extractBriefTargetsSingle(part, cwd, mode);
+			for (const file of partTargets.files) combined.files.add(file);
+			for (const dir of partTargets.dirs) combined.dirs.add(dir);
+		}
+		return combined;
+	}
+	return extractBriefTargetsSingle(task, cwd, mode);
+}
+
+function extractBriefTargetsSingle(task: string, cwd: string, mode: "read" | "write"): ExtractedTargets {
 	const readOut = emptyTargets();
 	const explicitOut = emptyTargets();
 	const fallbackSentences: string[] = [];
@@ -435,7 +506,7 @@ export function extractBriefTargets(task: string, cwd: string, mode: "read" | "w
 	for (const sentence of fallbackSentences) {
 		for (const sub of sentence.split(FALLBACK_SUBCLAUSE_SPLIT_RE)) {
 			const withoutReference = sub.replace(REFERENCE_TAIL_RE, "").trim();
-			if (!withoutReference || !WRITE_VERB_RE.test(withoutReference)) continue;
+			if (!withoutReference || !hasWriteIntent(withoutReference, cwd)) continue;
 			collectPathsFromSegment(withoutReference, cwd, fallbackOut, false, false);
 		}
 	}
@@ -588,55 +659,136 @@ function displayRelativePath(targetPath: string, baseCwd: string): string {
 	return targetPath;
 }
 
-/** Reject launching a worker whose write targets overlap an active, settling,
- * or parked worker in the same workspace. */
-export function findWriteScopeConflict(
+/** Pairs of worker tasks in one batch whose write scopes overlap. */
+export function findBatchWriteOverlaps(
+	tasks: ReadonlyArray<{ index: number; agent: string; task: string; cwd: string }>,
+): Array<{ left: number; right: number; path: string }> {
+	const workers = tasks
+		.filter((item) => item.agent === "worker")
+		.map((item) => ({ ...item, targets: extractBriefTargets(item.task, item.cwd, "write") }));
+	const overlaps: Array<{ left: number; right: number; path: string }> = [];
+	for (let i = 0; i < workers.length; i++) {
+		for (let j = i + 1; j < workers.length; j++) {
+			const left = workers[i]!;
+			const right = workers[j]!;
+			const overlap = targetSetOverlaps(left.targets, right.targets);
+			if (overlap) overlaps.push({ left: left.index, right: right.index, path: displayRelativePath(overlap, left.cwd) });
+		}
+	}
+	return overlaps;
+}
+
+/** Workers whose write scope overlaps a new worker brief in the same workspace. */
+interface WriteScopeOwners {
+	/** Live owners (queued, running, interrupting, or settling) the new run waits for. */
+	waitFor: Array<{ id: number; path: string }>;
+	/** Set when an interrupted (parked) owner holds the scope; it never releases on its own. */
+	blocked?: string;
+}
+
+/** Find the workers a new worker brief must wait for. Rejection is reserved for
+ * interrupted owners: waiting is cheaper than making main rewrite the brief.
+ * Pass `beforeRunId` when re-checking from inside a queued run so only earlier
+ * runs are considered (preserving strict DAG ordering without cycles). */
+export function findWriteScopeOwners(
 	runtime: SubagentRuntime,
 	agentName: string,
 	task: string,
 	cwd: string,
-	ignoreRunId?: number,
-): string | undefined {
-	if (agentName !== "worker") return undefined;
+	beforeRunId?: number,
+): WriteScopeOwners {
+	const owners: WriteScopeOwners = { waitFor: [] };
+	if (agentName !== "worker") return owners;
 	const candidate = extractBriefTargets(task, cwd, "write");
-	if (candidate.files.size === 0 && candidate.dirs.size === 0) return undefined;
+	if (candidate.files.size === 0 && candidate.dirs.size === 0) return owners;
 	const state = guardStates.get(runtime);
 	for (const thread of runtime.threads.values()) {
-		if (thread.id === ignoreRunId || thread.agentName !== "worker" || !isWriteConflictThread(thread)) continue;
+		if (beforeRunId !== undefined && thread.id >= beforeRunId) continue;
+		if (thread.agentName !== "worker" || !isWriteConflictThread(thread)) continue;
 		const ownerTargets = extractBriefTargets(thread.task, thread.cwd, "write");
 		const live = state?.threadLeases.get(thread.id);
 		if (live) {
 			for (const file of live.writtenFiles) ownerTargets.files.add(file);
 		}
 		const overlap = targetSetOverlaps(candidate, ownerTargets);
-		if (overlap) {
-			const label = displayRelativePath(overlap, cwd);
-			const stateLabel = statusDisplayState(thread);
-			return `Run #${thread.id} (worker) already owns writes to ${label} (${stateLabel}). Steer it with subagent_message or wait until it finishes before dispatching another worker to the same path.`;
+		if (!overlap) continue;
+		const label = displayRelativePath(overlap, cwd);
+		if (isLiveLeaseThread(thread)) {
+			owners.waitFor.push({ id: thread.id, path: label });
+		} else if (!owners.blocked) {
+			owners.blocked = `Interrupted run #${thread.id} (worker) still owns writes to ${label}. Inspect it with subagent_status, or retire it with subagent_stop({ id: "${thread.id}" }) before another worker takes that path.`;
+		}
+	}
+	return owners;
+}
+
+/** Owners a run must wait for. Settled owners are dropped, and two worktree runs
+ * are already independent: each edits its own checkout and integration is serialized. */
+export function writeOwnersToWait(
+	runtime: SubagentRuntime,
+	owners: WriteScopeOwners["waitFor"],
+	ownWorktree: boolean,
+): WriteScopeOwners["waitFor"] {
+	return owners.filter(({ id }) => {
+		const owner = runtime.threads.get(id);
+		if (!owner || (owner.lifecycleOperation === undefined && !isLiveLeaseThread(owner))) return false;
+		return !(ownWorktree && owner.isolation === "worktree");
+	});
+}
+
+/** Return an actionable error when an awaited write owner settled without
+ * cleanly releasing its scope (interrupted/parked or retained failed worktree). */
+export function findUnresolvedWriteOwner(
+	runtime: SubagentRuntime,
+	owners: ReadonlyArray<{ id: number; path: string }>,
+): string | undefined {
+	for (const { id, path } of owners) {
+		const owner = runtime.threads.get(id);
+		if (!owner) continue;
+		if (owner.state === "parked" && !owner.retired) {
+			return `Interrupted run #${owner.id} (worker) still owns writes to ${path}. Inspect it with subagent_status, or retire it with subagent_stop({ id: "${owner.id}" }) before another worker takes that path.`;
+		}
+		if (owner.lastResult?.integrationStatus === "retained") {
+			return `Run #${owner.id} (worker) failed to integrate its worktree changes for ${path} (retained for recovery). Inspect it with subagent_status before another worker edits that path.`;
 		}
 	}
 	return undefined;
 }
 
-/** Check pairwise write-scope conflicts between candidate worker tasks in a single batch. */
-export function findBatchWriteScopeConflict(
-	tasks: ReadonlyArray<{ index: number; agent: string; task: string; cwd: string }>,
-): string | undefined {
-	const workers = tasks
-		.filter((item) => item.agent === "worker")
-		.map((item) => ({ ...item, targets: extractBriefTargets(item.task, item.cwd, "write") }));
-	for (let i = 0; i < workers.length; i++) {
-		for (let j = i + 1; j < workers.length; j++) {
-			const left = workers[i]!;
-			const right = workers[j]!;
-			const overlap = targetSetOverlaps(left.targets, right.targets);
-			if (overlap) {
-				const label = displayRelativePath(overlap, left.cwd);
-				return `overlapping write scope on ${label} between tasks[${left.index}] and tasks[${right.index}]; merge related work into a single subagent({ agent: "worker", task }) run, or declare strictly disjoint Owned paths: for each worker.`;
-			}
+/** How often a waiting run re-checks an owner whose completion promise may
+ * have been replaced (stop, settlement) without a fresh resolution. */
+const WRITE_OWNER_RECHECK_MS = 2_000;
+
+function settledAbortedOrTimedOut(promise: Promise<unknown>, signal: AbortSignal, ms: number): Promise<void> {
+	if (signal.aborted) return Promise.resolve();
+	return new Promise<void>((resolve) => {
+		const done = (): void => {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", done);
+			resolve();
+		};
+		const timer = setTimeout(done, ms);
+		timer.unref?.();
+		signal.addEventListener("abort", done, { once: true });
+		promise.then(done, done);
+	});
+}
+
+/** Wait until every owner has settled, including worktree integration, so the
+ * waiting run starts from the integrated result. Owners always started before
+ * the waiter, so waits never form a cycle. */
+export async function waitForWriteOwners(
+	runtime: SubagentRuntime,
+	ownerIds: readonly number[],
+	signal: AbortSignal,
+): Promise<void> {
+	for (const id of ownerIds) {
+		const owner = runtime.threads.get(id);
+		if (!owner) continue;
+		while (!signal.aborted && runtime.threads.get(id) === owner && (owner.lifecycleOperation !== undefined || isLiveLeaseThread(owner))) {
+			await settledAbortedOrTimedOut(owner.generationCompletion, signal, WRITE_OWNER_RECHECK_MS);
 		}
 	}
-	return undefined;
 }
 
 export function releasePendingDispatch(runtime: SubagentRuntime, toolCallId: string | undefined): void {
@@ -797,15 +949,6 @@ function evaluateSubagentCall(
 						block: true,
 						reason: "Another subagent call in this same turn already dispatches this exact phase. Avoid duplicate dispatches.",
 					};
-				}
-				if (candidate.agent === "worker" && other.agent === "worker") {
-					const overlap = targetSetOverlaps(candidate.writeTargets, other.writeTargets);
-					if (overlap) {
-						return {
-							block: true,
-							reason: `Another worker call in this same turn already claims edits to ${displayRelativePath(overlap, candidate.cwd)}. Combine them or assign disjoint write paths.`,
-						};
-					}
 				}
 			}
 		}

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,9 +14,12 @@ import {
 	clearThreadLease,
 	evaluateMainToolCall,
 	extractBriefTargets,
-	findWriteScopeConflict,
+	findUnresolvedWriteOwner,
+	findWriteScopeOwners,
 	recordChildToolStart,
 	registerLeaseGuardHooks,
+	waitForWriteOwners,
+	writeOwnersToWait,
 } from "../src/lifecycle/lease-guard.ts";
 import { createRuntime, type SubagentThread, type ThreadState } from "../src/lifecycle/runtime.ts";
 import { registerLookupTools } from "../src/lifecycle/tools.ts";
@@ -220,6 +225,27 @@ describe("extractBriefTargets", () => {
 		const readWithOutOfScope = extractBriefTargets("Inspect src/a.ts\nOut-of-scope:\n- src/b.ts", cwd, "read");
 		assert.equal(readWithOutOfScope.files.size, 1);
 		assert.ok(readWithOutOfScope.files.has(join(cwd, "src", "a.ts").toLowerCase()) || readWithOutOfScope.files.has(join(cwd, "src", "a.ts")));
+
+		// File names that contain a verb and descriptive passives are context, not write intent.
+		const descriptive = extractBriefTargets(
+			"Work happens in the harness, where index.html is split into section files: head.html, 01_world.js.\nNever run split.mjs or tools/split.mjs (it would wipe src/).\nThe checkout src/a.ts is clean.",
+			cwd,
+			"write",
+		);
+		assert.equal(descriptive.files.size, 0);
+		const modalPassive = extractBriefTargets("src/big.ts must be split into smaller modules.", cwd, "write");
+		assert.equal(modalPassive.files.size, 1);
+
+		// Prose verb slash pairs and indicative base-form goals still register write intent.
+		for (const [brief, expected] of [
+			["Edit/update src/a.ts", join(cwd, "src", "a.ts")],
+			["Add/remove flags in src/config.ts", join(cwd, "src", "config.ts")],
+			["The goal is update src/a.ts", join(cwd, "src", "a.ts")],
+		] as const) {
+			const res = extractBriefTargets(brief, cwd, "write");
+			assert.equal(res.files.size, 1, brief);
+			assert.ok(res.files.has(expected.toLowerCase()) || res.files.has(expected), brief);
+		}
 	});
 
 	it("handles section prose termination, blank lines after Markdown headings, semicolons, safe reference terms, mid-sentence write-only, and POSIX paths", () => {
@@ -379,6 +405,9 @@ describe("runtime lease guard", () => {
 			assert.equal(blockedRead?.block, true);
 			const blockedDupSub = await h.emit("tool_call", { type: "tool_call", toolCallId: "sub-2", toolName: "subagent", input: { agent: "worker", task: "Inspect src/a.ts" } });
 			assert.equal(blockedDupSub?.block, true);
+			// Overlapping worker calls in one turn are admitted; dispatch queues the later one.
+			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "sub-2a", toolName: "subagent", input: { agent: "worker", task: "Fix src/q.ts" } }), undefined);
+			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "sub-2b", toolName: "subagent", input: { agent: "worker", task: "Document src/q.ts" } }), undefined);
 
 			await h.emit("turn_end", {});
 
@@ -416,18 +445,18 @@ describe("runtime lease guard", () => {
 		} finally { await h.cleanup(); }
 	});
 
-	it("rejects overlapping worker write scopes across batch, single dispatch, and follow-up while allowing shared references", async () => {
+	it("merges same-turn overlapping workers, keeps worktree pairs parallel, and rejects only interrupted owners", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-lease-writers-"));
 		const h = makeHarness(root);
-		let started = 0;
+		const launched: Array<{ task: string; isolation: string }> = [];
 		const core = {
 			setEnvironment() {},
 			makeDetails: (mode: "single" | "parallel") => (results: any[]) => ({ mode, results }),
-			async startBackground(agentName: string, task: string, cwd: string) {
-				const conflict = findWriteScopeConflict(h.runtime, agentName, task, cwd);
-				if (conflict) return { agent: agentName, task, exitCode: 1, messages: [], stderr: conflict, errorMessage: conflict, usage: emptyUsage(), dispatchFailed: true };
-				started++;
-				const id = 50 + started;
+			async startBackground(agentName: string, task: string, cwd: string, isolation: string) {
+				const { blocked } = findWriteScopeOwners(h.runtime, agentName, task, cwd);
+				if (blocked) return { agent: agentName, task, exitCode: 1, messages: [], stderr: blocked, errorMessage: blocked, usage: emptyUsage(), dispatchFailed: true };
+				launched.push({ task, isolation });
+				const id = 50 + launched.length;
 				h.runtime.threads.set(id, makeThread(id, agentName as "worker", task, cwd, "running"));
 				return { agent: agentName, task, runId: id, exitCode: -1, messages: [], stderr: "", usage: emptyUsage() };
 			},
@@ -435,85 +464,199 @@ describe("runtime lease guard", () => {
 		registerSubagentTool(h.pi, h.runtime, core);
 		registerLookupTools(h.pi, h.runtime, core);
 		const ctx = { cwd: root, hasUI: true, scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: () => undefined } } as unknown as ExtensionContext;
+		const reset = () => { h.runtime.threads.clear(); launched.length = 0; };
 		try {
 			const subagent = h.tools.get("subagent");
-			await assert.rejects(
-				subagent.execute("b1", {
-					tasks: [
-						{ agent: "worker", task: "Fix cache logic in src/cache.ts" },
-						{ agent: "worker", task: "Add docstrings to src/cache.ts" },
-					],
-				}, new AbortController().signal, undefined, ctx),
-				/overlapping write scope on src\/cache\.ts between tasks\[0\] and tasks\[1\]; merge related work into a single subagent\(\{ agent: "worker", task \}\) run/u,
-			);
-			assert.equal(started, 0);
+			// root is not a Git repository, so automatic isolation runs in the shared checkout: one worker owns both parts.
+			const merged = await subagent.execute("b1", {
+				tasks: [
+					{ agent: "worker", task: "Fix cache logic in src/cache.ts" },
+					{ agent: "researcher", task: "Map callers of the cache" },
+					{ agent: "worker", task: "Add docstrings to src/cache.ts" },
+				],
+			}, new AbortController().signal, undefined, ctx);
+			assert.equal(launched.length, 2, "one merged worker plus the researcher");
+			assert.match(launched[0]!.task, /^One worker owns these 2 related parts because they write the same files \(src\/cache\.ts\)/u);
+			assert.match(launched[0]!.task, /## Part 1\nFix cache logic in src\/cache\.ts\n\n## Part 2\nAdd docstrings to src\/cache\.ts$/u);
+			assert.equal(launched[1]!.task, "Map callers of the cache");
+			assert.match(merged.content[0].text, /Accepted 2 subagent runs/u);
+			assert.match(merged.content[0].text, /Merged tasks\[2\] into tasks\[0\]: they write src\/cache\.ts outside separate worktrees/u);
+			reset();
 
-			// Explicit directory write scope still blocks a sibling worker targeting a file inside that directory.
-			await assert.rejects(
-				subagent.execute("b1-dir", {
-					tasks: [
-						{ agent: "worker", task: "Owned paths: src/delegation/" },
-						{ agent: "worker", task: "Owned paths: src/delegation/dispatch.ts" },
-					],
-				}, new AbortController().signal, undefined, ctx),
-				/overlapping write scope on src\/delegation\/dispatch\.ts between tasks\[0\] and tasks\[1\]/u,
-			);
-			assert.equal(started, 0);
+			// A directory scope merges with a file inside it; an explicit shared member keeps the merged run shared,
+			// and extractBriefTargets on the merged task preserves the full directory lease.
+			await subagent.execute("b1-dir", {
+				tasks: [
+					{ agent: "worker", task: "Owned paths: src/delegation/", isolation: "shared" },
+					{ agent: "worker", task: "Owned paths: src/delegation/dispatch.ts" },
+				],
+			}, new AbortController().signal, undefined, ctx);
+			assert.equal(launched.length, 1);
+			assert.equal(launched[0]!.isolation, "shared");
+			const mergedDirTargets = extractBriefTargets(launched[0]!.task, root, "write");
+			assert.equal(mergedDirTargets.dirs.size, 1, "merging a directory scope with a child file must preserve the directory lease");
+			reset();
 
-			// Structured worker briefs sharing context, out-of-scope lists, and checks are admitted when Owned paths are disjoint.
+			// Merging an explicit Owned paths brief with a prose write brief preserves all targets from both parts.
+			await subagent.execute("b1-mixed-briefs", {
+				tasks: [
+					{ agent: "worker", task: "Owned paths: src/a.ts, src/b.ts\nFix foo" },
+					{ agent: "worker", task: "Update src/a.ts and src/c.ts to add logging" },
+				],
+			}, new AbortController().signal, undefined, ctx);
+			assert.equal(launched.length, 1);
+			const mixedTargets = extractBriefTargets(launched[0]!.task, root, "write");
+			assert.equal(mixedTargets.files.size, 3, "prose write targets in Part 2 must not be dropped when Part 1 has Owned paths");
+			reset();
+
+			// Explicit isolation: "worktree" never merges with auto or shared runs (preserving its exact isolation contract).
+			await subagent.execute("b1-mixed-iso-auto", {
+				tasks: [
+					{ agent: "worker", task: "Fix cache logic in src/cache.ts" },
+					{ agent: "worker", task: "Add docstrings to src/cache.ts", isolation: "worktree" },
+				],
+			}, new AbortController().signal, undefined, ctx);
+			assert.equal(launched.length, 2, "explicit worktree run must not absorb an automatic run in a non-Git dir");
+			assert.deepEqual(launched.map((item) => item.isolation), ["worktree", "worktree"]);
+			reset();
+
+			await subagent.execute("b1-mixed-iso-shared", {
+				tasks: [
+					{ agent: "worker", task: "Fix cache logic in src/cache.ts", isolation: "shared" },
+					{ agent: "worker", task: "Add docstrings to src/cache.ts", isolation: "worktree" },
+				],
+			}, new AbortController().signal, undefined, ctx);
+			assert.equal(launched.length, 2, "explicit worktree run must not be silently downgraded to shared");
+			assert.deepEqual(launched.map((item) => item.isolation), ["shared", "worktree"]);
+			reset();
+
+			// Two explicit worktree runs edit separate checkouts, so they stay parallel.
+			await subagent.execute("b1-worktree", {
+				tasks: [
+					{ agent: "worker", task: "Fix cache logic in src/cache.ts", isolation: "worktree" },
+					{ agent: "worker", task: "Add docstrings to src/cache.ts", isolation: "worktree" },
+				],
+			}, new AbortController().signal, undefined, ctx);
+			assert.equal(launched.length, 2);
+			reset();
+
+			// Two automatic workers in a committed Git repo stay parallel via isWorktreeAvailable.
+			const gitRepo = join(root, "git-repo");
+			await mkdir(gitRepo, { recursive: true });
+			execFileSync("git", ["init"], { cwd: gitRepo, stdio: "ignore" });
+			execFileSync("git", ["config", "user.name", "Test"], { cwd: gitRepo, stdio: "ignore" });
+			execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: gitRepo, stdio: "ignore" });
+			await writeFile(join(gitRepo, "base.txt"), "ok");
+			execFileSync("git", ["add", "base.txt"], { cwd: gitRepo, stdio: "ignore" });
+			execFileSync("git", ["commit", "-m", "init"], { cwd: gitRepo, stdio: "ignore" });
+			const gitCtx = { ...ctx, cwd: gitRepo } as unknown as ExtensionContext;
+			await subagent.execute("b1-auto-git", {
+				tasks: [
+					{ agent: "worker", task: "Fix cache logic in src/cache.ts" },
+					{ agent: "worker", task: "Add docstrings to src/cache.ts" },
+				],
+			}, new AbortController().signal, undefined, gitCtx);
+			assert.equal(launched.length, 2, "automatic workers in a committed Git repo stay parallel");
+			reset();
+
+			// Structured worker briefs sharing context, out-of-scope lists, and checks stay separate when Owned paths are disjoint.
 			const structuredDisjoint = await subagent.execute("b1-structured", {
-				tasks: [
-					{
-						agent: "worker",
-						task: [
-							"Context: src/types.ts defines Config.",
-							"**Owned paths**:",
-							"- src/structuredA.ts",
-							"**Out-of-scope**:",
-							"- src/index.ts",
-							"Checks: node --test test/all.test.ts",
-						].join("\n"),
-					},
-					{
-						agent: "worker",
-						task: [
-							"Context: src/types.ts defines Config.",
-							"**Owned paths**:",
-							"- src/structuredB.ts",
-							"**Out-of-scope**:",
-							"- src/index.ts",
-							"Checks: node --test test/all.test.ts",
-						].join("\n"),
-					},
-				],
+				tasks: ["A", "B"].map((name) => ({
+					agent: "worker",
+					task: [
+						"Context: src/types.ts defines Config.",
+						"**Owned paths**:",
+						`- src/structured${name}.ts`,
+						"**Out-of-scope**:",
+						"- src/index.ts",
+						"Checks: node --test test/all.test.ts",
+					].join("\n"),
+				})),
 			}, new AbortController().signal, undefined, ctx);
-			assert.equal(started, 2);
+			assert.equal(launched.length, 2);
 			assert.match(structuredDisjoint.content[0].text, /Accepted 2 subagent runs/u);
-			h.runtime.threads.clear();
-			started = 0;
+			reset();
 
-			// Disjoint writers referencing the same read-only header are admitted.
-			const disjoint = await subagent.execute("b2", {
-				tasks: [
-					{ agent: "worker", task: "Edit src/a.ts following the pattern in src/types.ts" },
-					{ agent: "worker", task: "Edit src/b.ts following the pattern in src/types.ts" },
-				],
-			}, new AbortController().signal, undefined, ctx);
-			assert.equal(started, 2);
-			assert.match(disjoint.content[0].text, /Accepted 2 subagent runs/u);
+			// Live overlapping owners are returned for waiting instead of rejection.
+			h.runtime.threads.set(51, makeThread(51, "worker", "Edit src/a.ts", root, "running"));
+			const owners = findWriteScopeOwners(h.runtime, "worker", "Refactor src/a.ts", root);
+			assert.deepEqual(owners, { waitFor: [{ id: 51, path: "src/a.ts" }] });
+			assert.deepEqual(findWriteScopeOwners(h.runtime, "worker", "Refactor src/z.ts", root), { waitFor: [] });
 
-			// A new worker targeting src/a.ts while #51 is active is rejected.
+			// An interrupted owner never releases on its own, so it still blocks a new worker and follow-up without copying sessions.
+			h.runtime.threads.set(52, makeThread(52, "worker", "Edit src/p.ts", root, "parked"));
 			await assert.rejects(
-				subagent.execute("s1", { agent: "worker", task: "Refactor src/a.ts" }, new AbortController().signal, undefined, ctx),
-				/Run #51 \(worker\) already owns writes to src\/a\.ts/u,
+				subagent.execute("s1", { agent: "worker", task: "Refactor src/p.ts" }, new AbortController().signal, undefined, ctx),
+				/Interrupted run #52 \(worker\) still owns writes to src\/p\.ts/u,
 			);
-
-			// A completed worker follow-up targeting a file owned by another active worker (#52) is rejected.
+			await assert.rejects(
+				subagent.execute("b3", { tasks: [{ agent: "worker", task: "Refactor src/p.ts" }, { agent: "worker", task: "Edit src/q.ts" }] }, new AbortController().signal, undefined, ctx),
+				/Parallel admission rejected: tasks\[0\]: Interrupted run #52/u,
+			);
 			const completed = makeThread(10, "worker", "Earlier work on src/other.ts", root, "completed");
+			completed.sessionId = "retained";
+			completed.sessionDir = join(root, "source-session");
+			await mkdir(completed.sessionDir, { recursive: true });
+			await writeFile(join(completed.sessionDir, "2026_retained.jsonl"), "history");
 			h.runtime.threads.set(10, completed);
-			const msgResp = await h.tools.get("subagent_message").execute("m1", { id: 10, message: "Also edit src/b.ts" }, new AbortController().signal, undefined, ctx);
+			const msgResp = await h.tools.get("subagent_message").execute("m1", { id: 10, message: "Also edit src/p.ts" }, new AbortController().signal, undefined, ctx);
 			assert.equal(msgResp.isError, true);
-			assert.match(msgResp.content[0].text, /Run #52 \(worker\) already owns writes to src\/b\.ts/u);
+			assert.match(msgResp.content[0].text, /Interrupted run #52 \(worker\) still owns writes to src\/p\.ts/u);
+			assert.equal(existsSync(join(getProjectRoot(h.configPath, root), "sessions")), false, "rejected follow-up must not create sessions directory or copy files");
+			assert.equal(launched.length, 0);
+		} finally { await h.cleanup(); }
+	});
+
+	it("filters settled/worktree owners, waits for active owners, stops on abort, and flags unresolved outcomes", async () => {
+		const root = await mkdtemp(join(tmpdir(), "pi-lease-wait-"));
+		const h = makeHarness(root);
+		try {
+			const owner = makeThread(61, "worker", "Edit src/a.ts", root, "running");
+			owner.isolation = "shared";
+			let settle!: () => void;
+			owner.generationCompletion = new Promise<void>((resolve) => { settle = resolve; });
+			h.runtime.threads.set(61, owner);
+			const wtOwner = makeThread(63, "worker", "Edit src/a.ts", root, "running");
+			wtOwner.isolation = "worktree";
+			h.runtime.threads.set(63, wtOwner);
+			const doneOwner = makeThread(64, "worker", "Edit src/a.ts", root, "completed");
+			doneOwner.isolation = "shared";
+			h.runtime.threads.set(64, doneOwner);
+
+			const candidates = [
+				{ id: 61, path: "src/a.ts" },
+				{ id: 63, path: "src/a.ts" },
+				{ id: 64, path: "src/a.ts" },
+			];
+			assert.deepEqual(writeOwnersToWait(h.runtime, candidates, true), [{ id: 61, path: "src/a.ts" }], "worktree waiter skips worktree and settled owners");
+			assert.deepEqual(writeOwnersToWait(h.runtime, candidates, false), [{ id: 61, path: "src/a.ts" }, { id: 63, path: "src/a.ts" }], "shared waiter skips only settled owners");
+
+			let waited = false;
+			const waiting = waitForWriteOwners(h.runtime, [61], new AbortController().signal).then(() => { waited = true; });
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.equal(waited, false);
+			owner.state = "completed";
+			settle();
+			await waiting;
+			assert.equal(waited, true);
+			assert.equal(findUnresolvedWriteOwner(h.runtime, [{ id: 61, path: "src/a.ts" }]), undefined);
+
+			owner.state = "parked";
+			assert.match(findUnresolvedWriteOwner(h.runtime, [{ id: 61, path: "src/a.ts" }]) ?? "", /Interrupted run #61/u);
+			owner.state = "failed";
+			owner.lastResult = {
+				agent: "worker", task: owner.task, exitCode: 1, messages: [], stderr: "", usage: emptyUsage(),
+				integrationStatus: "retained",
+			};
+			assert.match(findUnresolvedWriteOwner(h.runtime, [{ id: 61, path: "src/a.ts" }]) ?? "", /failed to integrate its worktree changes for src\/a\.ts/u);
+
+			const stuck = makeThread(62, "worker", "Edit src/b.ts", root, "running");
+			stuck.generationCompletion = new Promise<void>(() => undefined);
+			h.runtime.threads.set(62, stuck);
+			const controller = new AbortController();
+			const aborted = waitForWriteOwners(h.runtime, [62], controller.signal);
+			controller.abort();
+			await aborted;
 		} finally { await h.cleanup(); }
 	});
 });

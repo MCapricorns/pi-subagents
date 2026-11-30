@@ -65,22 +65,6 @@ export function dispatchCapacity(threads: Iterable<Pick<SubagentThread, "id" | "
 	return { activeIds, available: Math.max(0, MAX_CONCURRENT_SUBAGENTS - activeIds.size) };
 }
 
-export function concurrencyAdmissionConflict(
-	runtime: Pick<SubagentRuntime, "threads">,
-	requestedCount: number,
-): string | undefined {
-	if (requestedCount > MAX_CONCURRENT_SUBAGENTS) {
-		return `requested ${requestedCount} tasks, exceeding the maximum concurrency of ${MAX_CONCURRENT_SUBAGENTS}. Batch at most ${MAX_CONCURRENT_SUBAGENTS} independent, disjoint tasks at once; continue disjoint work in main and dispatch remaining phases after active runs finish.`;
-	}
-	const { activeIds, available } = dispatchCapacity(runtime.threads.values());
-	if (requestedCount <= available) return undefined;
-	const owners = [...activeIds].map((id) => `#${id}`).join(", ");
-	if (available === 0) {
-		return `concurrency limit of ${MAX_CONCURRENT_SUBAGENTS} active subagents is full (${owners} active). Do not duplicate their work; continue disjoint work in main until an active run finishes.`;
-	}
-	return `${activeIds.size}/${MAX_CONCURRENT_SUBAGENTS} subagents are already active (${owners}), leaving ${available} free slot${available === 1 ? "" : "s"} for ${requestedCount} requested tasks. Dispatch at most ${available} independent task${available === 1 ? "" : "s"} now, or continue disjoint work in main until active runs finish.`;
-}
-
 /** Control operations must never wait forever on a settling generation: the
  * queue task can legitimately spend minutes in worktree finalization (bounded
  * per-Git-command timeouts) or wait behind the repository worktree lock. After

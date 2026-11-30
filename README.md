@@ -148,12 +148,24 @@ subagent({
 - `wait` is off by default in the TUI/RPC: runs work in the background and wake
   main when results land. Print/JSON sessions wait.
 - The same task in the same directory can't be dispatched twice while a run
-  owns it; reuse its result or continue it with `subagent_message`. Active
-  worker write scopes (parsed from explicit `Owned paths:` / multi-line sections
-  or write clauses, ignoring context, checks, and out-of-scope lists) reject
-  overlapping writers, and main tool calls against files or searches owned by an
-  active run (or duplicated within the same turn) are blocked until the run
-  finishes or is stopped.
+  owns it; reuse its result or continue it with `subagent_message`. Worker
+  write scopes come from explicit `Owned paths:` / multi-line sections or write
+  clauses (ignoring context, checks, out-of-scope lists, file names such as
+  `split.mjs`, and descriptions like "index.html is split into…"). Overlaps never
+  make main rewrite a brief:
+  - In one `subagent({ tasks })` call, workers that would write the same files
+    in the shared checkout are merged into one worker. Two worktree workers stay
+    parallel because each edits its own copy.
+  - A new worker that overlaps a running one queues and starts after that run
+    settles (the receipt says `queued after #N (path)`), unless both run in
+    worktrees.
+  - Only an interrupted worker that still owns the path rejects the dispatch.
+- Up to five runs execute at once; extra runs wait in a queue for a free slot
+  instead of being rejected. One `subagent({ tasks })` call still takes at most
+  five tasks.
+- Main tool calls against files or searches owned by an active run (or
+  duplicated within the same turn) are blocked until the run finishes or is
+  stopped.
 - `subagent`, `subagent_status`, `subagent_message`, and `subagent_stop` are
   direct model-only tools — call them directly, never via `tools.*` inside
   `codemode`.
@@ -174,9 +186,10 @@ subagent({
 - **Escape** stops unfinished workers and shows their time, usage, and worktree
   status; finished workers still integrate. Session switches and shutdown keep
   interrupted evidence for recovery.
-- The task widget pins model, thinking level, and token/cost usage right before
-  the run state (`running`, `applying`, etc.) on the primary row while streaming
-  live tool activity on the detail row, in at most ten lines.
+- The task widget shows only model, thinking level, run state (`running`,
+  `applying`, etc.), and elapsed time on the primary row while streaming live
+  tool activity on the detail row, in at most ten lines. Token and cost totals
+  stay in completion results and Escape stats.
 - Confirmation dialogs in children are cancelled, never auto-approved. Provider
   failures return to main with evidence; the worker is not retried on main's model.
 

@@ -3,7 +3,7 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
-	formatElapsed, formatTaskSummary, formatUsageCompact,
+	formatElapsed, formatTaskSummary,
 	isRunActiveStatus, monitor, statusIcon, statusLabel, type RunView,
 } from "./monitor.ts";
 
@@ -36,9 +36,9 @@ interface TaskRow {
 	state: string;
 }
 
-/** Build the fixed right-side block for wide rows: `[model, think, usage, state, elapsed]`,
- * keeping model, thinking, and token/cost telemetry pinned directly before `running`
- * so dynamic activity updates on the detail line never shift or hide them. */
+/** Build the fixed right-side block for wide rows: `[model, think, state, elapsed]`,
+ * keeping model and thinking pinned directly before the state so dynamic
+ * activity updates on the detail line never shift or hide them. */
 function primaryRightBlock(run: RunView, state: string, elapsed: string, width: number): string {
 	if (width < 60) return elapsed;
 	const tail = [state, elapsed].filter(Boolean);
@@ -46,10 +46,7 @@ function primaryRightBlock(run: RunView, state: string, elapsed: string, width: 
 	const maxRight = width - minIdentity - 2;
 	const model = run.model;
 	const thinking = run.thinking ? "think:" + run.thinking : undefined;
-	const usage = formatUsageCompact(run.usage) || undefined;
 	const candidates: Array<Array<string | undefined>> = [
-		[model, thinking, usage],
-		[model, usage],
 		[model, thinking],
 		[model],
 		[],

@@ -72,6 +72,8 @@ export interface SubagentThread {
 	lastResult?: SingleResult;
 	/** Retired by a destructive stop: its session is deleted and it cannot be continued. */
 	retired?: boolean;
+	/** Overlapping writers this queued run waits for, e.g. `#5 (src/a.ts)`. */
+	waitingFor?: string;
 	/** All owners finalize under the same per-repository worktree lock. */
 	finalizeIsolation: (generation: number, result?: SingleResult) => Promise<WorktreeFinalization | undefined>;
 }

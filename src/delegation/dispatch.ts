@@ -23,8 +23,7 @@ import { duplicateDispatchRemedy, findDuplicateDispatch, formatPhaseLeaseReceipt
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
 import { awaitRunResultsAndFinalize, WaitSchema } from "../lifecycle/await-results.ts";
 import { createDispatchCore, type DispatchCore } from "../lifecycle/dispatch-core.ts";
-import { findBatchWriteScopeConflict, findWriteScopeConflict, releasePendingDispatch } from "../lifecycle/lease-guard.ts";
-import { concurrencyAdmissionConflict } from "../lifecycle/thread-shared.ts";
+import { findBatchWriteOverlaps, findWriteScopeOwners, formatMergedWorkerTask, releasePendingDispatch } from "../lifecycle/lease-guard.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
 import {
 	getResultError,
@@ -33,7 +32,8 @@ import {
 	type SingleResult,
 	type SubagentDetails,
 } from "../execution/spawn.ts";
-import type { IsolationMode } from "../isolation/worktree.ts";
+import { comparablePath } from "../isolation/managed-paths.ts";
+import { isWorktreeAvailable, type IsolationMode } from "../isolation/worktree.ts";
 
 const NON_BLANK_TASK_OPTIONS = { minLength: 1, pattern: "\\S" } as const;
 
@@ -45,7 +45,7 @@ const IsolationSchema = Type.Optional(
 );
 
 const TASK_BRIEF_DESCRIPTION =
-	"Self-contained brief: lead with the outcome and verified facts (exact paths, symbols, constraints). For research: question, sources, and evidence needed. For implementation: owned paths, out-of-scope boundaries, acceptance criteria, and exact checks.";
+	"Self-contained, concise brief: lead with the outcome and verified facts (exact paths, symbols, constraints); cite files instead of pasting code. For research: question, sources, and evidence needed. For implementation: owned paths, out-of-scope boundaries, acceptance criteria, and exact checks.";
 
 const agentSchema = (description: string) => stringEnum(BUILTIN_AGENT_NAMES, { description });
 
@@ -108,6 +108,9 @@ function parallelAdmissionConflict(
 	tasks: readonly PreparedDispatchTask[],
 	runtime: SubagentRuntime,
 ): string | undefined {
+	if (tasks.length > MAX_CONCURRENT_SUBAGENTS) {
+		return `requested ${tasks.length} tasks, exceeding the per-call limit of ${MAX_CONCURRENT_SUBAGENTS}. Batch at most ${MAX_CONCURRENT_SUBAGENTS} independent tasks per call.`;
+	}
 	for (let leftIndex = 0; leftIndex < tasks.length; leftIndex++) {
 		for (let rightIndex = leftIndex + 1; rightIndex < tasks.length; rightIndex++) {
 			const left = tasks[leftIndex]!;
@@ -124,8 +127,6 @@ function parallelAdmissionConflict(
 			}
 		}
 	}
-	const batchConflict = findBatchWriteScopeConflict(tasks);
-	if (batchConflict) return batchConflict;
 	const leases = [...runtime.threads.values()];
 	for (const task of tasks) {
 		const duplicate = findDuplicateDispatch(leases, task.task, task.cwd);
@@ -133,10 +134,90 @@ function parallelAdmissionConflict(
 			const owner = duplicate.source;
 			return `tasks[${task.index}] duplicates ${duplicate.kind} run #${owner.id} (${owner.agentName}). ${duplicateDispatchRemedy(owner)}`;
 		}
-		const writeConflict = findWriteScopeConflict(runtime, task.agent, task.task, task.cwd);
-		if (writeConflict) return `tasks[${task.index}] conflicts with an active writer: ${writeConflict}`;
+		const { blocked } = findWriteScopeOwners(runtime, task.agent, task.task, task.cwd);
+		if (blocked) return `tasks[${task.index}]: ${blocked}`;
 	}
-	return concurrencyAdmissionConflict(runtime, tasks.length);
+	return undefined;
+}
+
+interface MergedDispatch {
+	tasks: PreparedDispatchTask[];
+	notes: string[];
+}
+
+/** Same-turn workers that would write the same files outside separate Git
+ * worktrees become one worker, so every launched worker stays independent.
+ * Two worktree runs stay parallel (each edits its own checkout), and any run
+ * that explicitly requested worktree isolation stays unmerged so its isolation
+ * requirement is neither downgraded to shared nor forced onto another run. */
+async function mergeOverlappingWorkers(tasks: PreparedDispatchTask[]): Promise<MergedDispatch> {
+	const overlaps = findBatchWriteOverlaps(tasks);
+	if (overlaps.length === 0) return { tasks, notes: [] };
+	const byIndex = new Map(tasks.map((item) => [item.index, item]));
+	const probes = new Map<string, Promise<boolean>>();
+	const runsInWorktree = (item: PreparedDispatchTask): Promise<boolean> => {
+		if (defaultIsolationMode(item.agent, item.isolation) !== "worktree") return Promise.resolve(false);
+		if (item.isolation === "worktree") return Promise.resolve(true);
+		const key = comparablePath(item.cwd);
+		let probe = probes.get(key);
+		if (!probe) {
+			probe = isWorktreeAvailable(item.cwd);
+			probes.set(key, probe);
+		}
+		return probe;
+	};
+	const parent = new Map<number, number>();
+	const find = (index: number): number => {
+		const next = parent.get(index);
+		if (next === undefined || next === index) return index;
+		const root = find(next);
+		parent.set(index, root);
+		return root;
+	};
+	const merged: Array<{ left: number; path: string }> = [];
+	for (const { left, right, path } of overlaps) {
+		const a = byIndex.get(left)!;
+		const b = byIndex.get(right)!;
+		// Different cwds can read the same brief paths differently; the later run queues instead.
+		if (comparablePath(a.cwd) !== comparablePath(b.cwd)) continue;
+		// Explicit worktree requests never merge with shared or auto runs: keep their exact semantics.
+		if (a.isolation === "worktree" || b.isolation === "worktree") continue;
+		if (await runsInWorktree(a) && await runsInWorktree(b)) continue;
+		const rootA = find(left);
+		const rootB = find(right);
+		if (rootA !== rootB) parent.set(Math.max(rootA, rootB), Math.min(rootA, rootB));
+		merged.push({ left, path });
+	}
+	if (merged.length === 0) return { tasks, notes: [] };
+	const groups = new Map<number, PreparedDispatchTask[]>();
+	for (const item of tasks) {
+		const root = find(item.index);
+		groups.set(root, [...(groups.get(root) ?? []), item]);
+	}
+	const pathsByRoot = new Map<number, Set<string>>();
+	for (const { left, path } of merged) {
+		const root = find(left);
+		pathsByRoot.set(root, (pathsByRoot.get(root) ?? new Set<string>()).add(path));
+	}
+	const result: PreparedDispatchTask[] = [];
+	const notes: string[] = [];
+	for (const [root, members] of groups) {
+		if (members.length === 1) {
+			result.push(members[0]!);
+			continue;
+		}
+		const overlapPaths = [...(pathsByRoot.get(root) ?? [])];
+		const paths = overlapPaths.join(", ");
+		result.push({
+			index: root,
+			agent: "worker",
+			cwd: members[0]!.cwd,
+			isolation: members.some((item) => item.isolation === "shared") ? "shared" : undefined,
+			task: formatMergedWorkerTask(members.map((item) => item.task), overlapPaths),
+		});
+		notes.push(`Merged ${members.slice(1).map((item) => `tasks[${item.index}]`).join(", ")} into tasks[${root}]: they write ${paths} outside separate worktrees, so one worker owns them.`);
+	}
+	return { tasks: result, notes };
 }
 
 function formatResultRow(result: SingleResult, theme: Theme, awaited = false): string {
@@ -214,17 +295,20 @@ export function registerSubagentTool(
 				await runtime.durableRestore;
 				const config = await loadConfig(runtime.configPath);
 				if (signal?.aborted) throw new Error("Subagent dispatch cancelled before any run started.");
+				let launch: MergedDispatch = { tasks: prepared, notes: [] };
 				if (mode === "parallel") {
 					const conflict = parallelAdmissionConflict(prepared, runtime);
 					if (conflict) {
 						throw new Error(`Parallel admission rejected: ${conflict} No background tasks were started.`);
 					}
+					launch = await mergeOverlappingWorkers(prepared);
+					if (signal?.aborted) throw new Error("Subagent dispatch cancelled before any run started.");
 				}
 
 				core.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
-				const baselineCache = prepared.length > 1 ? new Map<string, string>() : undefined;
+				const baselineCache = launch.tasks.length > 1 ? new Map<string, string>() : undefined;
 				// Reserve the whole batch in this turn before any other tool admission runs.
-				const results = await Promise.all(prepared.map((item) => startBackground(
+				const results = await Promise.all(launch.tasks.map((item) => startBackground(
 					item.agent, item.task, item.cwd,
 					defaultIsolationMode(item.agent, item.isolation),
 					{
@@ -235,23 +319,24 @@ export function registerSubagentTool(
 				)));
 				releasePendingDispatch(runtime, toolCallId);
 				const ids = results.flatMap((result) => result.exitCode === -1 && result.runId !== undefined ? [result.runId] : []);
-				const failures = results.flatMap((result, index) => {
+				const failures = results.flatMap((result, position) => {
 					if (result.exitCode === -1) return [];
 					const reason = getResultOutput(result).trim() || "Unknown startup failure.";
-					return [`- tasks[${index}] (${result.agent}) failed to start: ${reason.replace(/\n/g, "\n  ")}`];
+					return [`- tasks[${launch.tasks[position]!.index}] (${result.agent}) failed to start: ${reason.replace(/\n/g, "\n  ")}`];
 				});
 				if (ids.length === 0) {
 					throw new Error(mode === "single" ? getResultOutput(results[0]!) : `No subagents started.\n${failures.join("\n")}`);
 				}
 				const failureNotes = failures.length ? `\n\nLaunch failures:\n${failures.join("\n")}` : "";
+				const mergeNotes = launch.notes.length ? `${wait ? "\n\n" : "\n"}${launch.notes.join("\n")}` : "";
 				const details = makeDetails(mode)(results);
-				if (!wait) return { content: [{ type: "text", text: formatPhaseLeaseReceipt(ids, runtime.threads) + failureNotes }], details };
+				if (!wait) return { content: [{ type: "text", text: formatPhaseLeaseReceipt(ids, runtime.threads) + mergeNotes + failureNotes }], details };
 
 				const blocks = await awaitRunResultsAndFinalize(runtime, ids, signal, DEFAULT_MAX_RESULT_LINES, ctx.cwd, ctx, onUpdate
 					? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined);
 				const settled = results.map((result) => result.runId === undefined ? result : runtime.settledRuns.get(result.runId) ?? result);
 				return {
-					content: [{ type: "text", text: blocks + failureNotes }],
+					content: [{ type: "text", text: blocks + mergeNotes + failureNotes }],
 					details: { ...makeDetails(mode)(settled), awaited: true },
 					...(signal?.aborted || settled.some(isFailedResult) ? { isError: true } : {}),
 				};

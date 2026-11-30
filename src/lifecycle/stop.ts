@@ -42,6 +42,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		thread.lifecycleOperation = "stop";
 		thread.retired = true;
 		thread.state = "stopped";
+		thread.waitingFor = undefined;
 		runtime.releaseRunDelivery(runId);
 		const completion = thread.generationCompletion;
 		let releaseQuiescence!: () => void;

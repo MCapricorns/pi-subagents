@@ -98,6 +98,58 @@ describe("bounded background execution", () => {
 		assert.deepEqual(errors, [failure]);
 		assert.equal(queue.activeCount, 0);
 	});
+
+	it("waits in waitBeforeSlot without holding a concurrency slot and handles cancel and gate errors", async () => {
+		const queue = new BackgroundTaskQueue(2);
+		const gate = deferred();
+		const started: string[] = [];
+		const errors: unknown[] = [];
+		const waiting = queue.enqueue(async () => { started.push("gated"); }, undefined, {
+			waitBeforeSlot: async (signal) => {
+				if (signal.aborted) return;
+				await Promise.race([
+					gate.promise,
+					new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
+				]);
+			},
+		});
+		const cancelled = queue.enqueue(async () => { started.push("cancelled"); }, undefined, {
+			waitBeforeSlot: async (signal) => new Promise<void>((resolve) => {
+				if (signal.aborted) { resolve(); return; }
+				signal.addEventListener("abort", () => resolve(), { once: true });
+			}),
+		});
+		const failedGate = new Error("owner unresolved");
+		const errored = queue.enqueue(async () => { started.push("errored"); }, (err) => { errors.push(err); }, {
+			waitBeforeSlot: async () => { throw failedGate; },
+		});
+		const free1 = deferred();
+		const free2 = deferred();
+		queue.enqueue(async () => { started.push("free-1"); await free1.promise; });
+		queue.enqueue(async () => { started.push("free-2"); await free2.promise; });
+		try {
+			assert.deepEqual(started, ["free-1", "free-2"], "waiting tasks must not consume execution slots");
+			assert.equal(queue.activeCount, 2);
+			queue.cancel(cancelled);
+			await queue.waitForTask(cancelled);
+			await queue.waitForTask(errored);
+			assert.deepEqual(errors, [failedGate]);
+			gate.resolve();
+			free1.resolve();
+			free2.resolve();
+			await queue.waitForTask(waiting);
+			await queue.waitForIdle();
+			assert.deepEqual(started, ["free-1", "free-2", "gated"]);
+			assert.equal(queue.activeCount, 0);
+			assert.equal(queue.pendingCount, 0);
+		} finally {
+			gate.resolve();
+			free1.resolve();
+			free2.resolve();
+			queue.cancelAll();
+			await queue.waitForIdle();
+		}
+	});
 });
 
 describe("background task ownership", () => {

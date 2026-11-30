@@ -1,5 +1,23 @@
 # Changelog
 
+## 7.0.17
+
+- Stop making main rewrite briefs after a write-scope or capacity conflict
+  (one rejected five-task batch cost over three minutes of regeneration):
+  - Merge same-turn workers that would write the same files in the shared
+    checkout into one worker; two worktree workers stay parallel.
+  - Queue a new worker behind an overlapping running worker until it settles
+    instead of rejecting it, unless both run in worktrees. Only an interrupted
+    owner still rejects.
+  - Queue runs beyond the five free slots instead of rejecting them; one batch
+    still takes at most five tasks.
+  - Allow overlapping worker calls in the same turn; dispatch now orders them.
+- Stop inferring write targets from file names that contain a verb (such as
+  `split.mjs`) and from descriptive passives ("index.html is split into…").
+- Ask for concise briefs in the `task` parameter description.
+- Show only model, thinking level, state, and elapsed time on the widget row;
+  token and cost totals move out of the widget.
+
 ## 7.0.16
 
 - Calibrate tool guidelines, parameter descriptions, and `<subagents>` prompt

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fsPromises, { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -6,11 +7,13 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadBuiltinAgents } from "../src/delegation/agents.ts";
+import { formatPhaseLeaseReceipt } from "../src/delegation/prompt.ts";
 import { DEFAULT_CONFIG } from "../src/configuration/config.ts";
 import { createDispatchCore } from "../src/lifecycle/dispatch-core.ts";
 import { createRuntime } from "../src/lifecycle/runtime.ts";
 import { getThreadsManifestPath } from "../src/lifecycle/durable.ts";
-import { getSubagentsRoot } from "../src/execution/spawn.ts";
+import { emptyUsage, RunControl } from "../src/execution/run-control.ts";
+import { getResultOutput, getSubagentsRoot } from "../src/execution/spawn.ts";
 import { resetAutomaticCleanupClock } from "../src/isolation/cleanup.ts";
 import { monitor } from "../src/presentation/monitor.ts";
 
@@ -58,7 +61,7 @@ describe("dispatcher completion delivery", () => {
 		}
 	});
 
-	it("starts five disjoint shared writers concurrently, rejects a sixth while full, and admits new work after settlement", { timeout: 45_000 }, async (t) => {
+	it("runs five disjoint shared writers concurrently and queues a sixth until a slot frees", { timeout: 45_000 }, async (t) => {
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-concurrent-shared-"));
 		const previousScript = process.argv[1];
 		const pi = { on: () => undefined, getActiveTools: () => ["write"], getAllTools: () => [], sendMessage: () => undefined } as unknown as ExtensionAPI;
@@ -93,28 +96,21 @@ process.stdin.on("data", (chunk) => {
 			const core = createDispatchCore(runtime);
 			core.setEnvironment({ ctx: { cwd: root, scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: () => undefined } } as unknown as ExtensionContext, config: DEFAULT_CONFIG, agents: loadBuiltinAgents() });
 			const starts = await Promise.all(Array.from({ length: 6 }, (_, id) => core.startBackground("worker", "Write independent file " + id, root, "shared")));
-			assert.ok(starts.slice(0, 5).every((result) => result.runId !== undefined && result.exitCode === -1));
-			assert.equal(starts[5]?.exitCode, 1);
-			assert.match(starts[5]?.errorMessage ?? "", /concurrency limit of 5 active subagents is full/u);
-			assert.equal(runtime.threads.size, 5);
-			// Wait for all five concurrent children to reach the barrier before any finishes.
+			assert.ok(starts.every((result) => result.runId !== undefined && result.exitCode === -1), "a sixth run queues instead of being rejected");
+			assert.equal(runtime.threads.size, 6);
+			// Wait for five concurrent children to reach the barrier before any finishes; the sixth holds no slot yet.
 			while ((await readdir(root)).filter((name) => name.startsWith("started-")).length < 5) {
 				t.signal.throwIfAborted();
 				assert.deepEqual([...runtime.settledRuns.values()].filter((result) => result.exitCode !== 0).map((result) => result.errorMessage ?? result.stderr), [], "all five concurrent children must start successfully");
 				await new Promise((resolve) => setTimeout(resolve, 10));
 			}
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			assert.equal((await readdir(root)).filter((name) => name.startsWith("started-")).length, 5, "the sixth waits for a free slot");
 			assert.equal(runtime.settledRuns.size, 0);
 			await writeFile(join(root, "release"), "");
 			await runtime.backgroundQueue.waitForIdle();
-			assert.equal(runtime.settledRuns.size, 5);
-			assert.ok([...runtime.settledRuns.values()].every((result) => result.exitCode === 0));
-
-			// Once the five runs settle, slots reopen for remaining phases.
-			const sixth = await core.startBackground("worker", "Write independent file 5", root, "shared");
-			assert.ok(sixth.runId !== undefined && sixth.exitCode === -1);
-			await runtime.backgroundQueue.waitForIdle();
 			assert.equal(runtime.settledRuns.size, 6);
-			assert.equal(runtime.settledRuns.get(sixth.runId)?.exitCode, 0);
+			assert.ok([...runtime.settledRuns.values()].every((result) => result.exitCode === 0));
 		} finally {
 			process.argv[1] = previousScript;
 			await writeFile(join(root, "release"), "");
@@ -185,8 +181,208 @@ process.stdin.on("data", (chunk) => {
 				process.argv[1] = previousScript;
 				await runtime.shutdown();
 				monitor.clear();
+				await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 				await rm(root, { recursive: true, force: true });
 			}
 		});
 	}
+
+	it("queues overlapping writers without starving free slots and aborts if an awaited owner retains a failed integration", { timeout: 30_000 }, async (t) => {
+		const root = await mkdtemp(join(tmpdir(), "pi-subagents-write-wait-"));
+		const previousScript = process.argv[1];
+		const pi = { on: () => undefined, getActiveTools: () => ["read", "write"], getAllTools: () => [], sendMessage: () => undefined } as unknown as ExtensionAPI;
+		const runtime = createRuntime(pi, join(root, "pi-subagents.json"));
+		try {
+			await mkdir(join(root, "src"), { recursive: true });
+			await writeFile(join(root, "src", "a.ts"), "initial");
+			const child = join(root, "child.mjs");
+			await writeFile(child, `
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+process.stdin.setEncoding("utf8");
+let buffer = "";
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\\n")) >= 0) {
+    const command = JSON.parse(buffer.slice(0, index));
+    buffer = buffer.slice(index + 1);
+    if (command.type !== "prompt") continue;
+    send({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+    send({ type: "agent_start" });
+    if (command.message.includes("HOLD-A")) {
+      writeFileSync(join(process.cwd(), "started-a"), "");
+      const timer = setInterval(() => {
+        if (!existsSync(join(process.cwd(), "release-a"))) return;
+        clearInterval(timer);
+        writeFileSync(join(process.cwd(), "src", "a.ts"), "updated-by-owner");
+        send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "owner done" }], stopReason: "stop" } });
+        send({ type: "agent_settled" });
+      }, 10);
+      continue;
+    }
+    const text = command.message.includes("WAIT-A")
+      ? readFileSync(join(process.cwd(), "src", "a.ts"), "utf8")
+      : "disjoint done";
+    send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } });
+    send({ type: "agent_settled" });
+  }
+});`, "utf8");
+			process.argv[1] = child;
+			const core = createDispatchCore(runtime);
+			core.setEnvironment({ ctx: { cwd: root, scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: () => undefined } } as unknown as ExtensionContext, config: DEFAULT_CONFIG, agents: loadBuiltinAgents() });
+
+			const owner = await core.startBackground("worker", "Edit src/a.ts HOLD-A", root, "shared");
+			assert.ok(owner.runId);
+			while (!(await readdir(root)).includes("started-a")) {
+				t.signal.throwIfAborted();
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+
+			// Queue 4 overlapping writers behind #1; none may hold an execution slot.
+			const waiters = await Promise.all([1, 2, 3, 4].map((step) =>
+				core.startBackground("worker", `Edit src/a.ts WAIT-A step ${step}`, root, "shared")));
+			assert.equal(runtime.backgroundQueue.activeCount, 1, "write-blocked runs must not occupy execution slots");
+			assert.match(formatPhaseLeaseReceipt([waiters[0]!.runId!], runtime.threads), new RegExp(`queued after #${owner.runId} \\(src/a\\.ts\\)`, "u"));
+
+			// An unrelated run must execute and finish immediately while #1 is still blocked.
+			const disjoint = await core.startBackground("researcher", "Inspect src/other.ts DISJOINT", root, "shared");
+			assert.ok(disjoint.runId);
+			await runtime.threads.get(disjoint.runId)!.generationCompletion;
+			assert.equal(runtime.settledRuns.get(disjoint.runId)?.exitCode, 0);
+			assert.equal(runtime.settledRuns.has(owner.runId), false, "disjoint run finished while overlapping writers were still blocked");
+
+			await writeFile(join(root, "release-a"), "");
+			await runtime.backgroundQueue.waitForIdle();
+			assert.equal(getResultOutput(runtime.settledRuns.get(waiters[0]!.runId!)!), "updated-by-owner");
+			assert.equal(runtime.threads.get(waiters[0]!.runId!)?.waitingFor, undefined);
+
+			// An awaited owner that fails with a retained worktree must abort queued waiters instead of letting them proceed.
+			let settleSynthetic!: () => void;
+			const syntheticId = 900;
+			runtime.threads.set(syntheticId, {
+				id: syntheticId,
+				generation: 1,
+				agentName: "worker",
+				task: "Edit src/retained.ts",
+				cwd: root,
+				executionCwd: root,
+				isolation: "worktree",
+				state: "running",
+				control: new RunControl("Edit src/retained.ts"),
+				generationCompletion: new Promise<void>((resolve) => { settleSynthetic = resolve; }),
+				lifecycleVersion: 0,
+				elapsedMs: 0,
+				finalizeIsolation: async () => undefined,
+			});
+			const blockedWaiter = await core.startBackground("worker", "Update src/retained.ts after synthetic owner", root, "shared");
+			assert.ok(blockedWaiter.runId);
+			const synthetic = runtime.threads.get(syntheticId)!;
+			synthetic.state = "failed";
+			synthetic.lastResult = {
+				agent: "worker", task: synthetic.task, exitCode: 1, messages: [], stderr: "conflict", usage: emptyUsage(),
+				integrationStatus: "retained",
+			};
+			settleSynthetic();
+			await runtime.threads.get(blockedWaiter.runId)!.generationCompletion;
+			const abortedResult = runtime.settledRuns.get(blockedWaiter.runId)!;
+			assert.equal(abortedResult.exitCode, 1);
+			assert.match(abortedResult.errorMessage ?? "", /failed to integrate its worktree changes for src\/retained\.ts/u);
+		} finally {
+			process.argv[1] = previousScript;
+			await writeFile(join(root, "release-a"), "").catch(() => undefined);
+			await runtime.shutdown();
+			monitor.clear();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("re-snapshots the worktree baseline instead of reusing a batch baselineCache after waiting for an overlapping shared writer", { timeout: 30_000 }, async (t) => {
+		const root = await mkdtemp(join(tmpdir(), "pi-subagents-baseline-wait-"));
+		const repo = join(root, "repo");
+		const previousScript = process.argv[1];
+		const pi = { on: () => undefined, getActiveTools: () => ["read", "write"], getAllTools: () => [], sendMessage: () => undefined } as unknown as ExtensionAPI;
+		const runtime = createRuntime(pi, join(root, "pi-subagents.json"));
+		try {
+			await mkdir(join(repo, "src"), { recursive: true });
+			execFileSync("git", ["init"], { cwd: repo, stdio: "ignore" });
+			execFileSync("git", ["config", "user.name", "Test"], { cwd: repo, stdio: "ignore" });
+			execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: repo, stdio: "ignore" });
+			await writeFile(join(repo, "src", "a.ts"), "v1");
+			await writeFile(join(repo, "src", "b.ts"), "v1");
+			execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
+			execFileSync("git", ["commit", "-m", "initial"], { cwd: repo, stdio: "ignore" });
+
+			const child = join(root, "child.mjs");
+			await writeFile(child, `
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+process.stdin.setEncoding("utf8");
+let buffer = "";
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\\n")) >= 0) {
+    const command = JSON.parse(buffer.slice(0, index));
+    buffer = buffer.slice(index + 1);
+    if (command.type !== "prompt") continue;
+    send({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+    send({ type: "agent_start" });
+    if (command.message.includes("SHARED-A")) {
+      writeFileSync(join(process.cwd(), "started-shared"), "");
+      const timer = setInterval(() => {
+        if (!existsSync(join(process.cwd(), "release-shared"))) return;
+        clearInterval(timer);
+        writeFileSync(join(process.cwd(), "src", "a.ts"), "v2-from-shared");
+        send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "shared updated" }], stopReason: "stop" } });
+        send({ type: "agent_settled" });
+      }, 10);
+      continue;
+    }
+    const text = command.message.includes("WT-A")
+      ? readFileSync(join(process.cwd(), "src", "a.ts"), "utf8")
+      : "wt-b done";
+    send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } });
+    send({ type: "agent_settled" });
+  }
+});`, "utf8");
+			process.argv[1] = child;
+			const core = createDispatchCore(runtime);
+			core.setEnvironment({ ctx: { cwd: repo, scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: () => undefined } } as unknown as ExtensionContext, config: DEFAULT_CONFIG, agents: loadBuiltinAgents() });
+
+			const shared = await core.startBackground("worker", "Edit src/a.ts SHARED-A", repo, "shared");
+			assert.ok(shared.runId);
+			while (!(await readdir(repo)).includes("started-shared")) {
+				t.signal.throwIfAborted();
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+
+			// Batch shares one baselineCache: wtB populates it before shared writes v2,
+			// while wtA waits for shared and must NOT reuse wtB's stale v1 snapshot.
+			const baselineCache = new Map<string, string>();
+			const [wtB, wtA] = await Promise.all([
+				core.startBackground("worker", "Edit src/b.ts WT-B", repo, "worktree", { baselineCache }),
+				core.startBackground("worker", "Edit src/a.ts WT-A", repo, "worktree", { baselineCache }),
+			]);
+			assert.ok(wtB.runId && wtA.runId);
+			await runtime.threads.get(wtB.runId)!.generationCompletion;
+			assert.equal(baselineCache.size, 1, "sibling worktree populated the shared batch baselineCache");
+
+			await writeFile(join(repo, "release-shared"), "");
+			await runtime.backgroundQueue.waitForIdle();
+			const wtAResult = runtime.settledRuns.get(wtA.runId)!;
+			assert.equal(wtAResult.exitCode, 0, wtAResult.errorMessage ?? wtAResult.stderr);
+			assert.equal(getResultOutput(wtAResult), "v2-from-shared", "waited worktree must see the shared writer's finished edits");
+		} finally {
+			process.argv[1] = previousScript;
+			await writeFile(join(repo, "release-shared"), "").catch(() => undefined);
+			await runtime.shutdown();
+			monitor.clear();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 });

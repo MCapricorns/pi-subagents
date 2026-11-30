@@ -15,15 +15,14 @@ import { ensureSafeSubagentsRoot, findSessionFile, getProjectRoot, getResultErro
 import { createOwnedTempDir } from "../isolation/temp-hygiene.ts";
 import type { DispatchCore } from "./dispatch-core.ts";
 import { awaitRunResultsAndFinalize, WaitSchema } from "./await-results.ts";
-import { findWriteScopeConflict } from "./lease-guard.ts";
 import { isSettlingThread } from "./cancellation.ts";
+import { findWriteScopeOwners } from "./lease-guard.ts";
 import { stopThreads } from "./stop.ts";
 import { formatExpandedBrief } from "../presentation/format.ts";
 import { emptyUsage } from "../execution/run-control.ts";
 import { formatDuration, formatTaskSummary, monitor } from "../presentation/monitor.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
 import {
-	concurrencyAdmissionConflict,
 	dispatchCapacity,
 	formatRuntimeCompletionBlock,
 	isActiveThread,
@@ -110,6 +109,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 					executionCwd: thread.executionCwd,
 					taskSummary: formatTaskSummary(thread.task, 80, false),
 					state,
+					waitingFor: thread.waitingFor,
 					activity: live?.activity,
 					recentActivity: live?.recentActivity ?? [],
 					lastSteering: thread.lastSteering,
@@ -136,7 +136,9 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			const text = runs.length === 0
 				? params.id === undefined ? "No subagent runs in this parent session." : `No subagent run matches #${params.id}.`
 				: runs.map((run) => {
-					const wait = run.state === "queued" ? " — starting" : "";
+					const wait = run.state === "queued"
+						? (run.waitingFor ? ` — waiting for ${run.waitingFor}` : " — starting")
+						: "";
 					const lines = [`#${run.id} ${run.agent} · ${run.state} · ${formatDuration(run.elapsedMs)}${wait}`, `  task: ${run.taskSummary}`];
 					if (run.isolationNote) lines.push(`  isolation: ${run.isolationNote}`);
 					if (run.lastSteering) lines.push(`  last steering: ${run.lastSteering.disposition} · acknowledged ${formatDuration(Math.max(0, Date.now() - run.lastSteering.acknowledgedAt))} ago${run.lastSteering.requestId ? ` · request ${run.lastSteering.requestId}` : ""} · ${run.lastSteering.message}`);
@@ -221,10 +223,8 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			const task = `Follow-up to run #${thread.id}:\n${params.message}`;
 			const duplicate = duplicatePhaseConflict(runtime.threads.values(), task, thread.cwd);
 			if (duplicate) return fail(duplicate);
-			const writeConflict = findWriteScopeConflict(runtime, thread.agentName, params.message, thread.cwd, thread.id);
-			if (writeConflict) return fail(writeConflict);
-			const capacityConflict = concurrencyAdmissionConflict(runtime, 1);
-			if (capacityConflict) return fail(`Could not continue #${thread.id}: ${capacityConflict}`);
+			const { blocked } = findWriteScopeOwners(runtime, thread.agentName, task, thread.cwd);
+			if (blocked) return fail(blocked);
 			const context = params.context ?? "auto";
 			const sourceFile = context !== "summary" && thread.sessionDir && thread.sessionId
 				? findSessionFile(thread.sessionDir, thread.sessionId) : undefined;
@@ -279,8 +279,9 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 					};
 				}
 				const { available } = dispatchCapacity(runtime.threads.values());
+				const waitingFor = runtime.threads.get(result.runId)?.waitingFor;
 				return {
-					content: [{ type: "text" as const, text: `${receipt} started.\n${formatDispatchSlots(available)} Continue only disjoint work without touching leased files; if none remains, end your turn now without tool calls or polling — its result arrives automatically.` }], details,
+					content: [{ type: "text" as const, text: `${receipt} ${waitingFor ? `queued after ${waitingFor}` : "started"}.\n${formatDispatchSlots(available)} Continue only disjoint work without touching leased files; if none remains, end your turn now without tool calls or polling — its result arrives automatically.` }], details,
 				};
 			} catch (error) {
 				if (copyDir) await rm(copyDir, { recursive: true, force: true }).catch(() => undefined);

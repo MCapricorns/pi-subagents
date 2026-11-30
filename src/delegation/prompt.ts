@@ -28,6 +28,7 @@ export interface PhaseLeaseSource {
 	state: ThreadState;
 	lifecycleOperation?: ThreadLifecycleOperation;
 	retired?: boolean;
+	waitingFor?: string;
 }
 
 interface DuplicateDispatch {
@@ -101,10 +102,11 @@ export function duplicateDispatchRemedy(owner: PhaseLeaseSource): string {
 	}
 }
 
-function displayLeaseState(source: Pick<PhaseLeaseSource, "state" | "lifecycleOperation">): string {
+function displayLeaseState(source: Pick<PhaseLeaseSource, "state" | "lifecycleOperation" | "waitingFor">): string {
 	return source.lifecycleOperation === "settle" ? "settling"
 		: source.lifecycleOperation === "stop" ? "stopping"
-			: source.state === "parked" ? "interrupted" : source.state;
+			: source.state === "parked" ? "interrupted"
+				: source.state === "queued" && source.waitingFor ? `queued after ${source.waitingFor}` : source.state;
 }
 
 /** A follow-up can check ownership before copying history. Fresh admission
@@ -157,7 +159,9 @@ export function formatPhaseLeaseReceipt(runIds: readonly number[], threads: Read
 }
 
 export function formatDispatchSlots(available: number): string {
-	return `Dispatch slots: ${available}/${MAX_CONCURRENT_SUBAGENTS} free.`;
+	return available > 0
+		? `Dispatch slots: ${available}/${MAX_CONCURRENT_SUBAGENTS} free.`
+		: `Dispatch slots: 0/${MAX_CONCURRENT_SUBAGENTS} free; new runs queue until a slot frees.`;
 }
 
 /** Concrete dispatch triggers per role, listed only for enabled roles. */

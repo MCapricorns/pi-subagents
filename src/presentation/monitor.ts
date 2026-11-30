@@ -19,7 +19,7 @@ import type { IsolationMode, WorktreeFinalizationStatus } from "../isolation/wor
 // Types
 // ---------------------------------------------------------------------------
 
-/** A queued run is preparing its child process; execution has no capacity wait. */
+/** A queued run is waiting for a write owner, a concurrency slot, or child startup. */
 type RunStatus = "queued" | "running" | "interrupting" | "parked" | "done" | "failed";
 
 export function isRunActiveStatus(status: RunStatus): boolean {

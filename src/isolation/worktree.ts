@@ -724,6 +724,17 @@ async function createWorktreeBaseline(
 	}
 }
 
+/** Whether automatic isolation would get a worktree in `cwd` (a Git
+ * repository with a committed HEAD). Any probe failure counts as unavailable. */
+export async function isWorktreeAvailable(cwd: string, runner: CommandRunner = runCommand): Promise<boolean> {
+	try {
+		await resolveWorktreeTarget(cwd, runner);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Create a detached worktree from the caller's current non-ignored files. The
  * returned cwd mirrors the caller's subdirectory inside that new worktree.

@@ -15,6 +15,7 @@ interface PendingTask {
 export class BackgroundTaskQueue {
 	private readonly concurrency: number;
 	private readonly pending: PendingTask[] = [];
+	private readonly waiting = new Set<AbortController>();
 	private readonly executing = new Set<AbortController>();
 	private readonly owned = new Set<AbortController>();
 	private readonly completions = new WeakMap<AbortController, Promise<void>>();
@@ -25,7 +26,11 @@ export class BackgroundTaskQueue {
 		this.concurrency = Math.max(1, Math.floor(concurrency));
 	}
 
-	enqueue(task: BackgroundTask, onError?: (error: unknown) => void | Promise<void>): AbortController {
+	enqueue(
+		task: BackgroundTask,
+		onError?: (error: unknown) => void | Promise<void>,
+		options?: { waitBeforeSlot?: (signal: AbortSignal) => Promise<void> },
+	): AbortController {
 		const controller = new AbortController();
 		if (this.stopped) {
 			controller.abort();
@@ -35,7 +40,35 @@ export class BackgroundTaskQueue {
 		let complete!: () => void;
 		this.completions.set(controller, new Promise<void>((resolve) => { complete = resolve; }));
 		this.owned.add(controller);
-		this.pending.push({ task, controller, complete, onError });
+		const entry: PendingTask = { task, controller, complete, onError };
+		if (options?.waitBeforeSlot) {
+			this.waiting.add(controller);
+			void (async () => options.waitBeforeSlot!(controller.signal))()
+				.then(
+					() => {
+						if (!this.waiting.delete(controller)) return;
+						if (this.stopped || controller.signal.aborted) {
+							this.owned.delete(controller);
+							complete();
+							this.resolveIdleIfDone();
+							return;
+						}
+						this.pending.push(entry);
+						this.drain();
+					},
+					async (error: unknown) => {
+						if (!this.waiting.delete(controller)) return;
+						if (!controller.signal.aborted) {
+							try { await onError?.(error); } catch { /* error reporting must not strand ownership */ }
+						}
+						this.owned.delete(controller);
+						complete();
+						this.resolveIdleIfDone();
+					},
+				);
+			return controller;
+		}
+		this.pending.push(entry);
 		this.drain();
 		return controller;
 	}
@@ -49,7 +82,7 @@ export class BackgroundTaskQueue {
 
 	get activeCount(): number { return this.executing.size; }
 
-	get pendingCount(): number { return this.pending.length; }
+	get pendingCount(): number { return this.pending.length + this.waiting.size; }
 
 	cancel(controller: AbortController | undefined): void {
 		if (!controller) return;

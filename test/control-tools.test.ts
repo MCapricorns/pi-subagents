@@ -535,7 +535,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		}
 	});
 
-	it("allows steering an active run at 5/5 capacity while blocking a 6th follow-up continuation", async () => {
+	it("allows steering an active run at 5/5 capacity and queues a 6th follow-up continuation", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-followup-cap-"));
 		let starts = 0;
 		const core = { setEnvironment() {}, async startBackground() { starts++; return { runId: 90 }; } } as unknown as DispatchCore;
@@ -556,11 +556,20 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			assert.equal(steered.isError, undefined);
 			assert.match(resultText(steered), /Received by #3/u);
 
-			const blocked = await execute(tools.get("subagent_message")!, { id: 6, message: "Spawn sixth run" });
-			assert.equal(blocked.isError, true);
-			assert.match(resultText(blocked), /concurrency limit of 5 active subagents is full/u);
-			assert.equal(starts, 0);
-			assert.equal(existsSync(join(getProjectRoot(join(root, "config.json"), completed.cwd), "sessions")), false, "rejected follow-up must not copy session files");
+			const queued = await execute(tools.get("subagent_message")!, { id: 6, message: "Spawn sixth run" });
+			assert.equal(queued.isError, undefined);
+			assert.match(resultText(queued), /Follow-up #90 from #6 with its retained session started\.\nDispatch slots: 0\/5 free; new runs queue until a slot frees\./u);
+			assert.equal(starts, 1);
+
+			// When the queued follow-up is waiting on an overlapping writer, both follow-up receipt and status show waitingFor.
+			const queuedThread = makeThread(90, "queued");
+			queuedThread.waitingFor = "#1 (src/a.ts)";
+			runtime.threads.set(90, queuedThread);
+			const status = await execute(tools.get("subagent_status")!, { id: 90 });
+			assert.match(resultText(status), /#90 worker · queued · \S+ — waiting for #1 \(src\/a\.ts\)/u);
+			const waitedFollowUp = await execute(tools.get("subagent_message")!, { id: 6, message: "Spawn seventh run" });
+			assert.equal(waitedFollowUp.isError, undefined);
+			assert.match(resultText(waitedFollowUp), /Follow-up #90 from #6 with its retained session queued after #1 \(src\/a\.ts\)\./u);
 		} finally { await shutdown(runtime); await rm(root, { recursive: true, force: true }); }
 	});
 });

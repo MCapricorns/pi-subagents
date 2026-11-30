@@ -12,7 +12,7 @@ const plainTheme = {
 } as unknown as Theme;
 
 describe("widget run rows", () => {
-	it("places model, thinking strength, and token/cost usage at a fixed position before running", () => {
+	it("shows only model, thinking strength, state, and elapsed time on the right", () => {
 		const now = 10_000;
 		const run: RunView = {
 			id: 7,
@@ -30,13 +30,14 @@ describe("widget run rows", () => {
 		const noActivity = formatSubagentWidgetLines([run], plainTheme, 160, now);
 		assert.equal(noActivity.length, 2, "no empty detail line when activity and worktree are absent");
 		assert.match(noActivity[0]!, /Subagents.*1 running/u);
-		assert.match(noActivity[1]!, /#7.*worker.*openai\/gpt-5\.4 · think:high · ↑12\.4k ↓1\.2k R8\.0k \$0\.0421 · running · 1s$/u);
+		assert.match(noActivity[1]!, /#7.*worker.*openai\/gpt-5\.4 · think:high · running · 1s$/u);
+		assert.doesNotMatch(noActivity[1]!, /↑|↓|R8|\$/u, "token and cost telemetry stay out of the widget");
 
 		const shortAct = formatSubagentWidgetLines([{ ...run, activity: "thinking" }], plainTheme, 160, now);
 		const longAct = formatSubagentWidgetLines([{ ...run, activity: "read src/configuration/some/very/deep/nested/file.ts" }], plainTheme, 160, now);
 		assert.equal(shortAct.length, 3);
 		assert.equal(longAct.length, 3);
-		assert.equal(shortAct[1], longAct[1], "dynamic activity updates must not shift model, thinking, usage, or running");
+		assert.equal(shortAct[1], longAct[1], "dynamic activity updates must not shift model, thinking, or running");
 		assert.match(shortAct[2]!, /↳ thinking$/u);
 		assert.match(longAct[2]!, /↳ read src\/configuration\/some\/very\/deep\/nested\/file\.ts$/u);
 	});

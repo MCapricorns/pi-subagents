@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { rm } from "node:fs/promises";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SubagentsConfig } from "../src/configuration/config.ts";
@@ -6,7 +7,7 @@ import { loadBuiltinAgents, type AgentConfig } from "../src/delegation/agents.ts
 import { registerSubagentTool } from "../src/delegation/dispatch.ts";
 import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
 import { findDuplicateDispatch, type PhaseLeaseSource } from "../src/delegation/prompt.ts";
-import { buildResumePrompt } from "../src/execution/spawn.ts";
+import { buildResumePrompt, getSubagentsRoot } from "../src/execution/spawn.ts";
 import { createBackgroundDispatcher } from "../src/lifecycle/thread-lifecycle.ts";
 import { monitor } from "../src/presentation/monitor.ts";
 
@@ -279,7 +280,7 @@ describe("duplicate dispatch", () => {
 		}
 	});
 
-	it("enforces the five-subagent concurrency limit atomically while ignoring settling and parked threads", async () => {
+	it("caps one batch at five tasks and queues runs beyond free slots instead of rejecting them", async () => {
 		let tool: any;
 		const pi = {
 			on: () => undefined,
@@ -324,34 +325,25 @@ describe("duplicate dispatch", () => {
 				tool.execute("call-over-batch", {
 					tasks: Array.from({ length: 6 }, (_, index) => ({ agent: "researcher", task: `Batch task ${index}` })),
 				}, new AbortController().signal, () => undefined, ctx),
-				/requested 6 tasks, exceeding the maximum concurrency of 5/u,
+				/requested 6 tasks, exceeding the per-call limit of 5/u,
 			);
 			assert.equal(startedCount, 0);
 
-			await assert.rejects(
-				tool.execute("call-over-active", {
-					tasks: [
-						{ agent: "researcher", task: "Disjoint A" },
-						{ agent: "researcher", task: "Disjoint B" },
-						{ agent: "researcher", task: "Disjoint C" },
-					],
-				}, new AbortController().signal, () => undefined, ctx),
-				/3\/5 subagents are already active \(#1, #2, #3\), leaving 2 free slots for 3 requested tasks/u,
-			);
-			assert.equal(startedCount, 0, "batch admission must reject atomically before starting any task");
-
-			const admitted = await tool.execute("call-fits-slots", {
+			// Three active runs leave two free slots; the third task queues instead of forcing a rewrite.
+			const queued = await tool.execute("call-over-active", {
 				tasks: [
 					{ agent: "researcher", task: "Disjoint A" },
 					{ agent: "researcher", task: "Disjoint B" },
+					{ agent: "researcher", task: "Disjoint C" },
 				],
 			}, new AbortController().signal, () => undefined, ctx);
-			assert.equal(startedCount, 2);
-			assert.equal(admitted.details.results.length, 2);
+			assert.equal(startedCount, 3);
+			assert.equal(queued.details.results.length, 3);
 		} finally {
 			runtime.threads.clear();
 			await runtime.shutdown();
 			monitor.clear();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 		}
 	});
 });

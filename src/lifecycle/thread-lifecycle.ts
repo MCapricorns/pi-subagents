@@ -14,7 +14,7 @@ import { DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_RESULT_LINES, errorMessage, loadC
 import { dispatchFailedResult, failedStartResult, queuedResult } from "../presentation/format.ts";
 import { formatTaskSummary, monitor } from "../presentation/monitor.ts";
 import { duplicatePhaseConflict } from "../delegation/prompt.ts";
-import { clearThreadLease, findWriteScopeConflict } from "./lease-guard.ts";
+import { clearThreadLease, findUnresolvedWriteOwner, findWriteScopeOwners, waitForWriteOwners, writeOwnersToWait } from "./lease-guard.ts";
 import { persistRecoveryRecords, recoveryRecordFromFinalization } from "../isolation/recovery.ts";
 import { acquireDirectoryOccupancyLock } from "../isolation/temp-hygiene.ts";
 import { type SubagentRuntime, type SubagentThread, type ThreadState } from "./runtime.ts";
@@ -30,7 +30,6 @@ import {
 	type SubagentLiveEvent,
 } from "../execution/spawn.ts";
 import {
-	concurrencyAdmissionConflict,
 	formatRuntimeCompletionBlock,
 	persistThreadCheckpoint,
 	resolveDispatchModelRoute,
@@ -54,6 +53,10 @@ import {
  * tail; the completion block and its result file carry the full text. */
 function notifyDetail(errorMessage: string | undefined, fallback: string): string {
 	return formatTaskSummary(errorMessage?.trim() || fallback, 300, false);
+}
+
+function formatWriteWait(owners: ReadonlyArray<{ id: number; path: string }>): string {
+	return owners.map((owner) => `#${owner.id} (${owner.path})`).join(", ");
 }
 
 interface BackgroundDispatcherOptions {
@@ -103,12 +106,10 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 		}
 		const duplicate = duplicatePhaseConflict(runtime.threads.values(), task, originalCwd);
 		if (duplicate) return failedStartResult(agentName, task, duplicate);
-		const writeConflict = findWriteScopeConflict(runtime, agent.name, task, originalCwd);
-		if (writeConflict) return failedStartResult(agentName, task, writeConflict);
-		const capacityConflict = concurrencyAdmissionConflict(runtime, 1);
-		if (capacityConflict) {
-			return failedStartResult(agentName, task, `Subagent dispatch rejected: ${capacityConflict}`);
-		}
+		// Overlapping live writers queue this run instead of rejecting it, so main
+		// never rewrites a brief; only an interrupted owner still blocks.
+		const writeOwners = findWriteScopeOwners(runtime, agent.name, task, originalCwd);
+		if (writeOwners.blocked) return failedStartResult(agentName, task, writeOwners.blocked);
 		try {
 			ensureSafeSubagentsRoot(runtime.configPath);
 		} catch (error) {
@@ -174,6 +175,11 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 			finalizeIsolation: async () => undefined,
 		};
 		runtime.threads.set(runId, thread);
+		const initialOwners = writeOwnersToWait(runtime, writeOwners.waitFor, isolation === "worktree");
+		if (initialOwners.length > 0) {
+			thread.waitingFor = formatWriteWait(initialOwners);
+			monitor.setActivity(runId, `waiting for ${thread.waitingFor}`);
+		}
 		runtime.registerRunLock(runId, acquireDirectoryOccupancyLock(sessionsRoot, `.active-${process.pid}-run-${runId}.lock`));
 		if (thread.sessionDir) runtime.retainSession({ sessionDir: thread.sessionDir, sessionId: thread.sessionId });
 		const installCurrentLifecycle = (): void => installThreadLifecycle(thread, {
@@ -244,16 +250,70 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 			}
 		};
 
+		let enqueueReturned = false;
+		let waitedForOwners = initialOwners.length > 0;
+		// Wait for overlapping write owners before claiming an execution slot so
+		// blocked writers never starve unrelated researchers or disjoint workers.
+		const waitBeforeSlot = initialOwners.length > 0
+			? async (backgroundSignal: AbortSignal): Promise<void> => {
+				try {
+					await waitForWriteOwners(runtime, initialOwners.map((owner) => owner.id), backgroundSignal);
+					if (backgroundSignal.aborted || runtime.threads.get(runId)?.generation !== generation) return;
+					const unresolved = findUnresolvedWriteOwner(runtime, initialOwners);
+					if (unresolved) throw new Error(unresolved);
+				} finally {
+					thread.waitingFor = undefined;
+					if (!backgroundSignal.aborted && runtime.threads.get(runId)?.generation === generation) {
+						monitor.setActivity(runId, "");
+					}
+				}
+			}
+			: undefined;
+
 		const runGeneration = async (backgroundSignal: AbortSignal, releaseSlot: () => void): Promise<void> => {
+			// A batch baselineCache is safe only when this run started immediately
+			// without waiting behind a write owner or a full concurrency queue.
+			const startedImmediately = !enqueueReturned && !waitedForOwners;
 			let enteredSettlement = false;
+			/** Hold this run until overlapping earlier writers settle; false when stopped or replaced meanwhile. */
+			const awaitWriteOwners = async (ownWorktree: boolean): Promise<boolean> => {
+				const dynamic = findWriteScopeOwners(runtime, agent.name, task, originalCwd, runId);
+				if (dynamic.blocked) throw new Error(dynamic.blocked);
+				const merged = new Map<number, { id: number; path: string }>();
+				for (const owner of writeOwners.waitFor) merged.set(owner.id, owner);
+				for (const owner of dynamic.waitFor) {
+					if (!merged.has(owner.id)) merged.set(owner.id, owner);
+				}
+				const owners = writeOwnersToWait(runtime, [...merged.values()], ownWorktree);
+				if (owners.length === 0) {
+					thread.waitingFor = undefined;
+					return runtime.threads.get(runId)?.generation === generation && !backgroundSignal.aborted;
+				}
+				waitedForOwners = true;
+				thread.waitingFor = formatWriteWait(owners);
+				monitor.setActivity(runId, `waiting for ${thread.waitingFor}`);
+				try {
+					await waitForWriteOwners(runtime, owners.map((owner) => owner.id), backgroundSignal);
+				} finally {
+					thread.waitingFor = undefined;
+					if (runtime.threads.get(runId)?.generation === generation && !backgroundSignal.aborted) {
+						monitor.setActivity(runId, "");
+					}
+				}
+				if (runtime.threads.get(runId)?.generation !== generation || backgroundSignal.aborted) return false;
+				const unresolved = findUnresolvedWriteOwner(runtime, owners);
+				if (unresolved) throw new Error(unresolved);
+				return true;
+			};
 			try {
 			if (runtime.threads.get(runId)?.generation !== generation) return;
+			if (!(await awaitWriteOwners(isolation === "worktree"))) return;
 			if (isolation === "worktree" && !worktree) {
 				let prepared: WorktreeIsolation | undefined;
 				try {
 					prepared = await createWorktreeIsolation(originalCwd, {
 						tempBaseDir: worktreesRoot,
-						baselineCache: startOptions.baselineCache,
+						baselineCache: startedImmediately && !waitedForOwners ? startOptions.baselineCache : undefined,
 					});
 				} catch (error) {
 					if (!startOptions.automaticIsolation || !(error instanceof WorktreeUnavailableError)) throw error;
@@ -266,6 +326,8 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 					monitor.setIsolation(runId, "shared");
 					safeNotify(runCtx.ui, `#${runId}: ${pending.isolationNote}`, "info");
 					installCurrentLifecycle();
+					// Writers skipped above as independent worktrees now share this checkout.
+					if (!(await awaitWriteOwners(false))) return;
 				}
 				if (prepared) {
 					if (runtime.threads.get(runId)?.generation !== generation || backgroundSignal.aborted) {
@@ -399,7 +461,9 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 					/* a second delivery failure must not throw through the queue */
 				}
 			},
+			waitBeforeSlot ? { waitBeforeSlot } : undefined,
 		);
+		enqueueReturned = true;
 		thread.queueController = queueController;
 		thread.generationCompletion = runtime.backgroundQueue.waitForTask(queueController);
 		return pending;
