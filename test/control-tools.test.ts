@@ -277,6 +277,7 @@ describe("subagent_message", () => {
 			const response = await execute(tools.get("subagent_message")!, { id: 61, message: "Check the caller too" });
 			assert.equal(received, "Check the caller too");
 			assert.match(resultText(response), /Received by #61.*queued.*Model execution is not yet confirmed/u);
+			assert.match(resultText(response), /Leave the run's owned work to the child/u);
 			assert.equal(response.details.steering.requestId, "steer-61");
 			const status = await execute(tools.get("subagent_status")!, { id: 61 });
 			assert.match(resultText(status), /last steering: queued.*request steer-61.*Check the caller too/u);

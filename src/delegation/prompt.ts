@@ -151,7 +151,8 @@ export function formatPhaseLeaseReceipt(runIds: readonly number[], threads: Read
 	const { available } = dispatchCapacity(threads.values());
 	return [
 		`Accepted ${count} subagent ${count === 1 ? "run" : "runs"}`, ...accepted.map(leaseLine),
-		formatDispatchSlots(available), "Continue only disjoint work. Results return automatically after settlement.",
+		formatDispatchSlots(available),
+		"Continue only disjoint work; do not read, edit, or check what these runs own. If no unrelated work remains, end your turn now without tool calls or polling — results return automatically after settlement.",
 	].join("\n");
 }
 
@@ -161,8 +162,8 @@ export function formatDispatchSlots(available: number): string {
 
 /** Concrete dispatch triggers per role, listed only for enabled roles. */
 const TYPICAL_WORK: Readonly<Record<string, string>> = {
-	researcher: "mapping unfamiliar code, auditing diffs, tracing callers or usages, reading multiple files, docs or web lookups.",
-	worker: "bounded fixes, feature slices with acceptance criteria, tests, docs, mechanical refactors, running and fixing checks.",
+	researcher: "mapping code, auditing diffs, tracing callers, reading multiple files, docs/web lookups.",
+	worker: "bounded fixes, feature slices with acceptance criteria, tests, docs, refactors, running/fixing checks.",
 };
 
 function delegationBody(agents: AgentConfig[]): string {
@@ -173,16 +174,16 @@ function delegationBody(agents: AgentConfig[]): string {
 		"Dispatch by default for substantive legwork so main stays on planning, judgment, and review.",
 		...(hasResearcher && hasWorker ? ["Use `researcher` before planning on unfamiliar code instead of reading many files in main; dispatch `worker` once paths and acceptance criteria are clear."] : []),
 		...agents.flatMap((agent) => TYPICAL_WORK[agent.name] ? [`Typical ${agent.name} work: ${TYPICAL_WORK[agent.name]}`] : []),
-		"Avoid overuse — stay in main for direct answers, reading 1–2 known files, quick 1–2 edit tweaks, design decisions needing user input, or when asked. Don't split tightly coupled edits across workers or dispatch when writing the brief costs more than doing the step directly. Questions and review-only requests authorize research, not edits.",
+		"Avoid overuse — stay in main for direct answers, reading 1–2 known files, quick 1–2 edit tweaks, user design decisions, or when asked. Don't split tightly coupled edits across workers or dispatch when writing the brief costs more than doing the step directly. Questions and review-only requests authorize research, not edits.",
 	];
 	const dispatch = [
-		`Use \`subagent({ agent, task })\` for one phase. Batch independent phases in one \`subagent({ tasks })\` call within free slots (${MAX_CONCURRENT_SUBAGENTS} maximum). Sequence dependencies, give concurrent writers disjoint files, keep each change with its tests, and leave leased work to its owner.`,
-		"Children see none of this conversation and may run on smaller models. Lead each brief with the outcome and verified facts (exact paths, symbols, constraints). For research: state the question, sources, and evidence needed. For implementation: state owned paths, out-of-scope boundaries, acceptance criteria, exact checks, and when to stop for replanning.",
-		"Omit `wait` in TUI/RPC and continue disjoint work or end the turn; results wake main after integration. Use `wait: true` only when the result is needed now and no disjoint work remains. Never sleep or poll; call delegation tools directly, outside `codemode`.",
+		`Use \`subagent({ agent, task })\` for one phase. Batch independent phases in one \`subagent({ tasks })\` call within free slots (${MAX_CONCURRENT_SUBAGENTS} maximum). Sequence dependencies, give concurrent writers disjoint files, keep each change with its tests, and leave leased work to its owner — never duplicate it in main or re-delegate finished work.`,
+		"Children see none of this conversation and may run on smaller models. Lead each brief with the outcome and verified facts (paths, symbols, constraints). For research: state the question, sources, and evidence needed. For implementation: state owned paths, out-of-scope boundaries, acceptance criteria, and checks.",
+		"Omit `wait` in TUI/RPC and continue disjoint work, or end the turn with no tool calls so results wake main. Use `wait: true` only when the result is needed now and no disjoint work remains. Never sleep or poll; call delegation tools directly, outside `codemode`.",
 	];
 	const review = [
-		"Main owns the plan, review, final checks, and the answer. Treat worker \"done\" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence. Reuse passing checks when relevant code is unchanged.",
-		"Prefer `subagent_message` to steer a running child or send targeted fixes to a completed run (reuses its session) instead of starting over. Inspect failures and interruptions with `subagent_status` before re-briefing or taking over. Address only failed launches in a partial batch.",
+		"Main owns the plan, review, final checks, and the answer. Treat worker \"done\" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence. Reuse child findings and passing checks when relevant code is unchanged.",
+		"Prefer `subagent_message` to steer a running child or send targeted fixes to a completed run (reuses session) instead of starting over. Inspect failures and interruptions with `subagent_status` before re-briefing or taking over. Address only failed launches in a partial batch.",
 		"For an authorized push, delegate a read-only audit of the diff for unused code, files, exports, and dependencies (or audit in main if unavailable). Remove confirmed dead code and run project checks before committing and pushing.",
 	];
 
@@ -216,8 +217,8 @@ function buildActiveLeaseSection(sources: Iterable<PhaseLeaseSource>): string {
 	if (!activeLeases && !recent) return "";
 	return [
 		formatDispatchSlots(available),
-		...(activeLeases ? [`Active phase leases:\n${activeLeases}`] : []),
-		...(recent ? [`Recent settled phases — reuse results via subagent_status; continue only unfinished work:\n${recent}`] : []),
+		...(activeLeases ? [`Active phase leases (leave to owners; do not duplicate in main):\n${activeLeases}`] : []),
+		...(recent ? [`Recent settled phases — reuse results via subagent_status without redoing them; continue only unfinished work:\n${recent}`] : []),
 	].join("\n");
 }
 

@@ -210,7 +210,9 @@ export function formatCompletionBlock(
 	}
 	if (failed && isModelLevelFailure(result)) lines.push("", modelLevelTakeoverNote(result));
 	if (!failed && result.agent === "worker") {
-		lines.push("", "Review handoff: main. Worker completion is not review approval. Inspect the actual diff, affected callers, acceptance criteria, and check evidence. Send confirmed corrections to the owning worker with subagent_message; main owns acceptance and release.");
+		lines.push("", "Review handoff: main. Worker completion is not review approval. Inspect the actual diff, affected callers, acceptance criteria, and check evidence — do not re-do the worker's steps or re-run passing checks when integrated code is unchanged. Send confirmed corrections to the owning worker with subagent_message; main owns acceptance and release.");
+	} else if (!failed && result.agent === "researcher") {
+		lines.push("", "Evidence handoff: reuse these cited findings directly; inspect files in main only to resolve a reported gap or ambiguity.");
 	}
 	return lines.join("\n");
 }

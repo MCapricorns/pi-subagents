@@ -146,7 +146,10 @@ subagent({
 - `wait` is off by default in the TUI/RPC: runs work in the background and wake
   main when results land. Print/JSON sessions wait.
 - The same task in the same directory can't be dispatched twice while a run
-  owns it; reuse its result or continue it with `subagent_message`.
+  owns it; reuse its result or continue it with `subagent_message`. Active
+  worker write scopes also reject overlapping writers, and main tool calls
+  against files or searches owned by an active run (or duplicated within the
+  same turn) are blocked until the run finishes or is stopped.
 - `subagent_message` uses `context: "auto"` by default (the retained session, or
   a summary when it expired); `"session"` and `"summary"` force one or the other.
 - Long answers (over 40 lines or 8,000 characters) link a full-result file.

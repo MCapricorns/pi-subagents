@@ -15,6 +15,7 @@ import { ensureSafeSubagentsRoot, findSessionFile, getProjectRoot, getResultErro
 import { createOwnedTempDir } from "../isolation/temp-hygiene.ts";
 import type { DispatchCore } from "./dispatch-core.ts";
 import { awaitRunResultsAndFinalize, WaitSchema } from "./await-results.ts";
+import { findWriteScopeConflict } from "./lease-guard.ts";
 import { isSettlingThread } from "./cancellation.ts";
 import { stopThreads } from "./stop.ts";
 import { formatExpandedBrief } from "../presentation/format.ts";
@@ -202,7 +203,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 						: `Received by #${thread.id} · handled by an input hook. Delivery to the model is not confirmed.`;
 					monitor.setActivity(thread.id, `steering ${receipt.disposition}`);
 					return {
-						content: [{ type: "text" as const, text: `${status}${receipt.requestId ? `\nChild RPC acknowledgement: ${receipt.requestId}` : ""}` }],
+						content: [{ type: "text" as const, text: `${status}${receipt.requestId ? `\nChild RPC acknowledgement: ${receipt.requestId}` : ""}\nLeave the run's owned work to the child; end your turn if no disjoint work remains.` }],
 						details: { id: thread.id, steering: thread.lastSteering },
 					};
 				} catch (error) { return fail(`Steering to #${thread.id} was not confirmed: ${errorMessage(error)}`); }
@@ -218,6 +219,8 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			const task = `Follow-up to run #${thread.id}:\n${params.message}`;
 			const duplicate = duplicatePhaseConflict(runtime.threads.values(), task, thread.cwd);
 			if (duplicate) return fail(duplicate);
+			const writeConflict = findWriteScopeConflict(runtime, thread.agentName, params.message, thread.cwd, thread.id);
+			if (writeConflict) return fail(writeConflict);
 			const capacityConflict = concurrencyAdmissionConflict(runtime, 1);
 			if (capacityConflict) return fail(`Could not continue #${thread.id}: ${capacityConflict}`);
 			const context = params.context ?? "auto";
@@ -275,7 +278,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				}
 				const { available } = dispatchCapacity(runtime.threads.values());
 				return {
-					content: [{ type: "text" as const, text: `${receipt} started.\n${formatDispatchSlots(available)} Continue disjoint work until its result arrives.` }], details,
+					content: [{ type: "text" as const, text: `${receipt} started.\n${formatDispatchSlots(available)} Continue only disjoint work without touching leased files; if none remains, end your turn now without tool calls or polling — its result arrives automatically.` }], details,
 				};
 			} catch (error) {
 				if (copyDir) await rm(copyDir, { recursive: true, force: true }).catch(() => undefined);

@@ -23,6 +23,7 @@ import { duplicateDispatchRemedy, findDuplicateDispatch, formatPhaseLeaseReceipt
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
 import { awaitRunResultsAndFinalize, WaitSchema } from "../lifecycle/await-results.ts";
 import { createDispatchCore, type DispatchCore } from "../lifecycle/dispatch-core.ts";
+import { findBatchWriteScopeConflict, findWriteScopeConflict, releasePendingDispatch } from "../lifecycle/lease-guard.ts";
 import { concurrencyAdmissionConflict } from "../lifecycle/thread-shared.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
 import {
@@ -123,6 +124,8 @@ function parallelAdmissionConflict(
 			}
 		}
 	}
+	const batchConflict = findBatchWriteScopeConflict(tasks);
+	if (batchConflict) return batchConflict;
 	const leases = [...runtime.threads.values()];
 	for (const task of tasks) {
 		const duplicate = findDuplicateDispatch(leases, task.task, task.cwd);
@@ -130,6 +133,8 @@ function parallelAdmissionConflict(
 			const owner = duplicate.source;
 			return `tasks[${task.index}] duplicates ${duplicate.kind} run #${owner.id} (${owner.agentName}). ${duplicateDispatchRemedy(owner)}`;
 		}
+		const writeConflict = findWriteScopeConflict(runtime, task.agent, task.task, task.cwd);
+		if (writeConflict) return `tasks[${task.index}] conflicts with an active writer: ${writeConflict}`;
 	}
 	return concurrencyAdmissionConflict(runtime, tasks.length);
 }
@@ -164,11 +169,12 @@ export function registerSubagentTool(
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
-		description: `Dispatch one bounded phase with agent and task, or batch independent phases with tasks (${MAX_CONCURRENT_SUBAGENTS} active slots total). Researcher retrieves evidence and worker implements and verifies. Assign disjoint write scopes and reuse results from owned phases. Background runs deliver automatically after integration. Main reviews the evidence and owns acceptance.`,
+		description: `Dispatch one bounded phase with agent and task, or batch independent phases with tasks (${MAX_CONCURRENT_SUBAGENTS} active slots total). Researcher retrieves evidence and worker implements and verifies. Assign disjoint write scopes, never duplicate leased work in main or re-delegate work main already finished, and reuse results from owned phases. Background runs deliver automatically after integration; end your turn if no disjoint work remains. Main reviews the evidence and owns acceptance.`,
 		promptSnippet: "Delegate multi-step research (researcher) and bounded implementation/tests (worker) to parallel background subagents on their own models",
 		promptGuidelines: [
 			`Prefer subagent over doing multi-file exploration, bounded implementation, test/doc writing, or check-fixing in main; batch independent tasks in one subagent({ tasks }) call (up to ${MAX_CONCURRENT_SUBAGENTS}).`,
 			"Do not overuse subagent: handle direct answers, reading 1–2 known files, or a trivial 1–2 edit tweak in main, and keep tightly coupled edits in one cohesive worker brief instead of micro-splitting.",
+			"Never duplicate work across main and subagents: once a phase is dispatched, leave its files, reads, edits, and checks to the owner (end your turn without tool calls if no disjoint work remains); do not re-delegate work main already completed, and reuse child evidence and passing checks.",
 		],
 		// Admission and lease reservation finish synchronously before child startup.
 		// Awaited runs must not block unrelated dispatch calls.
@@ -182,69 +188,74 @@ export function registerSubagentTool(
 		},
 		parameters: SubagentParams,
 
-		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			const { agent, task, tasks } = params;
-			if (tasks !== undefined && (tasks.length === 0 || agent !== undefined || task !== undefined)) {
-				throw new Error("Provide a non-empty tasks array for a batch and omit top-level agent and task. No runs were started.");
-			}
-			if (tasks === undefined && (agent === undefined || task === undefined)) {
-				throw new Error("Provide { agent, task } for a single run or { tasks: [...] } for a batch. No runs were started.");
-			}
-			const mode = tasks === undefined ? "single" : "parallel";
-			const baseCwd = resolve(ctx.cwd, params.cwd ?? ".");
-			const prepared = prepareDispatchTasks(tasks ?? [{ agent: agent!, task: task! }], baseCwd, params.isolation);
-			const blank = prepared.find((item) => item.task.trim().length === 0);
-			if (blank) {
-				const field = mode === "single" ? "task" : `tasks[${blank.index}].task`;
-				throw new Error(`${field} must contain at least one non-whitespace character. No runs were started.`);
-			}
-			const wait = params.wait ?? (ctx.hasUI === false);
-			// Run ids are allocated below; restore raises the allocator above every
-			// id a durable record still owns, so a dispatch racing it could hand a
-			// fresh run the id of a parked thread and overwrite its record.
-			await runtime.durableRestore;
-			const config = await loadConfig(runtime.configPath);
-			if (signal?.aborted) throw new Error("Subagent dispatch cancelled before any run started.");
-			if (mode === "parallel") {
-				const conflict = parallelAdmissionConflict(prepared, runtime);
-				if (conflict) {
-					throw new Error(`Parallel admission rejected: ${conflict} No background tasks were started.`);
+		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			try {
+				const { agent, task, tasks } = params;
+				if (tasks !== undefined && (tasks.length === 0 || agent !== undefined || task !== undefined)) {
+					throw new Error("Provide a non-empty tasks array for a batch and omit top-level agent and task. No runs were started.");
 				}
-			}
+				if (tasks === undefined && (agent === undefined || task === undefined)) {
+					throw new Error("Provide { agent, task } for a single run or { tasks: [...] } for a batch. No runs were started.");
+				}
+				const mode = tasks === undefined ? "single" : "parallel";
+				const baseCwd = resolve(ctx.cwd, params.cwd ?? ".");
+				const prepared = prepareDispatchTasks(tasks ?? [{ agent: agent!, task: task! }], baseCwd, params.isolation);
+				const blank = prepared.find((item) => item.task.trim().length === 0);
+				if (blank) {
+					const field = mode === "single" ? "task" : `tasks[${blank.index}].task`;
+					throw new Error(`${field} must contain at least one non-whitespace character. No runs were started.`);
+				}
+				const wait = params.wait ?? (ctx.hasUI === false);
+				// Run ids are allocated below; restore raises the allocator above every
+				// id a durable record still owns, so a dispatch racing it could hand a
+				// fresh run the id of a parked thread and overwrite its record.
+				await runtime.durableRestore;
+				const config = await loadConfig(runtime.configPath);
+				if (signal?.aborted) throw new Error("Subagent dispatch cancelled before any run started.");
+				if (mode === "parallel") {
+					const conflict = parallelAdmissionConflict(prepared, runtime);
+					if (conflict) {
+						throw new Error(`Parallel admission rejected: ${conflict} No background tasks were started.`);
+					}
+				}
 
-			core.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
-			const baselineCache = prepared.length > 1 ? new Map<string, string>() : undefined;
-			// Reserve the whole batch in this turn before any other tool admission runs.
-			const results = await Promise.all(prepared.map((item) => startBackground(
-				item.agent, item.task, item.cwd,
-				defaultIsolationMode(item.agent, item.isolation),
-				{
-					deliveryRoute: wait ? "await" : "background",
-					automaticIsolation: item.isolation === undefined,
-					baselineCache,
-				},
-			)));
-			const ids = results.flatMap((result) => result.exitCode === -1 && result.runId !== undefined ? [result.runId] : []);
-			const failures = results.flatMap((result, index) => {
-				if (result.exitCode === -1) return [];
-				const reason = getResultOutput(result).trim() || "Unknown startup failure.";
-				return [`- tasks[${index}] (${result.agent}) failed to start: ${reason.replace(/\n/g, "\n  ")}`];
-			});
-			if (ids.length === 0) {
-				throw new Error(mode === "single" ? getResultOutput(results[0]!) : `No subagents started.\n${failures.join("\n")}`);
-			}
-			const failureNotes = failures.length ? `\n\nLaunch failures:\n${failures.join("\n")}` : "";
-			const details = makeDetails(mode)(results);
-			if (!wait) return { content: [{ type: "text", text: formatPhaseLeaseReceipt(ids, runtime.threads) + failureNotes }], details };
+				core.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
+				const baselineCache = prepared.length > 1 ? new Map<string, string>() : undefined;
+				// Reserve the whole batch in this turn before any other tool admission runs.
+				const results = await Promise.all(prepared.map((item) => startBackground(
+					item.agent, item.task, item.cwd,
+					defaultIsolationMode(item.agent, item.isolation),
+					{
+						deliveryRoute: wait ? "await" : "background",
+						automaticIsolation: item.isolation === undefined,
+						baselineCache,
+					},
+				)));
+				releasePendingDispatch(runtime, toolCallId);
+				const ids = results.flatMap((result) => result.exitCode === -1 && result.runId !== undefined ? [result.runId] : []);
+				const failures = results.flatMap((result, index) => {
+					if (result.exitCode === -1) return [];
+					const reason = getResultOutput(result).trim() || "Unknown startup failure.";
+					return [`- tasks[${index}] (${result.agent}) failed to start: ${reason.replace(/\n/g, "\n  ")}`];
+				});
+				if (ids.length === 0) {
+					throw new Error(mode === "single" ? getResultOutput(results[0]!) : `No subagents started.\n${failures.join("\n")}`);
+				}
+				const failureNotes = failures.length ? `\n\nLaunch failures:\n${failures.join("\n")}` : "";
+				const details = makeDetails(mode)(results);
+				if (!wait) return { content: [{ type: "text", text: formatPhaseLeaseReceipt(ids, runtime.threads) + failureNotes }], details };
 
-			const blocks = await awaitRunResultsAndFinalize(runtime, ids, signal, DEFAULT_MAX_RESULT_LINES, ctx.cwd, ctx, onUpdate
-				? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined);
-			const settled = results.map((result) => result.runId === undefined ? result : runtime.settledRuns.get(result.runId) ?? result);
-			return {
-				content: [{ type: "text", text: blocks + failureNotes }],
-				details: { ...makeDetails(mode)(settled), awaited: true },
-				...(signal?.aborted || settled.some(isFailedResult) ? { isError: true } : {}),
-			};
+				const blocks = await awaitRunResultsAndFinalize(runtime, ids, signal, DEFAULT_MAX_RESULT_LINES, ctx.cwd, ctx, onUpdate
+					? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined);
+				const settled = results.map((result) => result.runId === undefined ? result : runtime.settledRuns.get(result.runId) ?? result);
+				return {
+					content: [{ type: "text", text: blocks + failureNotes }],
+					details: { ...makeDetails(mode)(settled), awaited: true },
+					...(signal?.aborted || settled.some(isFailedResult) ? { isError: true } : {}),
+				};
+			} finally {
+				releasePendingDispatch(runtime, toolCallId);
+			}
 		},
 
 		renderCall(args, theme, { expanded, cwd }) {

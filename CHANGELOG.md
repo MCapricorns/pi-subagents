@@ -1,5 +1,23 @@
 # Changelog
 
+## 7.0.15
+
+- Add a runtime lease guard (`src/lifecycle/lease-guard.ts`) that tracks active
+  subagent tool scopes alongside brief-claimed paths and same-turn activity:
+  - Block main `edit`/`write` calls targeting files owned or actively edited by
+    a running or settling `worker`, and block main `read`/`grep`/`find`/`ls` calls
+    that duplicate an active `researcher`'s targets or searches (while keeping
+    result files and settled artifacts readable).
+  - Reject overlapping `worker` write scopes across parallel batches, fresh
+    dispatches, and follow-up continuations while still allowing shared
+    read-only reference paths and explicit out-of-scope exclusions.
+  - Prevent same-turn overlap across main tools, duplicate `subagent` calls,
+    and duplicate `subagent_message` steers.
+- Tighten background launch receipts, completion handoffs (for both `worker`
+  and `researcher`), and the `<subagents>` / `<subagent_leases>` prompt
+  directives so main ends its turn when no disjoint work remains and reuses
+  verified child findings and passing checks instead of redoing them.
+
 ## 7.0.14
 
 - Fix CI on Windows and macOS runners: the managed storage root was built from

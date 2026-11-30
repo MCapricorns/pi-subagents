@@ -31,6 +31,7 @@ import { buildOrchestrationSection } from "./src/delegation/orchestration.ts";
 import { currentSubagentDepth } from "./src/execution/spawn.ts";
 import { createDispatchCore } from "./src/lifecycle/dispatch-core.ts";
 import { registerCancellationHooks } from "./src/lifecycle/cancellation.ts";
+import { registerLeaseGuardHooks } from "./src/lifecycle/lease-guard.ts";
 import { createRuntime } from "./src/lifecycle/runtime.ts";
 import { bootstrapDurableState } from "./src/lifecycle/thread-restore.ts";
 import { registerLookupTools } from "./src/lifecycle/tools.ts";
@@ -73,6 +74,7 @@ export default function (pi: ExtensionAPI): void {
 	registerSubagentTool(pi, runtime, dispatchCore);
 	registerLookupTools(pi, runtime, dispatchCore);
 	registerCancellationHooks(pi, runtime);
+	registerLeaseGuardHooks(pi, runtime);
 
 	// Sweep finished/failed widget rows when the user starts a new turn, rather
 	// than on tool calls (where rejected or sibling dispatches must keep failures visible).

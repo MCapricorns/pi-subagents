@@ -75,6 +75,7 @@ it("resets old settings and installs live orchestration without changing the sta
 	assert.match(subagentTool.promptSnippet, /researcher.*worker/u, "the tool is listed in Pi's tools section");
 	assert.match(subagentTool.promptGuidelines.join("\n"), /Prefer subagent over doing multi-file exploration/u);
 	assert.match(subagentTool.promptGuidelines.join("\n"), /Do not overuse subagent/u);
+	assert.match(subagentTool.promptGuidelines.join("\n"), /Never duplicate work across main and subagents/u);
 	assert.match(sections[ORCHESTRATION_SECTION]!, /researcher: fixture\/main \(follows main\)/u);
 	await updateConfig(configPath, (config) => { config.worker = { model: "fixture/worker", thinking: "low" }; });
 	await before(event, ctx);

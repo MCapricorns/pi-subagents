@@ -46,8 +46,10 @@ describe("formatCompletionBlock", () => {
 		const result = { ...answer("Changed src/cache.ts; cache tests passed."), agent: "worker" };
 		const block = formatCompletionBlock(result, 40);
 		assert.match(block, /Review handoff: main\. Worker completion is not review approval/u);
-		assert.match(block, /actual diff, affected callers, acceptance criteria, and check evidence/u);
-		assert.doesNotMatch(formatCompletionBlock(answer("Research evidence"), 40), /Review handoff/u);
+		assert.match(block, /actual diff, affected callers, acceptance criteria, and check evidence — do not re-do the worker's steps or re-run passing checks/u);
+		const researchBlock = formatCompletionBlock(answer("Research evidence"), 40);
+		assert.doesNotMatch(researchBlock, /Review handoff/u);
+		assert.match(researchBlock, /Evidence handoff: reuse these cited findings directly/u);
 		assert.doesNotMatch(formatCompletionBlock({ ...result, exitCode: 1 }, 40), /Review handoff/u);
 	});
 

@@ -58,7 +58,8 @@ describe("renderSections", () => {
 		assert.match(directive, /Treat worker "done" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence/u);
 		assert.match(directive, /Never sleep or poll; call delegation tools directly, outside `codemode`/u);
 		assert.match(directive, /Batch independent phases in one `subagent\(\{ tasks \}\)` call within free slots \(5 maximum\)\. Sequence dependencies/u);
-		assert.match(directive, /disjoint files.*leave leased work to its owner/u);
+		assert.match(directive, /disjoint files.*leave leased work to its owner — never duplicate it in main or re-delegate finished work/u);
+		assert.match(directive, /Reuse child findings and passing checks/u);
 		assert.match(directive, /Children see none of this conversation and may run on smaller models/u);
 		assert.match(directive, /For research: state the question, sources, and evidence needed.*For implementation: state owned paths, out-of-scope boundaries/u);
 		assert.match(directive, /Omit `wait` in TUI\/RPC.*Use `wait: true` only when the result is needed now and no disjoint work remains/u);
@@ -134,7 +135,8 @@ describe("renderSections", () => {
 		assert.match(single, /#21 worker \(running\): Implement duplicate rejection/u);
 		assert.match(single, /Dispatch slots: 3\/5 free/u);
 		assert.doesNotMatch(single, /#18|#19|#20/u);
-		assert.match(single, /Continue only disjoint work/u);
+		assert.match(single, /Continue only disjoint work; do not read, edit, or check what these runs own/u);
+		assert.match(single, /end your turn now without tool calls or polling/u);
 		assert.doesNotMatch(single, /never blocks|dispatch more|keep working/u);
 	});
 

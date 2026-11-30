@@ -11,6 +11,7 @@
 import { createBackgroundDispatcher } from "./thread-lifecycle.ts";
 import { getResultError, type SingleResult, type SubagentDetails, type SubagentLiveEvent } from "../execution/spawn.ts";
 import { formatTaskSummary, formatToolActivity, monitor } from "../presentation/monitor.ts";
+import { clearThreadLease, recordChildToolStart } from "./lease-guard.ts";
 import type { StartBackgroundInternal, DispatchEnvironment } from "./thread-shared.ts";
 import { persistThreadCheckpoint, safeNotify } from "./thread-shared.ts";
 import type { SubagentRuntime } from "./runtime.ts";
@@ -57,6 +58,7 @@ export function createDispatchCore(runtime: SubagentRuntime): DispatchCore {
 		const run = monitor.findRun(runId);
 		if (!run) return;
 		monitor.setStatus(runId, status); // stamps endedAt for the elapsed time
+		clearThreadLease(runtime, runId);
 		if (publishedEndedAt.get(run) === run.endedAt) return;
 		if (run.endedAt !== undefined) publishedEndedAt.set(run, run.endedAt);
 		// Settlement is the natural moment to reclaim disk: a burst of runs costs
@@ -102,6 +104,7 @@ export function createDispatchCore(runtime: SubagentRuntime): DispatchCore {
 					break;
 				}
 				case "tool_start":
+					recordChildToolStart(runtime, runId, e.toolName, e.args);
 					monitor.recordToolStart(runId, e.toolName, formatToolActivity(e.toolName, e.args));
 					break;
 				case "tool_end":

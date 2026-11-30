@@ -14,6 +14,7 @@ import { DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_RESULT_LINES, errorMessage, loadC
 import { dispatchFailedResult, failedStartResult, queuedResult } from "../presentation/format.ts";
 import { formatTaskSummary, monitor } from "../presentation/monitor.ts";
 import { duplicatePhaseConflict } from "../delegation/prompt.ts";
+import { clearThreadLease, findWriteScopeConflict } from "./lease-guard.ts";
 import { persistRecoveryRecords, recoveryRecordFromFinalization } from "../isolation/recovery.ts";
 import { type SubagentRuntime, type SubagentThread, type ThreadState } from "./runtime.ts";
 import {
@@ -101,6 +102,8 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 		}
 		const duplicate = duplicatePhaseConflict(runtime.threads.values(), task, originalCwd);
 		if (duplicate) return failedStartResult(agentName, task, duplicate);
+		const writeConflict = findWriteScopeConflict(runtime, agent.name, task, originalCwd);
+		if (writeConflict) return failedStartResult(agentName, task, writeConflict);
 		const capacityConflict = concurrencyAdmissionConflict(runtime, 1);
 		if (capacityConflict) {
 			return failedStartResult(agentName, task, `Subagent dispatch rejected: ${capacityConflict}`);
@@ -231,7 +234,10 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 					model: result.model,
 				}), failed);
 			} finally {
-				if (ownsSettlement()) thread.lifecycleOperation = undefined;
+				if (ownsSettlement()) {
+					thread.lifecycleOperation = undefined;
+					clearThreadLease(runtime, runId);
+				}
 			}
 		};
 

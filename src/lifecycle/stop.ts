@@ -7,6 +7,7 @@ import { persistRecoveryRecords, recoveryRecordFromFinalization, removeRecoveryR
 import type { WorktreeFinalization } from "../isolation/worktree.ts";
 import { monitor } from "../presentation/monitor.ts";
 import { removeThreadRecord } from "./durable.ts";
+import { clearThreadLease } from "./lease-guard.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
 import { isActiveThread, quiesced } from "./thread-shared.ts";
 
@@ -187,6 +188,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		}
 		// A stopped run is not a failure. Its result remains available in runtime
 		// status and completion, but it must no longer occupy the active widget.
+		clearThreadLease(runtime, runId);
 		monitor.removeRun(runId);
 		if (stoppedResult) completionResults.push(stoppedResult);
 		if (ready) runtime.retireThreadSession(thread);
