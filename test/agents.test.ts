@@ -73,7 +73,16 @@ describe("resolveAgentTools", () => {
 			"subagent",
 			"subagent_status",
 		], infos);
-		assert.deepEqual(resolved.tools, ["read", "grep", "mcp__docs__search", "docs_search"]);
+		assert.deepEqual(resolved.tools, ["read", "grep", "mcp__docs__search", "docs_search", "find", "ls"]);
+	});
+
+	it("always gives researcher the built-in retrieval tools even when the parent hides them", () => {
+		// The parent routes retrieval through codemode and never activates
+		// grep/find/ls as top-level tools. The child must still be able to
+		// enumerate and search the whole tree, not just open named files.
+		const researcher = loadBuiltinAgents().find((agent) => agent.name === "researcher")!;
+		const resolved = resolveAgentTools(researcher, ["read", "codemode"], [CODEMODE]);
+		assert.deepEqual(resolved.tools, ["read", "grep", "find", "ls"]);
 	});
 
 	it("rejects extensions that reuse built-in names without a read-only declaration", () => {
@@ -84,6 +93,8 @@ describe("resolveAgentTools", () => {
 			tool("ls", { readOnlyHint: true, destructiveHint: true }),
 			{ ...tool("find"), sourceInfo: { source: "builtin" } },
 		]);
+		// The guaranteed built-ins stay fail-closed: a shadowing or explicitly
+		// non-read-only registration is not forced back into the child.
 		assert.deepEqual(resolved.tools, ["find"]);
 	});
 
@@ -94,7 +105,7 @@ describe("resolveAgentTools", () => {
 		const infos = [CODEMODE, READ_ONLY];
 		const active = ["read", "edit", "codemode", "docs_search"];
 		assert.deepEqual(resolveAgentTools(worker, active, infos).tools, active);
-		assert.deepEqual(resolveAgentTools(researcher, active, infos).tools, ["read", "docs_search"]);
+		assert.deepEqual(resolveAgentTools(researcher, active, infos).tools, ["read", "docs_search", "grep", "find", "ls"]);
 	});
 
 	it("lets worker run checks through the active tools while keeping it a leaf", () => {
@@ -122,9 +133,13 @@ describe("resolveAgentTools", () => {
 			"read",
 			"mcp__search__extract",
 			"mcp__search__search",
+			"grep",
+			"find",
+			"ls",
 		]);
-		// Without an indirect tool in the session, nothing can reach them.
-		assert.deepEqual(resolveAgentTools(researcher, ["read"], infos).tools, ["read"]);
+		// Without a reaching tool, script-only MCP tools are unreachable, but
+		// Pi's built-in retrieval tools are always available to the child.
+		assert.deepEqual(resolveAgentTools(researcher, ["read"], infos).tools, ["read", "grep", "find", "ls"]);
 	});
 
 	it("inherits active and callable indirect tools without widening inactive direct tools", () => {

@@ -21,7 +21,10 @@ export interface AgentConfig {
 
 const SHELL_TOOL_NAMES = new Set(["bash", "powershell"]);
 /** Pi's own retrieval builtins. They carry no annotations, so they are the only
- * names that are read-only without the host saying so. */
+ * names that are read-only without the host saying so. Researcher always gets
+ * these directly: the parent may keep them inactive or expose them only through
+ * a script tool, which would otherwise leave the child with just `read` and no
+ * way to scan a whole tree. */
 export const BUILTIN_READ_ONLY_TOOL_NAMES = ["read", "grep", "find", "ls"] as const;
 const BUILTIN_READ_ONLY_TOOL_SET: ReadonlySet<string> = new Set(BUILTIN_READ_ONLY_TOOL_NAMES);
 export const SUBAGENT_TOOL_NAMES = [
@@ -89,6 +92,16 @@ export function resolveAgentTools(
 	// researcher an orchestrating tool that could also reach writers.
 	if (activeNames.some((tool) => toolIndex.get(tool)?.reachesTools)) {
 		tools.push(...indirect.filter((name) => isReadOnlyToolName(name, toolIndex)));
+	}
+	// Guarantee Pi's read-only retrieval builtins independently of the parent
+	// loadout. A parent that routes retrieval through codemode (or deactivates
+	// grep/find/ls) must not leave the child unable to enumerate or search files.
+	// These are declared read-only by Pi itself, so this never widens the child
+	// to writers, shells, or tool-reaching script tools.
+	for (const name of BUILTIN_READ_ONLY_TOOL_NAMES) {
+		// Skip when a same-named extension shadows the built-in or the live
+		// catalog marks it non-read-only; forcing it back would widen the child.
+		if (!tools.includes(name) && isReadOnlyToolName(name, toolIndex)) tools.push(name);
 	}
 	return { ...agent, tools };
 }

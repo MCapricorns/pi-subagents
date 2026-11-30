@@ -1,5 +1,17 @@
 # Changelog
 
+## 7.0.12
+
+- Always give `researcher` subagents Pi's built-in read-only retrieval tools
+  (`read`, `grep`, `find`, `ls`), even when the parent session keeps them
+  inactive or exposes retrieval only through a script tool such as codemode.
+  Previously the child inherited only the parent's active read-only tools, so it
+  could end up with just `read` and be unable to enumerate or search every file.
+  Same-named shadowing or explicitly non-read-only extensions are still excluded
+  (fail-closed), so the read-only boundary is unchanged.
+- Update `README.md` role table and add a regression test for the missing
+  retrieval tools.
+
 ## 7.0.11
 
 - Add a strictly read-only `git_read` tool for `researcher` subagents so they
