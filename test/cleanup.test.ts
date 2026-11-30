@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, utimesSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { cleanupLegacySubagentsRoot, formatBytes, measureDurableUsage, measureStorageUsage, resetAutomaticCleanupClock, runAutomaticCleanup, runStorageCleanup } from "../src/isolation/cleanup.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -249,6 +249,7 @@ describe("automatic cleanup", () => {
 			const activeRoot = getSubagentsRoot(configPath);
 			const legacyRoot = getLegacySubagentsRoot(configPath);
 			assert.equal(isPathInside(tmpdir(), activeRoot), true, "active storage root lives inside os.tmpdir()");
+			assert.equal(dirname(activeRoot), resolve(tmpdir()), "active storage root is a direct child of os.tmpdir()");
 			assert.equal(isPathInside(dirname(configPath), activeRoot), false, "active storage root stays outside ~/.pi/agent");
 
 			const staleLegacyProject = join(legacyRoot, "oldproj-0123456789ab");

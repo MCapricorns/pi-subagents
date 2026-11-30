@@ -90,13 +90,16 @@ function canonicalizePath(path: string): string {
 
 /** Deterministic temp-directory root scoped by OS user (on POSIX) and agent
  * directory, so runtime artifacts live in system temp without colliding across
- * users, custom `--agent-dir` instances, or parallel test fixtures. */
+ * users, custom `--agent-dir` instances, or parallel test fixtures. Only the
+ * agent directory is canonicalized: CI runners may expose `TMPDIR`/`TEMP` as a
+ * symlink or short-path alias, and resolving it would move the root outside the
+ * literal `os.tmpdir()` that callers and cleanup checks compare against. */
 export function getSubagentsRoot(configPath: string): string {
 	const agentDir = canonicalizePath(dirname(configPath));
 	const normalized = process.platform === "win32" ? agentDir.toLowerCase() : agentDir;
 	const digest = createHash("sha256").update(normalized).digest("hex").slice(0, 12);
 	const uid = typeof process.getuid === "function" ? `${process.getuid()}-` : "";
-	return join(canonicalizePath(tmpdir()), `${PROJECT_ROOTS_DIR_NAME}-${uid}${digest}`);
+	return join(resolve(tmpdir()), `${PROJECT_ROOTS_DIR_NAME}-${uid}${digest}`);
 }
 
 /** Previous storage location inside the Pi agent directory, drained on startup

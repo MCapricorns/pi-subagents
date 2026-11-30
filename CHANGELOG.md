@@ -1,5 +1,17 @@
 # Changelog
 
+## 7.0.14
+
+- Fix CI on Windows and macOS runners: the managed storage root was built from
+  a `realpath()`-resolved `os.tmpdir()`, which differs from the literal
+  `os.tmpdir()` when CI exposes `TEMP`/`TMPDIR` as a symlink or short-path
+  alias. That made the storage-location assertion fail and blocked the publish
+  workflow from 7.0.10 through 7.0.13. Keep canonicalizing the agent directory
+  and project cwd (where aliases can genuinely split a storage key), but keep
+  the root a literal direct child of `os.tmpdir()`.
+- Strengthen the storage-root test to assert the root is a direct child of
+  `os.tmpdir()`, not merely somewhere underneath it.
+
 ## 7.0.13
 
 - Also guarantee the built-in retrieval tools for `worker` subagents. Pi only
