@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BackgroundTaskQueue, MAX_CONCURRENT_SUBAGENTS } from "../src/execution/background.ts";
-import { getProjectRoot } from "../src/execution/spawn.ts";
+import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
 import type { CompletionMessageItem } from "../src/lifecycle/completion.ts";
 import { readThreadRecords, upsertThreadRecord, type ThreadRecord } from "../src/lifecycle/durable.ts";
 import { monitor } from "../src/presentation/monitor.ts";
@@ -245,6 +245,7 @@ describe("durable worktree restoration", () => {
 			assert.equal(retained?.updatedAt, lastActivity, "a reload must not restart the retention clock");
 		} finally {
 			monitor.clear();
+			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
 			await rm(root, { recursive: true, force: true });
 		}
 	});

@@ -24,12 +24,14 @@ const fakePi = () => ({ getActiveTools: () => [], getAllTools: () => [], on: () 
 
 async function fixture(run: (root: string, configPath: string, cwd: string) => Promise<void>): Promise<void> {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-durable-regression-"));
+	const configPath = join(root, "agent", "settings.json");
 	const cwd = join(root, "repository");
 	await mkdir(cwd, { recursive: true });
 	try {
-		await run(root, join(root, "agent", "settings.json"), cwd);
+		await run(root, configPath, cwd);
 	} finally {
 		monitor.clear();
+		await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
 		await rm(root, { recursive: true, force: true });
 	}
 }
@@ -350,6 +352,7 @@ describe("recovery announcement mutation", () => {
 			};
 			await persistRecoveryRecords(configPath, [current]);
 			const legacyPath = join(root, "agent", "pi-subagents-recovery.json");
+			await mkdir(join(root, "agent"), { recursive: true });
 			await writeFile(legacyPath, JSON.stringify({ version: 1, records: [{ ...current, runId: 1, error: "legacy" }] }), "utf8");
 			assert.equal(existsSync(legacyPath), true);
 			assert.deepEqual(await readRecoveryRecords(configPath), [current]);

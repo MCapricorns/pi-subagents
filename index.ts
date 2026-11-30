@@ -5,7 +5,7 @@
  * The heavy lifting lives in focused modules:
  *   - delegation/    — built-in roles, routing prompts, and tool contract
  *   - configuration/ — persisted settings, model routes, and setup UI
- *   - execution/     — background tasks, native RPC transport, and model handoff
+ *   - execution/     — background tasks, native RPC transport, and run control
  *   - lifecycle/     — durable threads, restoration, controls, and delivery
  *   - isolation/     — Git worktrees, recovery, and temporary-state hygiene
  *   - presentation/  — announcements, formatting, monitor, and the active-run
@@ -28,7 +28,7 @@ import { loadBuiltinAgents } from "./src/delegation/agents.ts";
 import { registerSubagentTool } from "./src/delegation/dispatch.ts";
 import { installDelegationSections } from "./src/delegation/prompt.ts";
 import { buildOrchestrationSection } from "./src/delegation/orchestration.ts";
-import { currentSubagentDepth, getSubagentsRoot } from "./src/execution/spawn.ts";
+import { currentSubagentDepth } from "./src/execution/spawn.ts";
 import { createDispatchCore } from "./src/lifecycle/dispatch-core.ts";
 import { registerCancellationHooks } from "./src/lifecycle/cancellation.ts";
 import { createRuntime } from "./src/lifecycle/runtime.ts";
@@ -37,7 +37,11 @@ import { registerLookupTools } from "./src/lifecycle/tools.ts";
 import { registerAnnouncements } from "./src/presentation/announcements.ts";
 import { monitor } from "./src/presentation/monitor.ts";
 import { clearActiveRunsWidget } from "./src/presentation/widget.ts";
-import { formatBytes, measureDurableUsage, runStorageCleanup } from "./src/isolation/cleanup.ts";
+import { formatBytes, measureStorageUsage, runStorageCleanup } from "./src/isolation/cleanup.ts";
+
+/** Periodic safety net for long-lived or idle Pi sessions; unref'd so it never
+ * keeps the process alive and cleared on session shutdown. */
+const PERIODIC_CLEANUP_INTERVAL_MS = 15 * 60 * 1_000;
 
 export default function (pi: ExtensionAPI): void {
 	// Recursion guard: sub-agent children are leaf processes. The `subagent` tool is
@@ -65,21 +69,23 @@ export default function (pi: ExtensionAPI): void {
 		),
 	);
 
+	const dispatchCore = createDispatchCore(runtime);
+	registerSubagentTool(pi, runtime, dispatchCore);
+	registerLookupTools(pi, runtime, dispatchCore);
+	registerCancellationHooks(pi, runtime);
+
 	// Sweep finished/failed widget rows when the user starts a new turn, rather
 	// than on tool calls (where rejected or sibling dispatches must keep failures visible).
+	// Also run a paced storage cleanup so long sessions without new subagents still reclaim expired artifacts.
 	pi.on("input", () => {
 		monitor.beginTurn();
+		dispatchCore.scheduleCleanup();
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		clearActiveRunsWidget(ctx);
 		await runtime.shutdown();
 	});
-
-	const dispatchCore = createDispatchCore(runtime);
-	registerSubagentTool(pi, runtime, dispatchCore);
-	registerLookupTools(pi, runtime, dispatchCore);
-	registerCancellationHooks(pi, runtime);
 
 	pi.registerCommand("subagents-setup", {
 		description: "Configure Researcher and Worker models and thinking levels",
@@ -96,9 +102,8 @@ export default function (pi: ExtensionAPI): void {
 				ctx.ui.notify(`pi-subagents cleanup: unknown argument "${mode}"; nothing was deleted. Use /subagents-cleanup or /subagents-cleanup dry-run.`, "warning");
 				return;
 			}
-			const root = getSubagentsRoot(configPath);
 			if (mode === "dry-run") {
-				const usage = measureDurableUsage(root);
+				const usage = measureStorageUsage(configPath);
 				const detail = usage.projects.slice(0, 5).map((project) =>
 					`${project.path.split(/[\\/]/u).at(-1)} ${formatBytes(project.bytes)} (${project.sessions} sessions, ${project.worktrees} worktrees)`);
 				ctx.ui.notify(`pi-subagents storage: ${formatBytes(usage.totalBytes)} in ${usage.projects.length} project(s)${detail.length ? " · " + detail.join(" · ") : ""}.`, "info");
@@ -120,9 +125,12 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx) => {
 		// Wait only for pruning + local thread restore so startup UI/widget setup
-		// is never blocked behind cross-project disk sweeps; drain the sweep on shutdown.
+		// is never blocked behind cross-project disk sweeps; serialize and drain the sweep on shutdown.
 		const sweep = bootstrapDurableState(runtime, ctx.cwd);
-		runtime.shutdownHooks.push(() => sweep);
+		const periodicCleanup = setInterval(() => dispatchCore.scheduleCleanup(), PERIODIC_CLEANUP_INTERVAL_MS);
+		periodicCleanup.unref();
+		runtime.shutdownHooks.push(() => { clearInterval(periodicCleanup); });
+		dispatchCore.trackCleanup(sweep);
 		await runtime.durableRestore;
 	});
 	registerAnnouncements(pi, runtime);

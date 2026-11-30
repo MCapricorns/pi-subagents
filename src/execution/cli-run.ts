@@ -2,7 +2,7 @@
 
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
@@ -10,7 +10,7 @@ import type { Message, Usage } from "@earendil-works/pi-ai";
 import type { JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { BUILTIN_READ_ONLY_TOOL_NAMES, SUBAGENT_TOOL_NAMES, type AgentConfig } from "../delegation/agents.ts";
 import type { ThinkingLevel } from "../configuration/config.ts";
-import { writeTempOwnerMarker } from "../isolation/temp-hygiene.ts";
+import { createOwnedTempDir } from "../isolation/temp-hygiene.ts";
 import { terminateProcessTree } from "./process-tree.ts";
 import { asPlainTextPrompt, emptyUsage, type RunControl, type AttemptControl, type RunResult, type SteeringReceipt, type SubagentLiveEvent } from "./run-control.ts";
 
@@ -37,8 +37,6 @@ function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessE
 		for (const key of Object.keys(childEnv)) {
 			if (key.toUpperCase() === PROGRAM_RESUME_TOKEN_ENV) delete childEnv[key];
 		}
-	}
-	if (process.platform === "win32") {
 		const preload = `--require ${JSON.stringify(HIDDEN_CONSOLE_PATH.replaceAll("\\", "/"))}`;
 		childEnv.NODE_OPTIONS = [env.NODE_OPTIONS, preload].filter(Boolean).join(" ");
 	}
@@ -155,9 +153,7 @@ async function writePromptToTempFile(
 	agentName: string,
 	prompt: string,
 ): Promise<{ dir: string; filePath: string }> {
-	await mkdir(scratchRoot, { recursive: true });
-	const dir = await mkdtemp(join(scratchRoot, "pi-subagents-"));
-	writeTempOwnerMarker(dir);
+	const dir = await createOwnedTempDir(scratchRoot, "pi-subagents-");
 	const safeName = agentName.replace(/[^\w.-]+/g, "_");
 	const filePath = join(dir, `prompt-${safeName}.md`);
 	try {

@@ -9,6 +9,7 @@ import registerExtension from "../index.ts";
 import { DEFAULT_CONFIG, loadConfig, updateConfig } from "../src/configuration/config.ts";
 import { ORCHESTRATION_SECTION } from "../src/delegation/orchestration.ts";
 import { DELEGATION_SECTION } from "../src/delegation/prompt.ts";
+import { getSubagentsRoot } from "../src/execution/spawn.ts";
 import { monitor } from "../src/presentation/monitor.ts";
 
 function model(id: string): Model<Api> {
@@ -53,6 +54,7 @@ it("resets old settings and installs live orchestration without changing the sta
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
 		}
+		await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
 		await rm(root, { recursive: true, force: true });
 	});
 	registerExtension(pi);
@@ -71,7 +73,8 @@ it("resets old settings and installs live orchestration without changing the sta
 	assert.match(stable!, /Main owns the plan, review, final checks, and the answer/u);
 	const subagentTool = tools.get("subagent");
 	assert.match(subagentTool.promptSnippet, /researcher.*worker/u, "the tool is listed in Pi's tools section");
-	assert.match(subagentTool.promptGuidelines.join("\n"), /Use subagent by default/u);
+	assert.match(subagentTool.promptGuidelines.join("\n"), /Prefer subagent over doing multi-file exploration/u);
+	assert.match(subagentTool.promptGuidelines.join("\n"), /Do not overuse subagent/u);
 	assert.match(sections[ORCHESTRATION_SECTION]!, /researcher: fixture\/main \(follows main\)/u);
 	await updateConfig(configPath, (config) => { config.worker = { model: "fixture/worker", thinking: "low" }; });
 	await before(event, ctx);

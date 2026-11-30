@@ -3,11 +3,10 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isFailedResult, type SingleResult } from "../execution/spawn.ts";
-import { formatCompletionBlock } from "../presentation/format.ts";
 import { monitor, statusLabel } from "../presentation/monitor.ts";
 import { cancelActiveWork } from "./cancellation.ts";
 import type { SubagentRuntime } from "./runtime.ts";
-import { projectResultsRoot } from "./thread-shared.ts";
+import { formatRuntimeCompletionBlock } from "./thread-shared.ts";
 
 export const WaitSchema = Type.Optional(Type.Boolean({
 	description: "Wait for results in this turn when they are needed for the next step. Defaults to false in TUI/RPC and true in print/JSON. Background results arrive after integration. Cancelling the parent stops unfinished runs.",
@@ -113,7 +112,7 @@ async function awaitRunResults(
 		const outcomes = await Promise.all(runIds.map(waitForRun));
 		return outcomes.map((outcome) =>
 			outcome.result
-				? formatCompletionBlock(outcome.result, maxResultLines, { resultRoot: projectResultsRoot(runtime.configPath, outcome.result.projectCwd ?? fallbackCwd) })
+				? formatRuntimeCompletionBlock(runtime, outcome.result, maxResultLines, fallbackCwd)
 				: (outcome.note ?? "(no outcome)"),
 		).join("\n\n");
 	} finally {

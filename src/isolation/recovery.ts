@@ -5,12 +5,17 @@ import { existsSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { getProjectRoot, getSubagentsRoot } from "../execution/spawn.ts";
+import { ensureSafeSubagentsRoot, getProjectRoot, getSubagentsRoot } from "../execution/spawn.ts";
 import { isCanonicalAbsolute, managedRecoveryGroup, samePath } from "./managed-paths.ts";
-import { removeWorktreeGroup, type WorktreeFinalization } from "./worktree.ts";
+import { probeTrustedStorageRoot } from "./temp-hygiene.ts";
+import { isPathInside, removeWorktreeGroup, type WorktreeFinalization } from "./worktree.ts";
 
 const RECOVERY_MANIFEST_FILE_NAME = "pi-subagents-recovery.json";
 const RECOVERY_MANIFEST_VERSION = 1;
+
+/** Retained integration/cleanup failure artifacts expire after two weeks so
+ * unresolved conflicts never pin full repository checkouts on disk forever. */
+export const RECOVERY_RECORD_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1_000;
 
 export interface RecoveryRecord {
 	durableId: string;
@@ -88,6 +93,7 @@ export async function referencedRecoveryPaths(
 }
 
 export async function readRecoveryRecords(configPath: string): Promise<RecoveryRecord[]> {
+	if (!probeTrustedStorageRoot(getSubagentsRoot(configPath))) return [];
 	const path = getRecoveryManifestPath(configPath);
 	return withExistingManifestMutation(path, [], async () => {
 		const manifest = await readManifest(path);
@@ -119,6 +125,7 @@ export async function persistRecoveryRecords(
 	records: readonly RecoveryRecord[],
 ): Promise<void> {
 	if (records.length === 0) return;
+	ensureSafeSubagentsRoot(configPath);
 	const path = getRecoveryManifestPath(configPath);
 	await withManifestMutation(path, async () => {
 		const merged = new Map<string, RecoveryRecord>();
@@ -131,6 +138,62 @@ export async function persistRecoveryRecords(
 		}
 		await writeManifest(path, [...merged.values()]);
 	});
+}
+
+/** Drop recovery records past RECOVERY_RECORD_MAX_AGE_MS and remove their
+ * managed worktree groups outside the manifest lock, skipping any group still
+ * claimed by a surviving recovery record or caller-supplied protected path.
+ * Returns the kept valid records so callers avoid a second manifest read.
+ * Fails closed on an untrusted root or unreadable/corrupt manifest. */
+export async function pruneRecoveryRecords(
+	configPath: string,
+	now = Date.now(),
+	options: { protectedPaths?: ReadonlySet<string> } = {},
+): Promise<RecoveryRecord[]> {
+	if (!probeTrustedStorageRoot(getSubagentsRoot(configPath))) return [];
+	const path = getRecoveryManifestPath(configPath);
+	const expired: Array<{ record: RecoveryRecord; groupDir: string }> = [];
+	const survivingGroups = new Set<string>();
+	const kept = await withExistingManifestMutation(path, [] as RecoveryRecord[], async () => {
+		const manifest = await readManifest(path);
+		if (manifest.sourceCount === 0) return [] as RecoveryRecord[];
+		const groups = await Promise.all(manifest.records.map((record) => managedRecoveryGroup(configPath, record)));
+		const surviving: RecoveryRecord[] = [];
+		let changed = manifest.sourceCount !== manifest.records.length;
+		for (const [index, record] of manifest.records.entries()) {
+			const groupDir = groups[index];
+			if (!groupDir) {
+				changed = true;
+				continue;
+			}
+			if (now - record.createdAt <= RECOVERY_RECORD_MAX_AGE_MS) {
+				surviving.push(record);
+				survivingGroups.add(groupDir);
+				continue;
+			}
+			changed = true;
+			expired.push({ record, groupDir });
+		}
+		if (changed) await writeManifest(path, surviving);
+		return surviving;
+	});
+	const isProtected = (groupDir: string): boolean => {
+		if (survivingGroups.has(groupDir)) return true;
+		if (!options.protectedPaths) return false;
+		for (const path of options.protectedPaths) {
+			if (isPathInside(groupDir, path) || isPathInside(path, groupDir)) return true;
+		}
+		return false;
+	};
+	for (const { record, groupDir } of expired) {
+		if (isProtected(groupDir)) continue;
+		await removeWorktreeGroup({
+			originalRoot: record.originalRoot,
+			worktreePath: record.worktreePath ?? join(groupDir, "worktree"),
+			tempDir: groupDir,
+		}).catch(() => undefined);
+	}
+	return kept;
 }
 
 /** Drop matching recovery records for a durable run once its background finalization resolves. */

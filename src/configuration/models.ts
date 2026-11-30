@@ -13,7 +13,7 @@ import {
 	type Model,
 } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_THINKING_LEVEL, type AgentName, type SubagentsConfig, type ThinkingLevel } from "./config.ts";
+import type { AgentName, SubagentsConfig, ThinkingLevel } from "./config.ts";
 
 export type ModelContext = Pick<ExtensionContext, "model" | "modelRegistry" | "scopedModels">;
 
@@ -105,7 +105,7 @@ export function supportedThinkingLevels(model: Model<Api> | undefined): Thinking
 /** Clamp an agent preference to the effective model's actual capability map. */
 function resolveThinkingLevel(
 	model: Model<Api> | undefined,
-	preferred: ThinkingLevel = DEFAULT_THINKING_LEVEL,
+	preferred: ThinkingLevel,
 ): ThinkingLevel {
 	return model ? (clampThinkingLevel(model, preferred) as ThinkingLevel) : preferred;
 }

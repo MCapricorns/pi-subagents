@@ -4,22 +4,26 @@ import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/prom
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { formatBytes, measureDurableUsage, resetAutomaticCleanupClock, runAutomaticCleanup, runStorageCleanup } from "../src/isolation/cleanup.ts";
+import { cleanupLegacySubagentsRoot, formatBytes, measureDurableUsage, measureStorageUsage, resetAutomaticCleanupClock, runAutomaticCleanup, runStorageCleanup } from "../src/isolation/cleanup.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
-import { persistThreadCheckpoint } from "../src/lifecycle/thread-shared.ts";
-import { RunControl } from "../src/execution/run-control.ts";
-import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
-import { getThreadsManifestPath } from "../src/lifecycle/durable.ts";
+import { formatRuntimeCompletionBlock, persistThreadCheckpoint } from "../src/lifecycle/thread-shared.ts";
+import { emptyUsage, RunControl } from "../src/execution/run-control.ts";
+import { getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, writeResultArtifact, type SingleResult } from "../src/execution/spawn.ts";
+import { getRecoveryManifestPath, persistRecoveryRecords, pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS } from "../src/isolation/recovery.ts";
+import { PARKED_RECORD_MAX_AGE_MS, getThreadsManifestPath, PROJECT_ROOT_MAX_AGE_MS } from "../src/lifecycle/durable.ts";
+import { isPathInside } from "../src/isolation/worktree.ts";
 import { dirname } from "node:path";
 
 async function fixture(run: (configPath: string, cwd: string) => Promise<void>): Promise<void> {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-cleanup-"));
+	const configPath = join(root, "agent", "pi-subagents.json");
 	try {
 		const cwd = join(root, "project");
 		await mkdir(cwd, { recursive: true });
-		await run(join(root, "agent", "pi-subagents.json"), cwd);
+		await run(configPath, cwd);
 	} finally {
+		await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
 		await rm(root, { recursive: true, force: true });
 	}
 }
@@ -237,6 +241,180 @@ describe("automatic cleanup", () => {
 			resetAutomaticCleanupClock();
 			assert.equal((await runAutomaticCleanup(runtime)).skipped, false);
 			assert.equal((await runAutomaticCleanup(runtime)).skipped, true);
+		});
+	});
+
+	it("stores runtime state under the system temp directory and drains legacy agent-dir leftovers safely", async () => {
+		await fixture(async (configPath) => {
+			const activeRoot = getSubagentsRoot(configPath);
+			const legacyRoot = getLegacySubagentsRoot(configPath);
+			assert.equal(isPathInside(tmpdir(), activeRoot), true, "active storage root lives inside os.tmpdir()");
+			assert.equal(isPathInside(dirname(configPath), activeRoot), false, "active storage root stays outside ~/.pi/agent");
+
+			const staleLegacyProject = join(legacyRoot, "oldproj-0123456789ab");
+			await mkdir(join(staleLegacyProject, "results"), { recursive: true });
+			await mkdir(join(staleLegacyProject, "sessions"), { recursive: true });
+			await mkdir(join(staleLegacyProject, "tmp"), { recursive: true });
+			const oldFile = join(staleLegacyProject, "results", "pi-subagent-1700000000000-abcdef012345-worker.md");
+			await writeFile(oldFile, "stale result\n".repeat(100));
+			const oldDate = new Date(Date.now() - 48 * 60 * 60 * 1_000);
+			utimesSync(oldFile, oldDate, oldDate);
+
+			assert.ok(measureStorageUsage(configPath).totalBytes > 0);
+			const freed = cleanupLegacySubagentsRoot(configPath);
+			assert.ok(freed > 0);
+			assert.equal(existsSync(legacyRoot), false, "drained legacy root is removed completely");
+
+			// Fail closed: a legacy project with a manifest keeps both its sessions and results untouched.
+			const protectedLegacyProject = join(legacyRoot, "parked-0123456789ab");
+			await mkdir(join(protectedLegacyProject, "sessions", "pi-subagent-session-parked"), { recursive: true });
+			await mkdir(join(protectedLegacyProject, "results"), { recursive: true });
+			const protectedResult = join(protectedLegacyProject, "results", "pi-subagent-1700000000000-abcdef012345-worker.md");
+			await writeFile(protectedResult, "protected legacy result\n");
+			utimesSync(protectedResult, oldDate, oldDate);
+			await writeFile(join(protectedLegacyProject, "pi-subagents-threads.json"), JSON.stringify({ version: 1, records: [] }));
+			assert.equal(cleanupLegacySubagentsRoot(configPath), 0);
+			assert.equal(existsSync(protectedLegacyProject), true);
+			assert.equal(existsSync(protectedResult), true, "protected legacy project keeps its results");
+		});
+	});
+
+	it("cleans settled result files and empty directories on session shutdown", async () => {
+		await fixture(async (configPath, cwd) => {
+			const runtime = createRuntime({ getActiveTools: () => [], getAllTools: () => [], on: () => undefined } as unknown as ExtensionAPI, configPath);
+			const result: SingleResult = {
+				agent: "researcher",
+				task: "long answer",
+				exitCode: 0,
+				messages: [{ role: "assistant", content: [{ type: "text", text: "line\n".repeat(60) }], stopReason: "stop" } as never],
+				stderr: "",
+				usage: emptyUsage(),
+				projectCwd: cwd,
+			};
+			formatRuntimeCompletionBlock(runtime, result, 10, cwd);
+			assert.ok(result.resultFile && existsSync(result.resultFile));
+			assert.equal(runtime.resultFiles.size, 1);
+
+			await runtime.shutdown();
+			assert.equal(existsSync(result.resultFile), false, "settled result artifact is deleted on shutdown");
+			assert.equal(existsSync(getProjectRoot(configPath, cwd)), false, "empty project root is pruned on shutdown");
+			assert.equal(existsSync(getSubagentsRoot(configPath)), false, "empty temp root is pruned on shutdown");
+		});
+	});
+
+	it("prunes stale project roots even after sweeping expired files refreshes container mtime, and enforces total budget", async () => {
+		await fixture(async (configPath, cwd) => {
+			const projectA = join(dirname(cwd), "project-a");
+			const projectB = join(dirname(cwd), "project-b");
+			await mkdir(projectA, { recursive: true });
+			await mkdir(projectB, { recursive: true });
+			const rootA = getProjectRoot(configPath, projectA);
+			const rootB = getProjectRoot(configPath, projectB);
+
+			// Project A has one expired result artifact; sweeping it updates results/ mtime to now.
+			const oldArtifact = writeResultArtifact("expired\n", "worker", join(rootA, "results"));
+			const oldDate = new Date(Date.now() - PROJECT_ROOT_MAX_AGE_MS - 60_000);
+			utimesSync(oldArtifact, oldDate, oldDate);
+
+			// Project B has two settled sessions past the 5-minute floor.
+			const olderSession = join(rootB, "sessions", "pi-subagent-session-older");
+			const newerSession = join(rootB, "sessions", "pi-subagent-session-newer");
+			await mkdir(olderSession, { recursive: true });
+			await mkdir(newerSession, { recursive: true });
+			await writeFile(join(olderSession, "transcript.jsonl"), "a".repeat(4_096));
+			await writeFile(join(newerSession, "transcript.jsonl"), "b".repeat(4_096));
+			const tenMinAgo = new Date(Date.now() - 10 * 60_000);
+			const eightMinAgo = new Date(Date.now() - 8 * 60_000);
+			for (const p of [join(olderSession, "transcript.jsonl"), olderSession]) utimesSync(p, tenMinAgo, tenMinAgo);
+			for (const p of [join(newerSession, "transcript.jsonl"), newerSession]) utimesSync(p, eightMinAgo, eightMinAgo);
+
+			const runtime = { configPath, threads: new Map<number, SubagentThread>() };
+			const result = await runAutomaticCleanup(runtime, { force: true, totalBudgetBytes: 5_000 });
+			assert.equal(result.skipped, false);
+			assert.equal(existsSync(rootA), false, "swept stale project root is removed immediately despite refreshed container mtime");
+			assert.equal(existsSync(olderSession), false, "oldest settled session is evicted to satisfy total budget");
+			assert.equal(existsSync(newerSession), true, "newer session within total budget survives");
+		});
+	});
+
+	it("expires abandoned recovery records after RECOVERY_RECORD_MAX_AGE_MS and immediately reclaims settled sessions on manual cleanup", async () => {
+		await fixture(async (configPath, cwd) => {
+			const group = join(getProjectRoot(configPath, cwd), "worktrees", "pi-subagent-worktree-expired");
+			await mkdir(join(group, "worktree"), { recursive: true });
+			await writeFile(join(group, "changes.patch"), "diff\n");
+			const createdAt = Date.now() - RECOVERY_RECORD_MAX_AGE_MS - 60_000;
+			await persistRecoveryRecords(configPath, [{
+				durableId: "expired-recovery-1",
+				runId: 1,
+				createdAt,
+				integrated: false,
+				worktreePath: join(group, "worktree"),
+				patchPath: join(group, "changes.patch"),
+				error: "conflict",
+			}]);
+			await pruneRecoveryRecords(configPath);
+			assert.deepEqual(await readRecoveryRecords(configPath), []);
+			assert.equal(existsSync(group), false, "expired recovery worktree group is removed");
+
+			// Explicit /subagents-cleanup reclaims a freshly settled thread's session immediately,
+			// while keeping a running thread's session intact.
+			const settledSession = join(getProjectRoot(configPath, cwd), "sessions", "pi-subagent-session-just-settled");
+			const runningSession = join(getProjectRoot(configPath, cwd), "sessions", "pi-subagent-session-running");
+			await mkdir(settledSession, { recursive: true });
+			await mkdir(runningSession, { recursive: true });
+			await writeFile(join(settledSession, "transcript.jsonl"), "s".repeat(1_024));
+			await writeFile(join(runningSession, "transcript.jsonl"), "r".repeat(1_024));
+			const result = await runStorageCleanup(configPath, {
+				runtime: {
+					threads: new Map<number, SubagentThread>([
+						[1, thread(1, "completed", settledSession)],
+						[2, thread(2, "running", runningSession)],
+					]),
+				},
+			});
+			assert.equal(existsSync(settledSession), false, "explicit cleanup reclaims freshly settled session");
+			assert.equal(existsSync(runningSession), true, "running session stays protected");
+			assert.ok(result.freedBytes >= 1_024);
+		});
+	});
+
+	it("fails closed on symlinked storage roots and unreadable recovery manifests without deleting artifacts", async () => {
+		await fixture(async (configPath, cwd) => {
+			// 1. Symlinked storage root must never be traversed or deleted.
+			const externalTarget = join(dirname(cwd), "external-target");
+			const externalProject = join(externalTarget, "victim-0123456789ab");
+			await mkdir(join(externalProject, "sessions", "pi-subagent-session-victim"), { recursive: true });
+			const victimFile = join(externalProject, "sessions", "pi-subagent-session-victim", "transcript.jsonl");
+			await writeFile(victimFile, "do not touch\n");
+			const oldDate = new Date(Date.now() - 48 * 60 * 60 * 1_000);
+			utimesSync(victimFile, oldDate, oldDate);
+			await symlink(externalTarget, getSubagentsRoot(configPath), "junction");
+
+			await assert.rejects(runStorageCleanup(configPath), /untrusted subagents storage root/iu);
+			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, true);
+			assert.equal(existsSync(victimFile), true, "symlink target contents must remain untouched");
+			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
+
+			// 2. Corrupt recovery manifest must abort before deleting expired thread artifacts.
+			const expiredSession = join(getProjectRoot(configPath, cwd), "sessions", "pi-subagent-session-expired");
+			await mkdir(expiredSession, { recursive: true });
+			await writeFile(join(expiredSession, "2026_expired.jsonl"), "expired transcript\n");
+			const threadManifest = getThreadsManifestPath(configPath, cwd);
+			await writeFile(threadManifest, JSON.stringify({
+				version: 1,
+				records: [{
+					durableId: "expired-1", runId: 1, createdAt: 1,
+					updatedAt: Date.now() - PARKED_RECORD_MAX_AGE_MS - 60_000,
+					generation: 1, agentName: "worker", task: "expired", cwd, executionCwd: cwd,
+					isolation: "shared", state: "parked", elapsedMs: 1, childPids: [],
+					sessionId: "expired", sessionDir: expiredSession,
+				}],
+			}));
+			await writeFile(getRecoveryManifestPath(configPath), "{corrupt");
+
+			await assert.rejects(runStorageCleanup(configPath));
+			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, true);
+			assert.equal(existsSync(expiredSession), true, "expired thread artifact stays untouched when recovery manifest is corrupt");
 		});
 	});
 });

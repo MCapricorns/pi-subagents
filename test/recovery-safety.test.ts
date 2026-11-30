@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { getProjectRoot } from "../src/execution/spawn.ts";
+import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
 import {
 	announceRecoveryRecords,
 	getRecoveryManifestPath,
@@ -104,9 +104,11 @@ async function createManagedRecovery(
 
 async function withFixture(run: (root: string, configPath: string) => Promise<void>): Promise<void> {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-recovery-safety-"));
+	const configPath = join(root, "agent", "settings.json");
 	try {
-		await run(root, join(root, "agent", "settings.json"));
+		await run(root, configPath);
 	} finally {
+		await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
 		await rm(root, { recursive: true, force: true });
 	}
 }

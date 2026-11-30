@@ -10,8 +10,9 @@ import { resolveRoleModel } from "../configuration/models.ts";
 import { monitor } from "../presentation/monitor.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
-import { getProjectRoot, type SingleResult } from "../execution/spawn.ts";
+import { ensureSafeSubagentsRoot, getProjectRoot, type SingleResult } from "../execution/spawn.ts";
 import type { IsolationMode, WorktreeIsolation } from "../isolation/worktree.ts";
+import { formatCompletionBlock } from "../presentation/format.ts";
 
 /** True while a thread has an active execution, stop, or settlement operation. */
 export function isActiveThread(
@@ -82,7 +83,7 @@ export function concurrencyAdmissionConflict(
 
 /** Control operations must never wait forever on a settling generation: the
  * queue task can legitimately spend minutes in worktree finalization (bounded
- * per-Git-command timeouts) or wait behind the managed repository lane. After
+ * per-Git-command timeouts) or wait behind the repository worktree lock. After
  * this deadline the control path owns the lifecycle synchronously and proceeds
  * while the stuck tail settles silently in the background. */
 const CONTROL_QUIESCE_TIMEOUT_MS = 20_000;
@@ -133,7 +134,7 @@ export function withWorktreeSystemPrompt(
 	agent: AgentConfig,
 	worktree: Pick<WorktreeIsolation, "originalRoot" | "worktreePath">,
 ): AgentConfig {
-	const instructions = `You are running in a temporary detached Git worktree at ${worktree.worktreePath}, a snapshot of the original checkout ${worktree.originalRoot}. Work only inside this worktree: map every brief path under the original checkout to the same relative path here. Do not write to the original checkout, create another worktree, or copy/apply changes back manually. The runtime merges your tracked, deleted, and untracked changes after you finish.`;
+	const instructions = `You are running in a temporary detached Git worktree at ${worktree.worktreePath}, a snapshot of the original checkout ${worktree.originalRoot}. Work only inside this worktree: map every brief path under the original checkout to the same relative path here. Do not commit, push, switch branches, write to the original checkout, create another worktree, or copy/apply changes back manually. The runtime merges your tracked, deleted, and untracked changes after you finish.`;
 	return { ...agent, systemPrompt: `${agent.systemPrompt.trimEnd()}\n\n${instructions}` };
 }
 
@@ -191,7 +192,24 @@ export function resolveDispatchModelRoute(
 	};
 }
 
-/** Project-scoped <projectRoot>/results for a completion's artifacts. */
-export function projectResultsRoot(configPath: string, cwd: string | undefined): string {
-	return join(getProjectRoot(configPath, cwd), "results");
+/** Format a completion block using the project's results root and track any
+ * overflow artifact on the runtime so session shutdown can reclaim it. */
+export function formatRuntimeCompletionBlock(
+	runtime: Pick<SubagentRuntime, "configPath" | "retainResultFile">,
+	result: SingleResult,
+	maxResultLines: number,
+	fallbackCwd: string,
+): string {
+	const resultCwd = result.projectCwd ?? fallbackCwd;
+	let resultRoot: string | undefined;
+	try {
+		ensureSafeSubagentsRoot(runtime.configPath);
+		resultRoot = join(getProjectRoot(runtime.configPath, resultCwd), "results");
+	} catch {
+		// Fall back to bounded inline truncation if the temp root is untrusted.
+	}
+	return formatCompletionBlock(result, maxResultLines, {
+		resultRoot,
+		onArtifact: runtime.retainResultFile,
+	});
 }

@@ -36,7 +36,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		const wasQueued = previousState === "queued";
 		const wasActive = isActiveThread(thread);
 		// The child already settled; only integration and delivery remained.
-		const wasSettling = thread.lifecycleOperation === "settle" && !thread.retired;
+		const wasSettling = thread.lifecycleOperation === "settle";
 		const stopVersion = ++thread.lifecycleVersion;
 		thread.lifecycleOperation = "stop";
 		thread.retired = true;
@@ -63,7 +63,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 	}
 
 	// Interrupt every claimed generation before awaiting any one of them.
-	// An isolated stop may need the repository lane for final integration;
+	// An isolated stop may need the repository worktree lock for final integration;
 	// cancelling all holders first prevents stop-all from waiting behind a
 	// later run that this same operation has not interrupted yet.
 	const interruptions = claimed.map(({ runId, thread, stopMessage, controller, completion, wasSettling }) => {
@@ -99,14 +99,13 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 			stopMessage,
 		} = claim;
 		// Every wait here is bounded: the queue task can sit for minutes in
-		// worktree finalization or behind the managed repository lane, and an
+		// worktree finalization or behind the repository worktree lock, and an
 		// unkillable child can stall even process termination. Stop owns the
 		// lifecycle synchronously, so a stuck tail settles silently after we
 		// proceed; none of its late paths can publish a second result.
 		const interruption = interruptions[claimIndex]!;
 		await interruption.captureElapsed;
 		const ready = await interruption.ready;
-		if (runtime.runControllers.get(runId) === controller) runtime.runControllers.delete(runId);
 		if (thread.queueController === controller) thread.queueController = undefined;
 
 		// Dispatch yields publication ownership as soon as stop claims the

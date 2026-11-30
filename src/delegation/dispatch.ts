@@ -44,7 +44,7 @@ const IsolationSchema = Type.Optional(
 );
 
 const TASK_BRIEF_DESCRIPTION =
-	"Lead with the outcome. For research, specify the question, sources and evidence. For implementation, include owned paths, acceptance criteria and exact checks. Supply the facts the child needs from this conversation.";
+	"Self-contained brief: lead with the outcome and verified facts (exact paths, symbols, constraints). For research: question, sources, and evidence needed. For implementation: owned paths, out-of-scope boundaries, acceptance criteria, and exact checks.";
 
 const agentSchema = (description: string) => stringEnum(BUILTIN_AGENT_NAMES, { description });
 
@@ -157,7 +157,7 @@ function formatResultRow(result: SingleResult, theme: Theme, awaited = false): s
 export function registerSubagentTool(
 	pi: ExtensionAPI,
 	runtime: SubagentRuntime,
-	core: DispatchCore = createDispatchCore(runtime),
+	core: Pick<DispatchCore, "setEnvironment" | "startBackground" | "makeDetails"> = createDispatchCore(runtime),
 ): void {
 	const { startBackground, makeDetails } = core;
 
@@ -165,9 +165,10 @@ export function registerSubagentTool(
 		name: "subagent",
 		label: "Subagent",
 		description: `Dispatch one bounded phase with agent and task, or batch independent phases with tasks (${MAX_CONCURRENT_SUBAGENTS} active slots total). Researcher retrieves evidence and worker implements and verifies. Assign disjoint write scopes and reuse results from owned phases. Background runs deliver automatically after integration. Main reviews the evidence and owns acceptance.`,
-		promptSnippet: "Hand research (researcher) or bounded implementation (worker) to background subagents running on their own models",
+		promptSnippet: "Delegate multi-step research (researcher) and bounded implementation/tests (worker) to parallel background subagents on their own models",
 		promptGuidelines: [
-			`Use subagent by default for self-contained research and implementation steps; batch independent steps in one subagent({ tasks }) call (up to ${MAX_CONCURRENT_SUBAGENTS}).`,
+			`Prefer subagent over doing multi-file exploration, bounded implementation, test/doc writing, or check-fixing in main; batch independent tasks in one subagent({ tasks }) call (up to ${MAX_CONCURRENT_SUBAGENTS}).`,
+			"Do not overuse subagent: handle direct answers, reading 1–2 known files, or a trivial 1–2 edit tweak in main, and keep tightly coupled edits in one cohesive worker brief instead of micro-splitting.",
 		],
 		// Admission and lease reservation finish synchronously before child startup.
 		// Awaited runs must not block unrelated dispatch calls.

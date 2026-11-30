@@ -22,6 +22,10 @@ export interface DispatchCore {
 	startBackground: StartBackgroundInternal;
 	/** Stamp a terminal monitor state and toast the result once. */
 	finishRun: (runId: number, status: "done" | "failed", opts?: { silent?: boolean }) => void;
+	/** Trigger a paced automatic cleanup pass on the shared serialized chain. */
+	scheduleCleanup: () => void;
+	/** Serialize an external sweep (such as startup bootstrap) onto the cleanup chain. */
+	trackCleanup: (task: Promise<void>) => void;
 	makeDetails: (mode: "single" | "parallel") => (results: SingleResult[]) => SubagentDetails;
 }
 
@@ -31,6 +35,15 @@ export function createDispatchCore(runtime: SubagentRuntime): DispatchCore {
 	// before shutdown releases this runtime and its filesystem ownership.
 	let cleanupPending: Promise<void> = Promise.resolve();
 	runtime.shutdownHooks.push(() => cleanupPending);
+
+	const trackCleanup = (task: Promise<void>): void => {
+		cleanupPending = Promise.allSettled([cleanupPending, task]).then(() => undefined);
+	};
+
+	const scheduleCleanup = (): void => {
+		if (!runtime.sessionActive) return;
+		cleanupPending = cleanupPending.then(() => runAutomaticCleanup(runtime).then(() => undefined, () => undefined));
+	};
 
 	// Terminal rows stay in the monitor until the next beginTurn so the footer
 	// can count them beside siblings that are still live. The widget ignores
@@ -48,9 +61,7 @@ export function createDispatchCore(runtime: SubagentRuntime): DispatchCore {
 		if (run.endedAt !== undefined) publishedEndedAt.set(run, run.endedAt);
 		// Settlement is the natural moment to reclaim disk: a burst of runs costs
 		// one paced sweep, and every live or parked thread stays protected.
-		if (runtime.sessionActive) {
-			cleanupPending = Promise.allSettled([cleanupPending, runAutomaticCleanup(runtime)]).then(() => undefined);
-		}
+		scheduleCleanup();
 		if (opts?.silent || !runtime.sessionActive) return;
 		const icon = status === "done" ? "✓" : "✗";
 		const result = runtime.threads.get(runId)?.lastResult;
@@ -129,6 +140,8 @@ export function createDispatchCore(runtime: SubagentRuntime): DispatchCore {
 		},
 		startBackground,
 		finishRun,
+		scheduleCleanup,
+		trackCleanup,
 		makeDetails,
 	};
 }

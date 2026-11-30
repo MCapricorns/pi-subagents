@@ -18,14 +18,15 @@ import { ORCHESTRATION_SECTION } from "./orchestration.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
 import { comparablePath } from "../isolation/managed-paths.ts";
 import { dispatchCapacity } from "../lifecycle/thread-shared.ts";
+import type { ThreadLifecycleOperation, ThreadState } from "../lifecycle/runtime.ts";
 
 export interface PhaseLeaseSource {
 	id: number;
 	agentName: string;
 	task: string;
 	cwd: string;
-	state: "queued" | "running" | "interrupting" | "parked" | "completed" | "failed" | "stopped";
-	lifecycleOperation?: "stop" | "settle";
+	state: ThreadState;
+	lifecycleOperation?: ThreadLifecycleOperation;
 	retired?: boolean;
 }
 
@@ -160,26 +161,29 @@ export function formatDispatchSlots(available: number): string {
 
 /** Concrete dispatch triggers per role, listed only for enabled roles. */
 const TYPICAL_WORK: Readonly<Record<string, string>> = {
-	researcher: "mapping unfamiliar code, finding callers or usages, reading several files, documentation or web lookups.",
-	worker: "a fix with a known location, a feature slice with acceptance criteria, tests, docs, mechanical refactors, running and fixing checks.",
+	researcher: "mapping unfamiliar code, tracing callers or usages, reading multiple files, docs or web lookups.",
+	worker: "bounded fixes, feature slices with acceptance criteria, tests, docs, mechanical refactors, running and fixing checks.",
 };
 
 function delegationBody(agents: AgentConfig[]): string {
 	const catalog = agents.length > 0 ? agents.map(formatCatalogEntry).join("\n") : "- (none enabled)";
+	const hasResearcher = agents.some((agent) => agent.name === "researcher");
+	const hasWorker = agents.some((agent) => agent.name === "worker");
 	const when = [
-		"Dispatch by default: any step you can describe as an outcome with clear evidence or acceptance criteria goes to a subagent. Doing it yourself spends the main model's budget.",
+		"Dispatch by default for substantive legwork so main stays on planning, judgment, and review.",
+		...(hasResearcher && hasWorker ? ["Use `researcher` before planning on unfamiliar code instead of reading many files in main; dispatch `worker` once paths and acceptance criteria are clear."] : []),
 		...agents.flatMap((agent) => TYPICAL_WORK[agent.name] ? [`Typical ${agent.name} work: ${TYPICAL_WORK[agent.name]}`] : []),
-		"Stay in main only for a direct answer, a change of one or two tool calls, a design decision the user must weigh in on, or when the user asks you to work in main. Questions and review-only requests authorize research, not edits.",
+		"Avoid overuse — stay in main for direct answers, reading 1–2 known files, quick 1–2 edit tweaks, design decisions needing user input, or when asked. Don't split tightly coupled edits across workers or dispatch when writing the brief costs more than doing the step directly. Questions and review-only requests authorize research, not edits.",
 	];
 	const dispatch = [
-		`Use \`subagent({ agent, task })\` for one phase. Batch independent phases in one \`subagent({ tasks })\` call within free slots (${MAX_CONCURRENT_SUBAGENTS} maximum). Sequence dependencies. Give each writer disjoint files and keep a change with its tests. Leave leased work to its owner.`,
-		"Children see none of this conversation. Start each brief with the outcome and established facts. For research, give the question, sources, and evidence needed. For implementation, give owned paths, acceptance criteria, exact checks, and when to return for replanning.",
-		"Omit `wait` in TUI/RPC and continue disjoint work or end the turn. Results wake main after integration. Use `wait: true` when the result is needed and no disjoint work remains. Avoid polling. Call delegation tools directly, outside `codemode`.",
+		`Use \`subagent({ agent, task })\` for one phase. Batch independent phases in one \`subagent({ tasks })\` call within free slots (${MAX_CONCURRENT_SUBAGENTS} maximum). Sequence dependencies, give concurrent writers disjoint files, keep each change with its tests, and leave leased work to its owner.`,
+		"Children see none of this conversation and may run on smaller models. Lead each brief with the outcome and verified facts (exact paths, symbols, constraints). For research: state the question, sources, and evidence needed. For implementation: state owned paths, out-of-scope boundaries, acceptance criteria, exact checks, and when to stop for replanning.",
+		"Omit `wait` in TUI/RPC and continue disjoint work or end the turn; results wake main after integration. Use `wait: true` only when the result is needed now and no disjoint work remains. Never sleep or poll; call delegation tools directly, outside `codemode`.",
 	];
 	const review = [
-		"Main owns the plan, review, final checks, and the answer. Review the integrated diff, callers, acceptance criteria, and check evidence. Reuse checks that cover the current code.",
-		"Use `subagent_message` to steer a running child or give a completed run a focused correction. Inspect failures and interruptions with `subagent_status` before re-briefing or taking over. Address only failed launches in a partial batch.",
-		"For an authorized push, delegate a read-only audit of the diff for unused code, files, exports, and dependencies; audit in main if delegation is unavailable. Remove confirmed dead code and run project checks before committing and pushing.",
+		"Main owns the plan, review, final checks, and the answer. Treat worker \"done\" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence. Reuse passing checks when relevant code is unchanged.",
+		"Prefer `subagent_message` to steer a running child or send targeted fixes to a completed run (reuses its session) instead of starting over. Inspect failures and interruptions with `subagent_status` before re-briefing or taking over. Address only failed launches in a partial batch.",
+		"For an authorized push, delegate a read-only audit of the diff for unused code, files, exports, and dependencies (or audit in main if unavailable). Remove confirmed dead code and run project checks before committing and pushing.",
 	];
 
 	return `## Subagent orchestration
@@ -190,7 +194,7 @@ ${catalog}
 ### When to dispatch
 ${bullets(when)}
 
-### Dispatch
+### Dispatch and briefs
 ${bullets(dispatch)}
 
 ### Review and finish

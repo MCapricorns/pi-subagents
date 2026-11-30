@@ -10,6 +10,7 @@ import { DEFAULT_CONFIG } from "../src/configuration/config.ts";
 import { createDispatchCore } from "../src/lifecycle/dispatch-core.ts";
 import { createRuntime } from "../src/lifecycle/runtime.ts";
 import { getThreadsManifestPath } from "../src/lifecycle/durable.ts";
+import { getSubagentsRoot } from "../src/execution/spawn.ts";
 import { resetAutomaticCleanupClock } from "../src/isolation/cleanup.ts";
 import { monitor } from "../src/presentation/monitor.ts";
 
@@ -52,6 +53,7 @@ describe("dispatcher completion delivery", () => {
 			await (shutdown ?? runtime.shutdown());
 			t.mock.restoreAll(); syncBuiltinESMExports();
 			monitor.clear();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 			await rm(root, { recursive: true, force: true });
 		}
 	});
@@ -118,6 +120,7 @@ process.stdin.on("data", (chunk) => {
 			await writeFile(join(root, "release"), "");
 			await runtime.shutdown();
 			monitor.clear();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 			await rm(root, { recursive: true, force: true });
 		}
 	});

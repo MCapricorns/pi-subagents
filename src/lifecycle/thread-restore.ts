@@ -24,7 +24,9 @@ import {
 	type SingleResult,
 } from "../execution/spawn.ts";
 import { samePath } from "../isolation/managed-paths.ts";
-import { isProcessAlive, sweepProjectDurableDirs, sweepProjectTempDirs } from "../isolation/temp-hygiene.ts";
+import { activeProjectDirs, cleanupLegacySubagentsRoot, noteAutomaticCleanupRun } from "../isolation/cleanup.ts";
+import { pruneRecoveryRecords } from "../isolation/recovery.ts";
+import { isProcessAlive, probeTrustedStorageRoot, pruneEmptyProjectDirs, sweepProjectDurableDirs, sweepProjectTempDirs } from "../isolation/temp-hygiene.ts";
 import {
 	isPathInside,
 	restoreWorktreeIsolation,
@@ -101,7 +103,7 @@ export async function restoreDurableThreads(runtime: SubagentRuntime, cwd: strin
 			continue;
 		}
 		if (runtime.threads.has(record.runId) || monitor.findRun(record.runId)) {
-			record = { ...record, durableId: identity, runId: monitor.reserveRunId() };
+			record = { ...record, runId: monitor.reserveRunId() };
 		}
 		// Keep validated recovery paths even when their files are temporarily
 		// missing or unreadable. Availability is checked when a session is used.
@@ -192,6 +194,11 @@ export function bootstrapDurableState(runtime: SubagentRuntime, cwd: string): Pr
 			/* unreadable recovery references remain protected */
 		}
 		try {
+			await pruneRecoveryRecords(runtime.configPath);
+		} catch {
+			/* unreadable recovery references remain protected */
+		}
+		try {
 			runtime.restoredRunIds = await restoreDurableThreads(runtime, cwd);
 		} catch {
 			/* restore is best-effort */
@@ -200,7 +207,17 @@ export function bootstrapDurableState(runtime: SubagentRuntime, cwd: string): Pr
 	runtime.durableRestore = restore;
 	return (async () => {
 		await restore;
+		noteAutomaticCleanupRun();
 		const projectRoots = getSubagentsRoot(runtime.configPath);
+		try {
+			if (!probeTrustedStorageRoot(projectRoots)) {
+				cleanupLegacySubagentsRoot(runtime.configPath);
+				return;
+			}
+		} catch {
+			/* untrusted temp root fails closed without deleting anything */
+			return;
+		}
 		try {
 			sweepProjectTempDirs(projectRoots);
 		} catch {
@@ -235,12 +252,24 @@ export function bootstrapDurableState(runtime: SubagentRuntime, cwd: string): Pr
 		} catch {
 			/* result retention is best-effort */
 		}
+		const activeProjects = activeProjectDirs(runtime.configPath, runtime);
 		if (referenced) {
+			const protectedRoots = new Set([...referenced, ...activeProjects]);
 			try {
-				await pruneStaleProjectRoots(runtime.configPath, { referenced });
+				await pruneStaleProjectRoots(runtime.configPath, { referenced: protectedRoots });
 			} catch {
 				/* project-root hygiene is best-effort */
 			}
+		}
+		try {
+			pruneEmptyProjectDirs(projectRoots, { keepProject: (dir) => activeProjects.has(dir) });
+		} catch {
+			/* empty-dir hygiene is best-effort */
+		}
+		try {
+			cleanupLegacySubagentsRoot(runtime.configPath);
+		} catch {
+			/* legacy cleanup is best-effort */
 		}
 	})();
 }

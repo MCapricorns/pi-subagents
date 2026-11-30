@@ -66,7 +66,6 @@ export interface RunView {
 // Formatting helpers
 // ---------------------------------------------------------------------------
 
-const TASK_SUMMARY_MAX = 80;
 const TASK_SUMMARY_ELLIPSIS = "…";
 /** Columns reserved at the END of a truncated summary so the distinguishing
  * keywords (paths, symbols, ...) survive; the head gets the rest. */
@@ -166,7 +165,7 @@ function tailGraphemes(segments: string[], maxWidth: number): string {
  * messages, where the Task line is the reader's only context).
  * Grapheme-safe — CJK, ZWJ emoji and combining sequences are never split.
  */
-export function formatTaskSummary(task: string, maxWidth: number = TASK_SUMMARY_MAX, keysOnly = true): string {
+export function formatTaskSummary(task: string, maxWidth: number, keysOnly = true): string {
 	if (maxWidth <= 0) return "";
 	const oneLine = stripVTControlCharacters(task).replace(/\s+/g, " ").trim();
 	if (visibleWidth(oneLine) <= maxWidth) return oneLine;
@@ -277,7 +276,7 @@ function usageCostPart(usage: UsageStats | undefined): string | undefined {
 
 /** Aggregate usage across the runs of a completion group. */
 export function sumUsage(parts: readonly UsageStats[]): UsageStats {
-	const total: UsageStats = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 };
+	const total = emptyUsage();
 	for (const part of parts) {
 		total.input += part.input;
 		total.output += part.output;
@@ -408,9 +407,6 @@ export function formatToolActivity(toolName: string, args: unknown): string {
 			// A script is source, not a target: name its first meaningful line so the
 			// trail shows what the child is doing instead of a code blob.
 			target = scriptLine(a.code);
-			break;
-		case "subagent":
-			target = pick("agent", "task");
 			break;
 		default:
 			target = pick("path", "command", "query", "pattern", "url", "file", "task");
@@ -582,9 +578,9 @@ export class MonitorStore {
 		this.notify();
 	}
 
-	getElapsedMs(id: number, now: number = Date.now()): number | undefined {
+	getElapsedMs(id: number): number | undefined {
 		const run = this.find(id);
-		return run ? elapsedMilliseconds(run, now) : undefined;
+		return run ? elapsedMilliseconds(run) : undefined;
 	}
 
 	/** Look up a run by id without removing it. */

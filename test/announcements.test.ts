@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CONFIG, loadConfig, updateConfig } from "../src/configuration/config.ts";
+import { getSubagentsRoot } from "../src/execution/spawn.ts";
 import { getRecoveryManifestPath } from "../src/isolation/recovery.ts";
 import { createRuntime } from "../src/lifecycle/runtime.ts";
 import { registerAnnouncements } from "../src/presentation/announcements.ts";
@@ -39,7 +40,7 @@ describe("session-start recovery announcements", () => {
 			assert.equal((await loadConfig(configPath)).worker.model, "fixture/missing");
 			assert.ok(notices.some((message) => /setting is preserved and dispatch is paused/u.test(message)));
 			assert.equal(await readFile(path, "utf8"), "{unfinished", "startup must preserve the unreadable manifest");
-		} finally { await runtime.shutdown(); await rm(root, { recursive: true, force: true }); }
+		} finally { await runtime.shutdown(); await rm(getSubagentsRoot(configPath), { recursive: true, force: true }); await rm(root, { recursive: true, force: true }); }
 	});
 
 	it("preserves worker settings outside the session scope and warns at startup", async () => {
@@ -66,7 +67,7 @@ describe("session-start recovery announcements", () => {
 			assert.deepEqual((await loadConfig(configPath)).worker.model, "test/outside");
 			assert.equal(notices.length, 1);
 			assert.match(notices[0]!, /worker model test\/outside is unavailable.*setting is preserved and dispatch is paused/u);
-		} finally { await runtime.shutdown(); await rm(root, { recursive: true, force: true }); }
+		} finally { await runtime.shutdown(); await rm(getSubagentsRoot(configPath), { recursive: true, force: true }); await rm(root, { recursive: true, force: true }); }
 	});
 
 	for (const broken of ["{broken", JSON.stringify({ ...DEFAULT_CONFIG, worker: { model: "typo", thinking: "medium" } })]) {
@@ -93,7 +94,7 @@ describe("session-start recovery announcements", () => {
 				assert.equal(await readFile(configPath, "utf8"), broken);
 				assert.equal(notices.length, 1);
 				assert.match(notices[0]!, /Dispatch is paused/u);
-			} finally { await runtime.shutdown(); await rm(root, { recursive: true, force: true }); }
+			} finally { await runtime.shutdown(); await rm(getSubagentsRoot(configPath), { recursive: true, force: true }); await rm(root, { recursive: true, force: true }); }
 		});
 	}
 });

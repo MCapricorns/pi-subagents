@@ -1,7 +1,7 @@
 /** Run inspection, steering, completed-run follow-ups, and destructive cancellation. */
 
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
@@ -11,21 +11,21 @@ import { DEFAULT_MAX_RESULT_LINES, errorMessage, loadConfig } from "../configura
 import { stringEnum } from "../configuration/schema.ts";
 import { loadBuiltinAgents } from "../delegation/agents.ts";
 import { duplicatePhaseConflict, formatDispatchSlots } from "../delegation/prompt.ts";
-import { findSessionFile, getProjectRoot, getResultError, getResultOutput, isFailedResult, sessionExists } from "../execution/spawn.ts";
-import { writeTempOwnerMarker } from "../isolation/temp-hygiene.ts";
+import { ensureSafeSubagentsRoot, findSessionFile, getProjectRoot, getResultError, getResultOutput, isFailedResult, sessionExists } from "../execution/spawn.ts";
+import { createOwnedTempDir } from "../isolation/temp-hygiene.ts";
 import type { DispatchCore } from "./dispatch-core.ts";
 import { awaitRunResultsAndFinalize, WaitSchema } from "./await-results.ts";
 import { isSettlingThread } from "./cancellation.ts";
 import { stopThreads } from "./stop.ts";
-import { formatCompletionBlock, formatExpandedBrief } from "../presentation/format.ts";
+import { formatExpandedBrief } from "../presentation/format.ts";
 import { emptyUsage } from "../execution/run-control.ts";
 import { formatDuration, formatTaskSummary, monitor } from "../presentation/monitor.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
 import {
 	concurrencyAdmissionConflict,
 	dispatchCapacity,
+	formatRuntimeCompletionBlock,
 	isActiveThread,
-	projectResultsRoot,
 	statusDisplayState,
 } from "./thread-shared.ts";
 
@@ -92,7 +92,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			const evidence = selected && retainedResult && retainedResult.exitCode !== -1
 				? retainedResult.resultFile && existsSync(retainedResult.resultFile)
 					? `Read the retained result: ${retainedResult.resultFile}`
-					: formatCompletionBlock(retainedResult, DEFAULT_MAX_RESULT_LINES, { resultRoot: projectResultsRoot(runtime.configPath, selected.cwd) })
+					: formatRuntimeCompletionBlock(runtime, retainedResult, DEFAULT_MAX_RESULT_LINES, selected.cwd)
 				: "";
 			const threads = params.id === undefined
 				? [...runtime.threads.values()].sort((left, right) => left.id - right.id)
@@ -187,11 +187,11 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			context: Type.Optional(stringEnum(["auto", "session", "summary"] as const, { description: "Completed-run history. auto (default): continue a copy of the retained session when available, otherwise start from a bounded summary and report the fallback. session: require the full history, reusing the provider cache key; fails when unavailable. summary: start fresh with only the earlier objective, result, and touched files." })),
 			wait: WaitSchema,
 		}),
-		async execute(_toolCallId, params, _signal, onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			await runtime.durableRestore;
 			const thread = runtime.threads.get(params.id);
 			const fail = (message: string) => ({ content: [{ type: "text" as const, text: message }], details: {}, isError: true });
-			if (_signal?.aborted) return fail("Subagent message cancelled before delivery.");
+			if (signal?.aborted) return fail("Subagent message cancelled before delivery.");
 			if (!thread || thread.retired) return fail(`No available run matches #${params.id} in this session.`);
 			if (thread.state === "running" && !thread.lifecycleOperation) {
 				try {
@@ -231,10 +231,9 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			try {
 				const config = await loadConfig(runtime.configPath);
 				if (sourceFile) {
+					ensureSafeSubagentsRoot(runtime.configPath);
 					const root = join(getProjectRoot(runtime.configPath, thread.cwd), "sessions");
-					await mkdir(root, { recursive: true });
-					copyDir = await mkdtemp(join(root, "pi-subagent-session-"));
-					writeTempOwnerMarker(copyDir);
+					copyDir = await createOwnedTempDir(root, "pi-subagent-session-");
 					try {
 						await copyFile(sourceFile, join(copyDir, basename(sourceFile)));
 					} catch (error) {
@@ -248,7 +247,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				// Another dispatch can update the shared environment while the session
 				// is copied. Set this caller's context immediately before admission.
 				dispatchCore.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
-				if (_signal?.aborted) throw new Error("Follow-up cancelled before dispatch.");
+				if (signal?.aborted) throw new Error("Follow-up cancelled before dispatch.");
 				if (runtime.threads.get(thread.id) !== thread || thread.retired || thread.lifecycleOperation || thread.state !== "completed") {
 					throw new Error("The source run changed while the follow-up was prepared.");
 				}
@@ -266,12 +265,12 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				const receipt = `Follow-up #${result.runId} from #${thread.id} with ${contextNote}${fallbackReason ? ` (${fallbackReason})` : ""}`;
 				const details = { id: result.runId, sourceId: thread.id, context: selectedContext, ...(fallbackReason ? { fallbackReason } : {}) };
 				if (wait) {
-					const blocks = await awaitRunResultsAndFinalize(runtime, [result.runId], _signal, DEFAULT_MAX_RESULT_LINES, thread.cwd, ctx, onUpdate
+					const blocks = await awaitRunResultsAndFinalize(runtime, [result.runId], signal, DEFAULT_MAX_RESULT_LINES, thread.cwd, ctx, onUpdate
 						? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined);
 					const settled = runtime.settledRuns.get(result.runId);
 					return {
 						content: [{ type: "text" as const, text: `${receipt}\n\n${blocks}` }], details,
-						...(_signal?.aborted || !settled || isFailedResult(settled) ? { isError: true } : {}),
+						...(signal?.aborted || !settled || isFailedResult(settled) ? { isError: true } : {}),
 					};
 				}
 				const { available } = dispatchCapacity(runtime.threads.values());
@@ -331,17 +330,9 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			await runtime.durableRestore;
 			const candidateIds = params.all === true
-				? [...new Set([
-					...runtime.runControllers.keys(),
-					...[...runtime.threads.values()]
-						.filter(isActiveThread)
-						.map((thread) => thread.id),
-				])].filter((id) => {
-					// A settling run's child is already done, so stop-all leaves its
-					// integration and real result alone; a retired run is already stopping.
-					const thread = runtime.threads.get(id);
-					return !thread || (!thread.retired && !isSettlingThread(thread));
-				})
+				? [...runtime.threads.values()]
+					.filter((thread) => isActiveThread(thread) && !thread.retired && !isSettlingThread(thread))
+					.map((thread) => thread.id)
 				: [...runtime.threads.keys()];
 			const requestedId = params.all === true ? undefined : parseExactRunId(params.id);
 			if (requestedId !== undefined && runtime.threads.get(requestedId)?.retired) {
@@ -364,7 +355,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			const { stopped, retainedIntegration, pendingIntegration, completionResults } = await stopThreads(runtime, targets);
 			runtime.sendCompletionGroup(completionResults.map((result) => ({
 				agent: result.agent,
-				block: formatCompletionBlock(result, DEFAULT_MAX_RESULT_LINES, { resultRoot: projectResultsRoot(runtime.configPath, result.projectCwd ?? ctx.cwd) }),
+				block: formatRuntimeCompletionBlock(runtime, result, DEFAULT_MAX_RESULT_LINES, ctx.cwd),
 				usage: result.usage,
 				model: result.model,
 			})));

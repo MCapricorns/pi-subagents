@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { DEFAULT_CONFIG } from "../src/configuration/config.ts";
 import { loadBuiltinAgents } from "../src/delegation/agents.ts";
 import { cancelActiveWork } from "../src/lifecycle/cancellation.ts";
+import { getSubagentsRoot } from "../src/execution/spawn.ts";
 import { createDispatchCore } from "../src/lifecycle/dispatch-core.ts";
 import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
 import { registerLookupTools } from "../src/lifecycle/tools.ts";
@@ -73,6 +74,7 @@ async function settlingRun() {
 		process.argv[1] = previousScript;
 		await runtime.shutdown();
 		monitor.clear();
+		await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 		await rm(root, { recursive: true, force: true });
 	};
 	return { root, pi, runtime, thread, sent, notices, context, settling, release, cleanup };

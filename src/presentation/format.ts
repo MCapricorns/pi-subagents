@@ -74,6 +74,8 @@ interface CompletionFormatOptions {
 	/** Project-scoped directory the full result is written to when the output
 	 * is truncated: <projectRoot>/results. */
 	resultRoot?: string;
+	/** Called whenever an overflow result artifact is created or reused. */
+	onArtifact?: (path: string) => void;
 }
 
 /** Display width of the task-derived label folded into the completion heading:
@@ -188,6 +190,7 @@ export function formatCompletionBlock(
 			}
 		}
 		if (artifact) {
+			options.onArtifact?.(artifact);
 			lines.push(
 				"",
 				`⚠ The child's answer (${overflow}) is not inlined here, so it is delivered exactly once. Read the complete result file \`${artifact}\`; it holds the full, untruncated output.`,

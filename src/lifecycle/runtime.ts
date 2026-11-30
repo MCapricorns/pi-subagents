@@ -2,8 +2,8 @@
  * Shared per-session runtime state for pi-subagents.
  *
  * The extension registers dispatch, read-only status, and destructive stop tools
- * that share the background queue, completion batcher, abort controllers per
- * run, and settled-results store.
+ * that share the background queue, completion batcher, active logical threads,
+ * and settled-results store.
  * `createRuntime` builds those once per extension load and hands the same object
  * to every registration site, so state stays in one place without globals.
  */
@@ -22,14 +22,15 @@ import { type ThinkingLevel } from "../configuration/config.ts";
 import { removeThreadRecord, threadRecordFromThread, upsertThreadRecord, type ThreadRecord } from "./durable.ts";
 import { isRunActiveStatus, monitor } from "../presentation/monitor.ts";
 import type { RunControl, SteeringReceipt } from "../execution/run-control.ts";
-import { isFailedResult, type SingleResult } from "../execution/spawn.ts";
+import { getSubagentsRoot, isFailedResult, type SingleResult } from "../execution/spawn.ts";
+import { pruneEmptyProjectDirs } from "../isolation/temp-hygiene.ts";
 import { worktreeSnapshot, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../isolation/worktree.ts";
 
 export const CANCELLATION_STATS_ENTRY = "subagent-cancellation-stats";
 
 export type ThreadState = "queued" | "running" | "interrupting" | "parked" | "completed" | "failed" | "stopped";
 
-type ThreadLifecycleOperation = "stop" | "settle";
+export type ThreadLifecycleOperation = "stop" | "settle";
 
 export interface SubagentThread {
 	/** Stable manifest identity; display ids are local to a Pi window. */
@@ -70,7 +71,7 @@ export interface SubagentThread {
 	lastResult?: SingleResult;
 	/** Retired by a destructive stop: its session is deleted and it cannot be continued. */
 	retired?: boolean;
-	/** All owners finalize under the same original-repository lane. */
+	/** All owners finalize under the same per-repository worktree lock. */
 	finalizeIsolation: (generation: number, result?: SingleResult) => Promise<WorktreeFinalization | undefined>;
 }
 
@@ -122,8 +123,6 @@ export interface SubagentRuntime {
 	/** Mark awaited results as returned in the tool response. */
 	completeAwaitDelivery: (runIds: readonly number[]) => void;
 	completionBatcher: CompletionBatcher<CompletionMessageItem>;
-	/** Abort controllers per active run, so subagent_stop can cancel a run in-turn. */
-	runControllers: Map<number, AbortController>;
 	/** Final results keyed by run id, so a dispatch with wait: true can hand the
 	 * model the actual result in-turn instead of it sleeping/polling for a
 	 * wake-up message. */
@@ -137,6 +136,9 @@ export interface SubagentRuntime {
 	/** Every session directory retained for this parent session. */
 	sessionDirs: Set<string>;
 	retainSession: (result: Pick<SingleResult, "sessionDir">) => void;
+	/** Every overflow result artifact written during this parent session. */
+	resultFiles: Set<string>;
+	retainResultFile: (path: string) => void;
 	retireThreadSession: (thread: SubagentThread) => void;
 	/** Flip sessionActive off and release all session-scoped resources. */
 	shutdown: () => Promise<void>;
@@ -217,7 +219,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			if (!runtime.sessionActive || runtime.suppressCompletions || items.length === 0) return;
 			// Direct (immediate-failure/stop) delivery must follow successes already
 			// held by the debounce batcher. A batcher's own emit sees an empty batch.
-			runtime.completionBatcher?.flush();
+			runtime.completionBatcher.flush();
 			if (compactionInFlight) {
 				heldCompletions.push(...items);
 				return;
@@ -272,7 +274,6 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 		},
 
 		completionBatcher: undefined as unknown as CompletionBatcher<CompletionMessageItem>,
-		runControllers: new Map<number, AbortController>(),
 		settledRuns: new Map<number, SingleResult>(),
 		settledListeners: new Map<number, Set<(result: SingleResult) => void>>(),
 		threads: new Map<number, SubagentThread>(),
@@ -280,6 +281,10 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 		sessionDirs: new Set<string>(),
 		retainSession: (result) => {
 			if (result.sessionDir) runtime.sessionDirs.add(result.sessionDir);
+		},
+		resultFiles: new Set<string>(),
+		retainResultFile: (path) => {
+			if (path) runtime.resultFiles.add(path);
 		},
 		retireThreadSession: (thread) => {
 			thread.retired = true;
@@ -396,16 +401,31 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 				...settled.map(({ identity, cwd }) => removeThreadRecord(runtime.configPath, identity, cwd).catch(() => undefined)),
 			]);
 			// Retained-failure recovery records are persisted by the finalization
-			// itself; shutdown only drops sessions no record claims anymore.
+			// itself; shutdown drops sessions and result excerpts no parked record
+			// needs anymore.
 			const referenced = new Set(
 				records.flatMap((record) =>
 					[record.sessionDir, record.worktree?.tempDir].filter(Boolean) as string[],
 				),
 			);
+			const parkedResultFiles = new Set<string>();
+			for (const thread of runtime.threads.values()) {
+				if (thread.durableId && records.some((record) => record.durableId === thread.durableId)) {
+					if (thread.lastResult?.resultFile) parkedResultFiles.add(thread.lastResult.resultFile);
+				}
+			}
 			for (const sessionDir of runtime.sessionDirs) {
 				if (referenced.has(sessionDir)) continue;
 				try {
 					rmSync(sessionDir, { recursive: true, force: true });
+				} catch {
+					/* best-effort; the state-root sweep catches leftovers later */
+				}
+			}
+			for (const resultFile of runtime.resultFiles) {
+				if (parkedResultFiles.has(resultFile)) continue;
+				try {
+					rmSync(resultFile, { force: true });
 				} catch {
 					/* best-effort; the state-root sweep catches leftovers later */
 				}
@@ -417,14 +437,15 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 					/* a teardown hook must never block shutdown */
 				}
 			}
+			pruneEmptyProjectDirs(getSubagentsRoot(runtime.configPath));
 			runtime.settledRuns.clear();
 			runtime.settledListeners.clear();
-			runtime.runControllers.clear();
 			runDeliveries.clear();
 			deferredRuns.clear();
 			// sessionDirs entries still referenced by records stay owned by the
 			// manifest; the next process re-registers them at restore.
 			runtime.sessionDirs.clear();
+			runtime.resultFiles.clear();
 			runtime.threads.clear();
 			runtime.shutdownHooks = [];
 			monitor.clear();

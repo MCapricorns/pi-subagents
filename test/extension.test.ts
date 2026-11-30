@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { it } from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import registerExtension from "../index.ts";
-import { getProjectRoot } from "../src/execution/spawn.ts";
+import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
 
 type CommandHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 
@@ -35,6 +35,7 @@ it("deletes storage only for /subagents-cleanup without an unknown argument", as
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
 		}
+		await rm(getSubagentsRoot(join(root, "pi-subagents.json")), { recursive: true, force: true });
 		await rm(root, { recursive: true, force: true });
 	});
 	registerExtension(pi);

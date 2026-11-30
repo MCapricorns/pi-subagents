@@ -80,7 +80,7 @@ async function writeConfig(config: SubagentsConfig, configPath: string): Promise
 	await writeJsonAtomically(configPath, config);
 }
 
-type ConfigInitialization = "created" | "reset" | "replaced-unreadable" | "repaired";
+export type ConfigInitialization = "created" | "reset" | "replaced-unreadable" | "repaired";
 
 /** Called at startup and setup. A reset affects this config file only, never recovery artifacts.
  * Legacy shapes are always replaced (the upgrade path). An unreadable file or an invalid

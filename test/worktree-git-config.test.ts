@@ -229,20 +229,20 @@ describe("worktree Git config, symlink ignore, longpaths, and prune handling", (
 
 	it("retries finalization on a restored retained worktree without EEXIST or double-apply", async () => {
 		await withRepo(async (repository, tempBaseDir, track) => {
-			let failCheckpoint = true;
-			const checkpointRunner: CommandRunner = (command, args, options) => {
-				if (failCheckpoint && args.includes("pi-subagents isolated checkpoint")) {
-					throw new Error("transient checkpoint failure");
+			let failApply = true;
+			const applyRunner: CommandRunner = (command, args, options) => {
+				if (failApply && args.includes("apply")) {
+					throw new Error("transient apply failure");
 				}
 				return runCommand(command, args, options);
 			};
-			const first = track(await createWorktreeIsolation(repository, { tempBaseDir, runner: checkpointRunner }));
+			const first = track(await createWorktreeIsolation(repository, { tempBaseDir, runner: applyRunner }));
 			await writeFile(join(first.cwd, "tracked.txt"), "restored edit\n");
 			const retained = await first.finalize();
 			assert.equal(retained.status, "retained");
 			assert.equal(existsSync(first.patchPath), true);
 
-			failCheckpoint = false;
+			failApply = false;
 			const restored = await restoreWorktreeIsolation(worktreeSnapshot(first)!);
 			assert.ok(restored);
 			const retried = await restored.finalize();

@@ -1,29 +1,42 @@
 /**
- * Explicit storage cleanup for the per-project durable root.
+ * Automatic and explicit storage cleanup for the temp-backed subagent roots.
  *
  * Long workflows leave three kinds of bytes behind: retained child sessions,
- * detached worktrees, and Markdown result excerpts. Startup hygiene already
- * removes artifacts whose owning process died, but a project that keeps running
- * builds up settled sessions and result files that nothing ages out until the
- * whole project goes idle. This module answers "how much is this costing" and
- * reclaims what no manifest claims, without touching parked recovery work.
+ * detached worktrees, and Markdown result excerpts. This module reports disk
+ * usage, enforces age and byte budgets per project and globally, removes empty
+ * directories, and drains the legacy `~/.pi/agent/ferris-pi-subagents` folder
+ * without touching live work or parked recovery records.
  */
 
-import { type Dirent, lstatSync, readdirSync, rmdirSync, rmSync, statSync } from "node:fs";
+import { type Dirent, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { getSubagentsRoot, sweepProjectResultArtifacts } from "../execution/spawn.ts";
-import { pruneStaleProjectRoots, readReferencedDurablePaths, readThreadRecords } from "../lifecycle/durable.ts";
+import { getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, sweepProjectResultArtifacts } from "../execution/spawn.ts";
+import {
+	isIdleSince,
+	PROJECT_ROOT_MAX_AGE_MS,
+	pruneStaleProjectRoots,
+	pruneThreadRecords,
+	readReferencedDurablePaths,
+	type ThreadRecord,
+} from "../lifecycle/durable.ts";
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
+import { samePath } from "./managed-paths.ts";
+import {
+	pruneRecoveryRecords,
+	readRecoveryRecords,
+	RECOVERY_RECORD_MAX_AGE_MS,
+	referencedRecoveryPaths,
+} from "./recovery.ts";
 import {
 	isTempOwnerAlive,
 	listProjectDirs,
+	probeTrustedStorageRoot,
+	pruneEmptyProjectDirs,
 	readTempOwnerMarker,
 	sweepProjectDurableDirs,
 	sweepProjectTempDirs,
 } from "./temp-hygiene.ts";
 import { isPathInside } from "./worktree.ts";
-
-const PROJECT_SUBDIRS = ["tmp", "sessions", "worktrees", "results"] as const;
 
 /** Bytes a directory tree occupies, without following symlinks. */
 function directoryBytes(path: string): number {
@@ -99,50 +112,158 @@ interface CleanupResult {
 	parkedRecords: number;
 }
 
+/** Fail-closed existence check: returns false only on ENOENT/ENOTDIR so
+ * temporary permission errors protect manifests instead of allowing deletion. */
+function pathExistsFailClosed(path: string): boolean {
+	try {
+		lstatSync(path);
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code !== "ENOENT" && code !== "ENOTDIR";
+	}
+}
+
+/** Drain the legacy `~/.pi/agent/ferris-pi-subagents` directory after moving
+ * runtime storage into the OS temp directory. Fails closed on any legacy
+ * manifest, lock file, symlinked root, or foreign owner so unrecovered
+ * pre-upgrade work is never deleted. */
+export function cleanupLegacySubagentsRoot(configPath: string, now = Date.now()): number {
+	const legacyRoot = getLegacySubagentsRoot(configPath);
+	if (samePath(legacyRoot, getSubagentsRoot(configPath))) return 0;
+	try {
+		if (!probeTrustedStorageRoot(legacyRoot)) return 0;
+	} catch {
+		return 0;
+	}
+	if (
+		pathExistsFailClosed(join(legacyRoot, "pi-subagents-recovery.json")) ||
+		pathExistsFailClosed(join(legacyRoot, "pi-subagents-recovery.json.lock"))
+	) {
+		return 0;
+	}
+	const beforeBytes = directoryBytes(legacyRoot);
+	const protectedProject = (projectDir: string): boolean =>
+		pathExistsFailClosed(join(projectDir, "pi-subagents-threads.json")) ||
+		pathExistsFailClosed(join(projectDir, "pi-subagents-threads.json.lock"));
+	const claimedLegacyProjects = listProjectDirs(legacyRoot).filter(protectedProject);
+	const keep = (path: string) => claimedLegacyProjects.some((dir) => isPathInside(dir, path));
+
+	sweepProjectTempDirs(legacyRoot, { now, keep });
+	sweepProjectDurableDirs(legacyRoot, { now, keep });
+	sweepProjectResultArtifacts(legacyRoot, { now, keepProject: protectedProject });
+	const cutoffMs = now - PROJECT_ROOT_MAX_AGE_MS;
+	for (const projectDir of listProjectDirs(legacyRoot)) {
+		if (protectedProject(projectDir)) continue;
+		if (!isIdleSince(projectDir, cutoffMs, now)) continue;
+		try {
+			rmSync(projectDir, { recursive: true, force: true });
+		} catch {
+			/* best-effort; retry next pass */
+		}
+	}
+	pruneEmptyProjectDirs(legacyRoot, { keepProject: protectedProject });
+	return Math.max(0, beforeBytes - directoryBytes(legacyRoot));
+}
+
+/** Validate both recovery and thread manifests before deleting any expired
+ * artifacts, keeping each thread manifest to a single read and preventing
+ * cross-manifest deletion of shared worktrees. */
+async function pruneAndCollectReferences(
+	configPath: string,
+	now: number,
+): Promise<{ records: ThreadRecord[]; claimed: Set<string> }> {
+	probeTrustedStorageRoot(getSubagentsRoot(configPath));
+	let recoveryRecords = await readRecoveryRecords(configPath);
+	const recoveryPaths = await referencedRecoveryPaths(configPath, recoveryRecords);
+	const records = await pruneThreadRecords(configPath, now, { protectedPaths: recoveryPaths });
+	const hasExpiredRecovery = recoveryRecords.some((record) => now - record.createdAt > RECOVERY_RECORD_MAX_AGE_MS);
+	if (hasExpiredRecovery) {
+		const threadPaths = new Set<string>();
+		for (const record of records) {
+			if (record.sessionDir) threadPaths.add(record.sessionDir);
+			if (record.worktree) threadPaths.add(record.worktree.tempDir);
+		}
+		recoveryRecords = await pruneRecoveryRecords(configPath, now, { protectedPaths: threadPaths });
+	}
+	const claimed = await readReferencedDurablePaths(configPath, records, recoveryRecords);
+	return { records, claimed };
+}
+
+/** Measure both the active temp root and any remaining legacy agent-dir root
+ * so dry-run reports match what `/subagents-cleanup` will reclaim. */
+export function measureStorageUsage(configPath: string): CleanupUsage {
+	const activeRoot = getSubagentsRoot(configPath);
+	const legacyRoot = getLegacySubagentsRoot(configPath);
+	const roots = samePath(activeRoot, legacyRoot) ? [activeRoot] : [activeRoot, legacyRoot];
+	const measured = roots
+		.flatMap((root) => measureDurableUsage(root).projects)
+		.sort((left, right) => right.bytes - left.bytes);
+	return {
+		projects: measured,
+		totalBytes: measured.reduce((sum, project) => sum + project.bytes, 0),
+	};
+}
+
 /** Reclaim unclaimed artifacts. Parked recovery work, live owners' directories
  * and every path a manifest still references always survive. When `runtime` is
- * supplied, settled sessions from the current process that are past retention
- * age or budget are reclaimed too. */
+ * supplied, settled sessions and result files from the current process are
+ * reclaimed immediately too. */
 export async function runStorageCleanup(
 	configPath: string,
-	options: { now?: number; runtime?: Pick<SubagentRuntime, "threads"> } = {},
+	options: { now?: number; runtime?: Pick<SubagentRuntime, "threads"> & Partial<Pick<SubagentRuntime, "resultFiles">> } = {},
 ): Promise<CleanupResult> {
 	const now = options.now ?? Date.now();
 	const root = getSubagentsRoot(configPath);
-	const before = measureDurableUsage(root);
-	const records = await readThreadRecords(configPath);
-	const claimed = await readReferencedDurablePaths(configPath, records);
+	const before = measureStorageUsage(configPath);
+	const { records, claimed } = await pruneAndCollectReferences(configPath, now);
 	const protectedPaths = options.runtime ? protectedSessionPaths(options.runtime, claimed) : [...claimed];
-	const keep = (path: string) => protectedPaths.some((claim) => isPathInside(path, claim) || isPathInside(claim, path));
+	const keep = createPathProtector(protectedPaths);
 
 	sweepProjectTempDirs(root, { now });
 	sweepProjectDurableDirs(root, { keep, now });
 	sweepProjectResultArtifacts(root, { now });
 	if (options.runtime) {
-		for (const project of before.projects) {
-			reclaimSettledSessions(project.path, keep, now, SETTLED_SESSION_MAX_AGE_MS, PROJECT_BUDGET_BYTES);
-		}
-	}
-	const removedProjects = await pruneStaleProjectRoots(configPath, { referenced: claimed, now }).catch(() => [] as string[]);
-
-	// Remove empty container subdirectories and project roots only if nothing remains.
-	for (const project of before.projects) {
-		for (const subdir of PROJECT_SUBDIRS) {
-			try {
-				const dir = join(project.path, subdir);
-				if (lstatSync(dir).isDirectory()) rmdirSync(dir);
-			} catch {
-				/* non-empty or missing */
+		// Explicit cleanup reclaims completed/failed/stopped threads' sessions and
+		// result files immediately alongside expired/over-budget ones.
+		const protectedResults = new Set<string>();
+		for (const thread of options.runtime.threads.values()) {
+			const settled = (thread.state === "completed" || thread.state === "failed" || thread.state === "stopped")
+				&& thread.lifecycleOperation === undefined;
+			const resultFile = thread.lastResult?.resultFile;
+			if (!settled) {
+				if (resultFile) protectedResults.add(resultFile);
+				continue;
+			}
+			if (thread.sessionDir && !keep(thread.sessionDir)) {
+				try { rmSync(thread.sessionDir, { recursive: true, force: true }); } catch { /* wait for next pass */ }
+			}
+			if (resultFile && !keep(resultFile)) {
+				try { rmSync(resultFile, { force: true }); } catch { /* best-effort */ }
 			}
 		}
-		try {
-			rmdirSync(project.path);
-		} catch {
-			/* best-effort */
+		if (options.runtime.resultFiles) {
+			for (const resultFile of options.runtime.resultFiles) {
+				if (protectedResults.has(resultFile) || keep(resultFile)) continue;
+				try {
+					rmSync(resultFile, { force: true });
+					options.runtime.resultFiles.delete(resultFile);
+				} catch { /* best-effort */ }
+			}
 		}
+		for (const project of listProjectDirs(root)) {
+			reclaimSettledSessions(project, keep, now, SETTLED_SESSION_MAX_AGE_MS, PROJECT_BUDGET_BYTES);
+		}
+		reclaimAcrossProjects(root, keep, now, TOTAL_STORAGE_BUDGET_BYTES);
 	}
+	const activeProjects = options.runtime ? activeProjectDirs(configPath, options.runtime) : undefined;
+	const staleReferenced = activeProjects ? new Set([...claimed, ...activeProjects]) : claimed;
+	const staleRemoved = await pruneStaleProjectRoots(configPath, { referenced: staleReferenced, now }).catch(() => [] as string[]);
+	const emptyRemoved = pruneEmptyProjectDirs(root, activeProjects ? { keepProject: (dir) => activeProjects.has(dir) } : undefined);
+	cleanupLegacySubagentsRoot(configPath, now);
+	const removedProjects = [...new Set([...staleRemoved, ...emptyRemoved])];
 
-	const after = measureDurableUsage(root);
+	const after = measureStorageUsage(configPath);
 	return {
 		before,
 		after,
@@ -179,16 +300,19 @@ const AUTO_CLEANUP_INTERVAL_MS = 5 * 60 * 1_000;
 
 /** Upper bound for one project's artifacts; the oldest settled sessions go
  * first until the project fits. */
-const PROJECT_BUDGET_BYTES = 1.5 * 1024 * 1024 * 1024;
+const PROJECT_BUDGET_BYTES = 256 * 1024 * 1024;
+
+/** Global upper bound across all projects under the subagents root. */
+const TOTAL_STORAGE_BUDGET_BYTES = 512 * 1024 * 1024;
 
 let lastAutomaticCleanupAt = 0;
 
 interface AutomaticCleanupOptions {
 	now?: number;
-	/** Retained-session age before automatic reclamation. */
-	maxSessionAgeMs?: number;
 	/** Per-project artifact budget. */
 	budgetBytes?: number;
+	/** Global artifact budget across all projects. */
+	totalBudgetBytes?: number;
 	/** Ignore the pacing clock (tests, or an explicit pass). */
 	force?: boolean;
 }
@@ -268,6 +392,38 @@ function reclaimSettledSessions(
 	return freed;
 }
 
+/** Enforce a global byte budget across all projects, evicting the oldest
+ * unprotected settled sessions (past the recent floor) first. */
+function reclaimAcrossProjects(
+	root: string,
+	keep: (path: string) => boolean,
+	now: number,
+	totalBudgetBytes: number,
+): number {
+	const projects = listProjectDirs(root);
+	if (projects.length === 0) return 0;
+	const candidates = projects
+		.flatMap((projectPath) => settledSessions(projectPath))
+		.filter((session) => now - session.mtimeMs >= RECENT_SESSION_FLOOR_MS && !keep(session.path))
+		.sort((left, right) => left.mtimeMs - right.mtimeMs);
+	if (candidates.length === 0) return 0;
+	let totalBytes = projects.reduce((sum, projectPath) => sum + directoryBytes(projectPath), 0);
+	if (totalBytes <= totalBudgetBytes) return 0;
+	let freed = 0;
+	for (const session of candidates) {
+		if (totalBytes <= totalBudgetBytes) break;
+		try {
+			const bytes = directoryBytes(session.path);
+			rmSync(session.path, { recursive: true, force: true });
+			freed += bytes;
+			totalBytes = Math.max(0, totalBytes - bytes);
+		} catch {
+			/* a locked directory waits for the next pass */
+		}
+	}
+	return freed;
+}
+
 function protectedSessionPaths(runtime: Pick<SubagentRuntime, "threads">, claimed: ReadonlySet<string>): string[] {
 	const protectedPaths = [...claimed];
 	for (const thread of runtime.threads.values()) {
@@ -282,9 +438,29 @@ function protectedSessionPaths(runtime: Pick<SubagentRuntime, "threads">, claime
 	return protectedPaths;
 }
 
-/** Reclaim what nothing references, then keep each project inside its budget.
- * Safe to call at any time: live runs, parked recovery work and recently
- * settled sessions are all protected. */
+export function activeProjectDirs(configPath: string, runtime: Pick<SubagentRuntime, "threads">): Set<string> {
+	const active = new Set<string>();
+	for (const thread of runtime.threads.values()) {
+		if (
+			thread.lifecycleOperation !== undefined ||
+			thread.state === "queued" ||
+			thread.state === "running" ||
+			thread.state === "interrupting" ||
+			thread.state === "parked"
+		) {
+			active.add(getProjectRoot(configPath, thread.cwd));
+		}
+	}
+	return active;
+}
+
+function createPathProtector(protectedPaths: readonly string[]): (path: string) => boolean {
+	return (path: string) => protectedPaths.some((kept) => isPathInside(path, kept) || isPathInside(kept, path));
+}
+
+/** Reclaim what nothing references, then keep each project and the total root
+ * inside budget and remove stale/empty directories. Safe to call at any time:
+ * live runs, parked recovery work and recently settled sessions are protected. */
 export async function runAutomaticCleanup(
 	runtime: Pick<SubagentRuntime, "configPath" | "threads">,
 	options: AutomaticCleanupOptions = {},
@@ -295,13 +471,12 @@ export async function runAutomaticCleanup(
 	const root = getSubagentsRoot(runtime.configPath);
 	let claimed: Set<string>;
 	try {
-		claimed = await readReferencedDurablePaths(runtime.configPath);
+		({ claimed } = await pruneAndCollectReferences(runtime.configPath, now));
 	} catch {
-		// Unknown references cannot authorize deleting any recovery artifacts.
+		// Unknown references or untrusted roots cannot authorize deleting any artifacts.
 		return { freedBytes: 0, skipped: true };
 	}
-	const protectedPaths = protectedSessionPaths(runtime, claimed);
-	const keep = (path: string) => protectedPaths.some((kept) => isPathInside(path, kept) || isPathInside(kept, path));
+	const keep = createPathProtector(protectedSessionPaths(runtime, claimed));
 
 	let freedBytes = 0;
 	const trackRemoval = {
@@ -316,11 +491,25 @@ export async function runAutomaticCleanup(
 			projectPath,
 			keep,
 			now,
-			options.maxSessionAgeMs ?? SETTLED_SESSION_MAX_AGE_MS,
+			SETTLED_SESSION_MAX_AGE_MS,
 			options.budgetBytes ?? PROJECT_BUDGET_BYTES,
 		);
 	}
+	freedBytes += reclaimAcrossProjects(root, keep, now, options.totalBudgetBytes ?? TOTAL_STORAGE_BUDGET_BYTES);
+	const activeProjects = activeProjectDirs(runtime.configPath, runtime);
+	const staleReferenced = new Set([...claimed, ...activeProjects]);
+	const beforeStale = directoryBytes(root);
+	await pruneStaleProjectRoots(runtime.configPath, { now, referenced: staleReferenced }).catch(() => undefined);
+	freedBytes += Math.max(0, beforeStale - directoryBytes(root));
+	pruneEmptyProjectDirs(root, { keepProject: (dir) => activeProjects.has(dir) });
+	freedBytes += cleanupLegacySubagentsRoot(runtime.configPath, now);
 	return { freedBytes: Math.max(0, freedBytes), skipped: false };
+}
+
+/** Record that a full sweep just ran (e.g. startup bootstrap) so the pacing
+ * window avoids repeating it immediately on the first user turn. */
+export function noteAutomaticCleanupRun(now = Date.now()): void {
+	lastAutomaticCleanupAt = now;
 }
 
 /** Reset the pacing clock so the next settlement performs a real pass. */

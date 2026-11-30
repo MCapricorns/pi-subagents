@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SubagentsConfig } from "../src/configuration/config.ts";
 import { loadBuiltinAgents, type AgentConfig } from "../src/delegation/agents.ts";
+import { registerSubagentTool } from "../src/delegation/dispatch.ts";
 import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
 import { findDuplicateDispatch, type PhaseLeaseSource } from "../src/delegation/prompt.ts";
 import { buildResumePrompt } from "../src/execution/spawn.ts";
@@ -146,7 +147,7 @@ describe("duplicate dispatch", () => {
 		assert.equal(result.exitCode, 1);
 		assert.match(result.errorMessage ?? "", /Run #41 \(researcher\).*phase \(running\)/u);
 		assert.equal(runtime.threads.size, 1);
-		assert.equal(runtime.runControllers.size, 0);
+		assert.equal(runtime.backgroundQueue.activeCount, 0);
 	});
 
 	it("rejects re-running a finished brief and points at the retained thread", async () => {
@@ -157,7 +158,7 @@ describe("duplicate dispatch", () => {
 		assert.match(result.errorMessage ?? "", /subagent_status.*subagent_message/u);
 		assert.doesNotMatch(result.errorMessage ?? "", /resume|steer|park/iu);
 		assert.equal(runtime.threads.size, 1);
-		assert.equal(runtime.runControllers.size, 0);
+		assert.equal(runtime.backgroundQueue.activeCount, 0);
 	});
 
 	it("tells callers to wait for a stopping owner instead of stopping it again", async () => {
@@ -177,7 +178,6 @@ describe("duplicate dispatch", () => {
 	});
 
 	it("rejects duplicate tasks inside a parallel batch before allocating any run", async () => {
-		const { registerSubagentTool } = await import("../src/delegation/dispatch.ts");
 		let tool: any;
 		const pi = {
 			on: () => undefined,
@@ -210,7 +210,6 @@ describe("duplicate dispatch", () => {
 	});
 
 	it("gives a parallel duplicate of a settled run the same follow-up remedy as single dispatch", async () => {
-		const { registerSubagentTool } = await import("../src/delegation/dispatch.ts");
 		let tool: any;
 		const pi = {
 			on: () => undefined,
@@ -249,7 +248,6 @@ describe("duplicate dispatch", () => {
 	});
 
 	it("applies top-level isolation as the default for parallel tasks", async () => {
-		const { registerSubagentTool } = await import("../src/delegation/dispatch.ts");
 		let tool: any;
 		const pi = {
 			on: () => undefined,
@@ -282,7 +280,6 @@ describe("duplicate dispatch", () => {
 	});
 
 	it("enforces the five-subagent concurrency limit atomically while ignoring settling and parked threads", async () => {
-		const { registerSubagentTool } = await import("../src/delegation/dispatch.ts");
 		let tool: any;
 		const pi = {
 			on: () => undefined,
@@ -304,7 +301,6 @@ describe("duplicate dispatch", () => {
 		registerSubagentTool(pi, runtime, {
 			setEnvironment() {},
 			makeDetails: (mode) => (results) => ({ mode, results }),
-			finishRun() {},
 			async startBackground(agentName, task) {
 				startedCount++;
 				return {

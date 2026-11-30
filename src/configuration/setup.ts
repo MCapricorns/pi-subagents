@@ -4,7 +4,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	BUILTIN_AGENT_NAMES, DEFAULT_AGENT_SETTINGS, DEFAULT_THINKING_LEVEL, errorMessage, getConfigPath,
-	initializeConfig, loadConfig, updateConfig, type AgentName, type SubagentsConfig, type ThinkingLevel,
+	initializeConfig, loadConfig, updateConfig, type AgentName, type ConfigInitialization, type SubagentsConfig, type ThinkingLevel,
 } from "./config.ts";
 import {
 	CURRENT_MAIN_MODEL, availableModelsInScope, buildModelPickerItems, currentModelRef,
@@ -22,7 +22,7 @@ const DONE_LABEL = "Done";
 
 type MenuAction = { kind: "model" | "thinking"; role: AgentName } | { kind: "reset" } | { kind: "done" };
 
-function initializationAction(result: "created" | "reset" | "replaced-unreadable" | "repaired"): string {
+function initializationAction(result: ConfigInitialization): string {
 	return result === "reset" ? "overwrote the old config with independent role settings at "
 		: result === "replaced-unreadable" ? "replaced the unreadable config with default role settings at "
 		: result === "repaired" ? "repaired invalid role settings at "

@@ -1,9 +1,7 @@
 /**
- * Durable thread state: one manifest per project, inside that project's durable
- * root beside its sessions and worktrees, letting interrupted (parked)
- * sub-agent threads survive pi reloads and restarts. The durable state root
- * also keeps their retained sessions and isolated worktrees out of the OS temp
- * directory.
+ * Durable thread state: one manifest per project, inside that project's
+ * temp-backed root beside its sessions and worktrees, letting interrupted
+ * (parked) sub-agent threads survive pi reloads and restarts.
  *
  * Only parked threads are ever recorded: a thread that settles normally drops
  * its record, so a manifest file exists exactly while unfinished work needs it
@@ -20,15 +18,17 @@ import { readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
 import type { UsageStats } from "../execution/run-control.ts";
 import type { SubagentThread } from "./runtime.ts";
-import { getResultOutput, getProjectRoot, getSubagentsRoot, type SingleResult } from "../execution/spawn.ts";
+import { ensureSafeSubagentsRoot, getResultOutput, getProjectRoot, getSubagentsRoot, type SingleResult } from "../execution/spawn.ts";
 import { isCanonicalAbsolute, isManagedSessionDir, isManagedWorktreeLayout, samePath } from "../isolation/managed-paths.ts";
-import { readRecoveryRecords, referencedRecoveryPaths } from "../isolation/recovery.ts";
+import { readRecoveryRecords, referencedRecoveryPaths, type RecoveryRecord } from "../isolation/recovery.ts";
 import {
 	currentBootId,
 	isProcessAlive,
 	isSameBoot,
 	isTempOwnerAlive,
 	listProjectDirs,
+	probeTrustedStorageRoot,
+	PROJECT_SUBDIRS,
 	readTempOwnerMarker,
 } from "../isolation/temp-hygiene.ts";
 import {
@@ -44,15 +44,15 @@ import {
 const THREADS_MANIFEST_FILE_NAME = "pi-subagents-threads.json";
 const THREADS_MANIFEST_VERSION = 1;
 
-/** Project directories whose newest file has not been touched for this long
- * are deleted wholesale at session start, so per-project sessions/worktrees/results
- * can never accumulate forever. Valid thread and recovery manifest references always
- * win over the age rule. */
-export const PROJECT_ROOT_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1_000;
+/** Project directories whose newest artifact has not been touched for this long
+ * are deleted wholesale, so per-project sessions/worktrees/results can never
+ * accumulate forever. Valid thread and recovery manifest references always win
+ * over the age rule. */
+export const PROJECT_ROOT_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 
-/** Interrupted work retains its recovery record for a month. Older manifests
+/** Interrupted work retains its recovery record for two weeks. Older manifests
  * may still carry settled records; restore discards those on sight. */
-export const PARKED_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1_000;
+export const PARKED_RECORD_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1_000;
 
 /** Result excerpts are for status display after restore, not full transcripts. */
 const RESULT_SUMMARY_MAX_CHARS = 4_000;
@@ -97,8 +97,8 @@ export interface ThreadRecord {
 }
 
 /** Only verified process identities from this boot can authorize signaling. */
-export function isCurrentBoot(record: ThreadRecord, now = Date.now()): boolean {
-	return isSameBoot(record.bootId, now);
+export function isCurrentBoot(record: ThreadRecord): boolean {
+	return isSameBoot(record.bootId);
 }
 
 interface ThreadsManifest {
@@ -329,6 +329,7 @@ async function writeManifest(path: string, records: readonly ThreadRecord[]): Pr
 }
 
 export async function upsertThreadRecord(configPath: string, record: ThreadRecord): Promise<void> {
+	ensureSafeSubagentsRoot(configPath);
 	const path = getThreadsManifestPath(configPath, record.cwd);
 	await withManifestMutation(path, async () => {
 		const records = await readManifestRecords(path);
@@ -371,9 +372,8 @@ function summarizeResult(result: SingleResult): ThreadResultSummary {
 }
 
 /** Project a live thread into its durable record. Only handles whose
- * filesystem is still meaningful are persisted; finalized-and-removed
- * worktrees keep their checkpoint commit as recovery evidence. An upsert keeps
- * the stored record's creation time. */
+ * filesystem or settled state is still meaningful are persisted. An upsert
+ * keeps the stored record's creation time. */
 export function threadRecordFromThread(
 	thread: SubagentThread,
 	state: "parked" | "completed" | "failed",
@@ -432,50 +432,74 @@ export function restoredResultFromSummary(record: ThreadRecord): SingleResult | 
 	};
 }
 
-/** Remove a record's managed session and any worktree it still holds. */
-export async function discardRecordArtifacts(record: ThreadRecord): Promise<void> {
-	if (record.sessionDir) {
+/** Remove a record's managed session and any worktree it still holds, skipping
+ * any path still claimed by another surviving record or recovery manifest. */
+export async function discardRecordArtifacts(
+	record: ThreadRecord,
+	protectedPaths?: ReadonlySet<string>,
+): Promise<void> {
+	const isProtected = (target: string): boolean => {
+		if (!protectedPaths) return false;
+		for (const claim of protectedPaths) {
+			if (isPathInside(target, claim) || isPathInside(claim, target)) return true;
+		}
+		return false;
+	};
+	if (record.sessionDir && !isProtected(record.sessionDir)) {
 		await rm(record.sessionDir, { recursive: true, force: true }).catch(() => undefined);
 	}
-	if (record.worktree && (record.worktree.state === "active" || record.worktree.state === "retained") && await isThreadSourceAvailable(record)) {
+	if (
+		record.worktree &&
+		(record.worktree.state === "active" || record.worktree.state === "retained") &&
+		!isProtected(record.worktree.tempDir) &&
+		await isThreadSourceAvailable(record)
+	) {
 		const worktree = await restoreWorktreeIsolation(record.worktree).catch(() => undefined);
 		await worktree?.discard().catch(() => undefined);
 	}
 }
 
-/** Drop records past their retention age along with their artifacts. Runs at
- * session start; the fixed age honors the no-config-knobs policy. Heavy Git
- * and filesystem removals run after releasing the cross-process manifest lock. */
+/** Drop records past their retention age along with their artifacts, returning
+ * the surviving validated records so cleanup passes avoid reading manifests
+ * twice. Heavy Git and filesystem removals run after releasing the manifest lock. */
 export async function pruneThreadRecords(
 	configPath: string,
 	now = Date.now(),
-): Promise<void> {
+	options: { protectedPaths?: ReadonlySet<string> } = {},
+): Promise<ThreadRecord[]> {
 	const durableRoot = getSubagentsRoot(configPath);
+	if (!probeTrustedStorageRoot(durableRoot)) return [];
+	const surviving: ThreadRecord[] = [];
+	const expiredAll: ThreadRecord[] = [];
 	for (const path of projectManifestPaths(durableRoot)) {
-		const expired: ThreadRecord[] = [];
-		await withExistingManifestMutation(path, undefined, async () => {
+		const kept = await withExistingManifestMutation(path, [] as ThreadRecord[], async () => {
 			const manifest = await readManifest(path);
 			const records = manifest.records;
-			if (manifest.sourceCount === 0) return;
+			if (manifest.sourceCount === 0) return [] as ThreadRecord[];
 			const validity = await Promise.all(records.map((record) => validateThreadRecord(configPath, path, record)));
 			let changed = manifest.sourceCount !== records.length || validity.some((valid) => !valid);
-			const kept: ThreadRecord[] = [];
+			const next: ThreadRecord[] = [];
 			for (const [index, record] of records.entries()) {
 				if (!validity[index]) continue;
 				const live = isCurrentBoot(record) && (
 					(record.ownerPid !== undefined && isProcessAlive(record.ownerPid)) || record.childPids.some(isProcessAlive)
 				);
 				if (live || now - record.updatedAt <= PARKED_RECORD_MAX_AGE_MS) {
-					kept.push(record);
+					next.push(record);
 					continue;
 				}
 				changed = true;
-				expired.push(record);
+				expiredAll.push(record);
 			}
-			if (changed) await writeManifest(path, kept);
+			if (changed) await writeManifest(path, next);
+			return next;
 		});
-		for (const record of expired) await discardRecordArtifacts(record);
+		surviving.push(...kept);
 	}
+	const claimed = new Set<string>(options.protectedPaths);
+	for (const path of referencedDurablePaths(surviving)) claimed.add(path);
+	for (const record of expiredAll) await discardRecordArtifacts(record, claimed);
+	return surviving;
 }
 
 /** Paths a thread manifest still references; combined with recovery references by
@@ -484,10 +508,7 @@ function referencedDurablePaths(records: readonly ThreadRecord[]): Set<string> {
 	const paths = new Set<string>();
 	for (const record of records) {
 		if (record.sessionDir) paths.add(record.sessionDir);
-		if (record.worktree) {
-			paths.add(record.worktree.tempDir);
-			if (existsSync(record.worktree.worktreePath)) paths.add(record.worktree.worktreePath);
-		}
+		if (record.worktree) paths.add(record.worktree.tempDir);
 	}
 	return paths;
 }
@@ -497,65 +518,80 @@ function referencedDurablePaths(records: readonly ThreadRecord[]): Set<string> {
  * for several sweeps compute it once and pass it along. A read failure throws
  * instead of yielding an empty set: sweeps fail closed, never deleting claimed
  * work because its manifest was momentarily unreadable. */
-export async function readReferencedDurablePaths(configPath: string, records?: readonly ThreadRecord[]): Promise<Set<string>> {
+export async function readReferencedDurablePaths(
+	configPath: string,
+	records?: readonly ThreadRecord[],
+	recoveryRecords?: readonly RecoveryRecord[],
+): Promise<Set<string>> {
 	const referenced = referencedDurablePaths(records ?? await readThreadRecords(configPath));
-	const recoveryRecords = await readRecoveryRecords(configPath);
-	for (const path of await referencedRecoveryPaths(configPath, recoveryRecords)) referenced.add(path);
+	const resolvedRecovery = recoveryRecords ?? await readRecoveryRecords(configPath);
+	for (const path of await referencedRecoveryPaths(configPath, resolvedRecovery)) referenced.add(path);
 	return referenced;
 }
+
+const PROJECT_SUBDIR_SET: ReadonlySet<string> = new Set(PROJECT_SUBDIRS);
 
 /** Whether everything under root was last modified before `cutoffMs` — the only
  * question the age rule asks. Returns false the moment one fresh entry turns up,
  * so a project still in use costs a few stats instead of a full walk of its
- * retained sessions and worktree checkouts on every load. A root with no usable
- * timestamp at all also reports false: a directory nothing could be read from is
- * never the one to delete. */
-function isIdleSince(root: string, cutoffMs: number, now: number): boolean {
+ * retained sessions and worktree checkouts on every load.
+ *
+ * Empty or sweep-updated managed container directories (`tmp`, `sessions`,
+ * `worktrees`, `results`) do not count as activity on their own, so deleting an
+ * expired file inside them cannot reset the idle clock. Any unreadable directory
+ * fails closed (returns false) so permission errors never cause deletion. */
+export function isIdleSince(root: string, cutoffMs: number, now: number): boolean {
 	let sawTimestamp = false;
-	const stack: string[] = [root];
+	const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
 	while (stack.length > 0) {
-		const dir = stack.pop()!;
+		const { dir, depth } = stack.pop()!;
 		const owner = readTempOwnerMarker(dir);
 		if (owner && isTempOwnerAlive(owner)) return false;
 		let entries: Dirent[];
 		try {
 			entries = readdirSync(dir, { withFileTypes: true });
 		} catch {
-			continue;
+			return false;
 		}
 		for (const entry of entries) {
-			// Never follow symlinks/junctions (e.g. linked node_modules) into external trees.
-			if (entry.isSymbolicLink()) continue;
-			const path = join(dir, entry.name);
-			let mtime: number;
-			try {
-				mtime = statSync(path).mtimeMs;
-			} catch {
+			// Never follow symlinks/junctions into external trees; a linked top-level
+			// container inside a project root stays untouched.
+			if (entry.isSymbolicLink()) {
+				if (depth === 0) return false;
 				continue;
 			}
-			// A timestamp in the future carries no usable age: it neither keeps a
-			// root alive nor lets one age out.
-			if (mtime > 0 && mtime <= now) {
-				if (mtime >= cutoffMs) return false;
+			const path = join(dir, entry.name);
+			const isManagedContainer = depth === 0 && entry.isDirectory() && PROJECT_SUBDIR_SET.has(entry.name);
+			if (!isManagedContainer) {
+				let mtime: number;
+				try {
+					mtime = statSync(path).mtimeMs;
+				} catch {
+					return false;
+				}
+				// A fresh, zero, or future timestamp prevents aging the root out.
+				if (mtime <= 0 || mtime > now || mtime >= cutoffMs) return false;
 				sawTimestamp = true;
 			}
-			if (entry.isDirectory()) stack.push(path);
+			if (entry.isDirectory()) stack.push({ dir: path, depth: depth + 1 });
 		}
 	}
 	return sawTimestamp;
 }
 
-/** Delete project directories under the ferris-pi-subagents root that have
- * been idle past PROJECT_ROOT_MAX_AGE_MS. A directory containing any path a valid
- * thread or recovery manifest still references is never touched. Returns the removed
- * directory names. */
+/** Delete project directories under the temp subagents root that have been
+ * idle past PROJECT_ROOT_MAX_AGE_MS. Empty project directories are left to
+ * atomic `pruneEmptyProjectDirs` so `rm -rf` never races a newly created root.
+ * A directory containing any path a valid thread or recovery manifest still
+ * references is never touched. Returns the removed directory names. */
 export async function pruneStaleProjectRoots(
 	configPath: string,
 	options: { now?: number; referenced?: ReadonlySet<string> } = {},
 ): Promise<string[]> {
 	const now = options.now ?? Date.now();
-	const referenced = options.referenced ?? await readReferencedDurablePaths(configPath);
 	const root = getSubagentsRoot(configPath);
+	if (!probeTrustedStorageRoot(root)) return [];
+	const referenced = options.referenced ?? await readReferencedDurablePaths(configPath);
 	const removed: string[] = [];
 	for (const projectDir of listProjectDirs(root)) {
 		if (containsReferencedPath(projectDir, referenced)) continue;

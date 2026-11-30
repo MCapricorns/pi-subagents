@@ -93,14 +93,13 @@ export function asPlainTextPrompt(message: string): string {
 /**
  * Stable control surface for a logical run generation. The child process
  * attaches and detaches beneath it, so callers never retain a stale handle.
- * Control calls are serialized to prevent overlapping stop and settlement flows.
+ * Concurrent stop requests share one in-flight termination promise.
  */
 export class RunControl {
-	private objective: string;
+	private readonly objective: string;
 	private phase: RunControlPhase = "queued";
 	private attempt?: { token: number; control: AttemptControl };
 	private nextToken = 1;
-	private serial: Promise<void> = Promise.resolve();
 	private stopInFlight?: Promise<void>;
 	private stopRequested = false;
 	private stopMessage = "Subagent was aborted";
@@ -186,7 +185,7 @@ export class RunControl {
 			this.stopMessage = reason;
 		}
 		if (this.stopInFlight) return this.stopInFlight;
-		const stopPromise = this.serialize(async () => {
+		const stopPromise = (async () => {
 			const attempt = this.attempt?.control;
 			if (attempt) await attempt.stop(this.stopMessage);
 			// The attempt resolves only after its process tree closed, so these pids
@@ -195,7 +194,7 @@ export class RunControl {
 			// process the OS reassigned them to.
 			this.childPids.clear();
 			this.setPhase("stopped");
-		}).finally(() => {
+		})().finally(() => {
 			if (this.stopInFlight === stopPromise) this.stopInFlight = undefined;
 		});
 		this.stopInFlight = stopPromise;
@@ -213,15 +212,6 @@ export class RunControl {
 		} catch {
 			/* monitor callbacks must never break control flow */
 		}
-	}
-
-	private serialize<T>(operation: () => Promise<T>): Promise<T> {
-		const next = this.serial.then(operation, operation);
-		this.serial = next.then(
-			() => undefined,
-			() => undefined,
-		);
-		return next;
 	}
 }
 

@@ -30,7 +30,7 @@ export async function replaceManifestFile(temporaryPath: string, path: string): 
 
 /** Atomically serialize JSON to disk via sibling temp file + replace. Callers own locking. */
 export async function writeJsonAtomically(path: string, value: unknown): Promise<void> {
-	await mkdir(dirname(path), { recursive: true });
+	await mkdir(dirname(path), { recursive: true, mode: 0o700 });
 	const temporaryPath = `${path}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
 	try {
 		await writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
@@ -80,7 +80,7 @@ async function reapAbandonedLock(lockDir: string): Promise<void> {
 }
 
 async function runWithCrossProcessLock<T>(path: string, mutate: () => Promise<T>): Promise<T> {
-	await mkdir(dirname(path), { recursive: true });
+	await mkdir(dirname(path), { recursive: true, mode: 0o700 });
 	const lockDir = `${path}.lock`;
 	const owner = `${process.pid}-${currentBootId()}-${randomUUID()}`;
 	const deadline = Date.now() + LOCK_TIMEOUT_MS;
@@ -88,7 +88,12 @@ async function runWithCrossProcessLock<T>(path: string, mutate: () => Promise<T>
 		try {
 			await mkdir(lockDir);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" && Date.now() < deadline) {
+				await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+				continue;
+			}
+			if (code !== "EEXIST") throw error;
 			await reapAbandonedLock(lockDir);
 			if (Date.now() >= deadline) throw new Error(`Timed out waiting for manifest lock: ${path}`);
 			await delay(25);

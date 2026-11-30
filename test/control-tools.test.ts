@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import fsPromises, { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { getProjectRoot } from "../src/execution/spawn.ts";
+import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -73,6 +73,7 @@ async function execute(tool: RegisteredTool, params: Record<string, unknown> = {
 async function shutdown(runtime: SubagentRuntime): Promise<void> {
 	runtime.threads.clear();
 	await runtime.shutdown();
+	await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 }
 
 function attachRunning(control: RunControl, attempt: AttemptControl): void {

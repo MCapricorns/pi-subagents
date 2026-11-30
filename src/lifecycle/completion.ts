@@ -136,9 +136,9 @@ interface ActiveRunFoot {
  *
  * Returns "" when nothing is active (the common, single-run case stays quiet).
  */
-export function formatActiveRunsFooter(runs: readonly ActiveRunFoot[], maxListed = 4): string {
+export function formatActiveRunsFooter(runs: readonly ActiveRunFoot[]): string {
 	if (runs.length === 0) return "";
-	const listed = runs.slice(0, maxListed);
+	const listed = runs.slice(0, 4);
 	const items = listed
 		.map((run) => `#${run.id} ${run.agent}${run.label ? `·${run.label}` : ""}${run.starting ? " (starting)" : ""}`)
 		.join(", ");

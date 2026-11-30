@@ -104,7 +104,6 @@ describe("worktree caller baselines (real Git)", () => {
 			assert.ok(restored);
 			assert.equal(await pendingChanges(restored), "");
 			assert.deepEqual(await restored.finalize(), { status: "no_changes", integrated: false, hadChanges: false });
-			assert.equal(restored.getContinuationCheckpoint()?.commit, worktree.head);
 			assert.equal(existsSync(worktree.tempDir), false);
 			assert.deepEqual(await callerState(repository), before);
 			assert.equal(await readFile(join(repository, "tracked.txt"), "utf8"), "staged and unstaged version\n");
@@ -133,23 +132,19 @@ describe("worktree caller baselines (real Git)", () => {
 			assert.equal((await second.finalize()).status, "integrated");
 			assert.equal(await readFile(join(repository, "module.ts"), "utf8"), moduleB);
 			assert.deepEqual(await callerState(repository), before);
-			const checkpoint = second.getContinuationCheckpoint()!;
-			assert.equal(checkpoint.baseHead, second.head);
-			assert.equal(await git(repository, "show", checkpoint.commit + ":module.ts"), moduleB.trim());
-			assert.equal(await git(repository, "show", checkpoint.baseHead + ":module.ts"), moduleA.trim());
 			const snapshot = worktreeSnapshot(second)!;
 			const restored = await restoreWorktreeIsolation(snapshot);
 			assert.ok(restored);
-			assert.deepEqual(worktreeSnapshot(restored), snapshot, "a restored checkpoint keeps its Git references");
+			assert.deepEqual(worktreeSnapshot(restored), snapshot, "a restored snapshot keeps its settled state");
 			assert.deepEqual(await restored.finalize(), { status: "integrated", integrated: true, hadChanges: true });
 			assert.equal(await readFile(join(repository, "module.ts"), "utf8"), moduleB);
 		});
 	});
 
-	it("retains a patch when its recovery checkpoint commit fails", async () => {
+	it("retains the worktree and patch when patch integration fails", async () => {
 		await withRepository(async (repository, isolate) => {
 			const runner: CommandRunner = (command, args, options) => {
-				if (args.includes("pi-subagents isolated checkpoint")) throw new Error("checkpoint creation unavailable");
+				if (args.includes("apply")) throw new Error("patch apply unavailable");
 				return runCommand(command, args, options);
 			};
 			const worktree = await isolate(undefined, { runner });
@@ -157,7 +152,7 @@ describe("worktree caller baselines (real Git)", () => {
 			const outcome = await worktree.finalize();
 			assert.equal(outcome.status, "retained");
 			assert.equal(outcome.hadChanges, true);
-			assert.match(outcome.error ?? "", /checkpoint creation unavailable/u);
+			assert.match(outcome.error ?? "", /patch apply unavailable/u);
 			assert.equal(outcome.patchPath, worktree.patchPath);
 			assert.match(await readFile(worktree.patchPath, "utf8"), /\+isolated edit/u);
 			assert.equal(await readFile(join(repository, "tracked.txt"), "utf8"), "committed\n");

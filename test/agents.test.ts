@@ -37,9 +37,11 @@ describe("loadBuiltinAgents", () => {
 			assert.doesNotMatch(formatCatalogEntry(agent), /[\r\n]/u);
 		}
 		assert.doesNotMatch(researcher.systemPrompt, /script tool/u);
+		assert.match(researcher.systemPrompt, /never guess unread code/u);
 		assert.match(researcher.systemPrompt, /^Answer: [\s\S]*^Evidence: /mu);
 
 		assert.match(worker.systemPrompt, /Use direct tools or a script tool as declared/u);
+		assert.match(worker.systemPrompt, /Never claim a check passed without running it on the final code/u);
 		assert.match(worker.systemPrompt, /^Status: done, partial, or blocked[\s\S]*^Changes: [\s\S]*^Checks: /mu);
 	});
 });

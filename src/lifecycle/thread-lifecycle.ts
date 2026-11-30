@@ -2,21 +2,22 @@
  * Stable logical-thread generation lifecycle for background sub-agents.
  *
  * Dispatch owns tool policy and role briefs; this module owns one
- * stable parent generation end to end: managed-repository lane use,
- * worktree setup/finalization, queue/process ownership,
- * recovery artifacts, and guarded one-time terminal publication.
+ * stable parent generation end to end: worktree setup/finalization,
+ * queue/process ownership, recovery artifacts, and guarded one-time terminal
+ * publication.
  */
 
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { resolveAgentTools } from "../delegation/agents.ts";
 import { DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_RESULT_LINES, errorMessage, loadConfig } from "../configuration/config.ts";
-import { dispatchFailedResult, failedStartResult, formatCompletionBlock, queuedResult } from "../presentation/format.ts";
+import { dispatchFailedResult, failedStartResult, queuedResult } from "../presentation/format.ts";
 import { formatTaskSummary, monitor } from "../presentation/monitor.ts";
 import { duplicatePhaseConflict } from "../delegation/prompt.ts";
 import { persistRecoveryRecords, recoveryRecordFromFinalization } from "../isolation/recovery.ts";
 import { type SubagentRuntime, type SubagentThread, type ThreadState } from "./runtime.ts";
 import {
+	ensureSafeSubagentsRoot,
 	getProjectRoot,
 	getResultError,
 	RunControl,
@@ -28,8 +29,8 @@ import {
 } from "../execution/spawn.ts";
 import {
 	concurrencyAdmissionConflict,
+	formatRuntimeCompletionBlock,
 	persistThreadCheckpoint,
-	projectResultsRoot,
 	resolveDispatchModelRoute,
 	safeNotify,
 	withWorktreeSystemPrompt,
@@ -104,13 +105,17 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 		if (capacityConflict) {
 			return failedStartResult(agentName, task, `Subagent dispatch rejected: ${capacityConflict}`);
 		}
+		try {
+			ensureSafeSubagentsRoot(runtime.configPath);
+		} catch (error) {
+			return failedStartResult(agentName, task, errorMessage(error));
+		}
 		const projectRoot = getProjectRoot(runtime.configPath, originalCwd);
 		const sessionsRoot = join(projectRoot, "sessions");
 		const worktreesRoot = join(projectRoot, "worktrees");
 		const scratchRoot = join(projectRoot, "tmp");
 		let worktree: WorktreeIsolation | undefined;
 		let executionCwd = originalCwd;
-		let worktreeGroup: string | undefined;
 		const route = resolveDispatchModelRoute(agent, runConfig, runCtx);
 		if (route.error) return failedStartResult(agentName, task, route.error);
 		const thinkingLevel = route.thinkingLevel;
@@ -129,7 +134,7 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 		const control = new RunControl(task, (phase) => {
 			if (runtime.threads.get(runId)?.generation !== generation || phase === "settled") return;
 			const state: ThreadState =
-				phase === "queued" || phase === "starting"
+				phase === "starting"
 					? "queued"
 					: phase === "interrupting"
 						? "interrupting"
@@ -210,8 +215,6 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 
 				const modelLevel = !crashed && failed && isModelLevelFailure(result);
 				const dispatchFailed = crashed || result.dispatchFailed === true;
-				const ownedController = thread.queueController;
-				if (runtime.runControllers.get(runId) === ownedController) runtime.runControllers.delete(runId);
 				thread.queueController = undefined;
 				finishRun(runId, failed ? "failed" : "done", modelLevel || dispatchFailed ? { silent: true } : undefined);
 				runtime.registerRunResult(runId, result);
@@ -223,9 +226,7 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 				}
 				runtime.publishRunCompletion(runId, () => ({
 					agent: result.agent,
-					block: formatCompletionBlock(result, DEFAULT_MAX_RESULT_LINES, {
-						resultRoot: projectResultsRoot(runtime.configPath, result.projectCwd ?? originalCwd),
-					}),
+					block: formatRuntimeCompletionBlock(runtime, result, DEFAULT_MAX_RESULT_LINES, originalCwd),
 					usage: result.usage,
 					model: result.model,
 				}), failed);
@@ -262,10 +263,9 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 					}
 					worktree = prepared;
 					executionCwd = prepared.cwd;
-					worktreeGroup = worktreeGroupId(prepared);
 					thread.worktree = prepared;
 					thread.executionCwd = executionCwd;
-					monitor.setIsolation(runId, "worktree", "pending", worktreeGroup);
+					monitor.setIsolation(runId, "worktree", "pending", worktreeGroupId(prepared));
 					installCurrentLifecycle();
 				}
 			}
@@ -385,7 +385,6 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 		);
 		thread.queueController = queueController;
 		thread.generationCompletion = runtime.backgroundQueue.waitForTask(queueController);
-		runtime.runControllers.set(runId, queueController);
 		return pending;
 	};
 

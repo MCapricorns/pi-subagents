@@ -111,9 +111,10 @@ flowchart LR
 4. **Correct or accept.** Fixes go back to the same worker via its retained
    session. Main owns final checks, commits, and the answer.
 
-Main stays in charge of design decisions, quick one- or two-step changes, and
-anything you ask it to do itself. Questions and review-only requests never
-authorize edits.
+Main stays in charge of design decisions, direct answers, reading 1–2 known
+files, quick 1–2 edit tweaks, and anything you ask it to do itself — keeping
+tightly coupled work cohesive instead of over-splitting. Questions and
+review-only requests never authorize edits.
 
 | Role | Access | Returns |
 | --- | --- | --- |
@@ -170,12 +171,24 @@ subagent({
 
 ## Storage
 
-Durable data lives in `~/.pi/agent/ferris-pi-subagents/`, grouped by project.
-Settled sessions are kept about 30 minutes within a 1.5 GB budget per project;
-interrupted records expire after 30 days once their processes are gone. Live
-work, parked recovery, and referenced artifacts are never removed.
+Runtime data lives in your OS temp directory (`<tmpdir>/ferris-pi-subagents-<scope>/`,
+private `0o700` on POSIX), grouped by project — keeping `~/.pi/agent/` limited to
+`pi-subagents.json` and letting system temp cleaners sweep abandoned state too.
 
-`/subagents-cleanup dry-run` reports usage; `/subagents-cleanup` reclaims it.
+- Settled sessions and overflow result files are removed on session exit, and
+  empty project directories are pruned automatically.
+- During active sessions, cleanup runs on startup, settlement, user turns, and a
+  15-minute periodic sweep: settled sessions expire after ~30 minutes (256 MB
+  per project, 512 MB total), overflow result files expire after 24 hours (at
+  most 20 files / 32 MB per project), idle project folders expire after 24 hours,
+  and interrupted or failed-integration recovery records expire after 14 days
+  once their processes are gone.
+- Live work, parked recovery, and referenced artifacts are never removed. Legacy
+  `~/.pi/agent/ferris-pi-subagents/` directories are drained automatically when
+  no recovery manifests remain.
+
+`/subagents-cleanup dry-run` reports usage; `/subagents-cleanup` immediately
+reclaims settled sessions and unclaimed artifacts.
 
 ## Development
 

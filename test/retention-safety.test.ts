@@ -6,7 +6,7 @@ import { tmpdir, uptime } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { getProjectRoot } from "../src/execution/spawn.ts";
+import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
 import { runAutomaticCleanup, runStorageCleanup } from "../src/isolation/cleanup.ts";
 import { getRecoveryManifestPath } from "../src/isolation/recovery.ts";
 import { getThreadsManifestPath, PARKED_RECORD_MAX_AGE_MS, pruneThreadRecords, readThreadRecords, type ThreadRecord } from "../src/lifecycle/durable.ts";
@@ -18,10 +18,15 @@ const fakePi = () => ({ getActiveTools: () => [], getAllTools: () => [], on: () 
 
 async function fixture(run: (configPath: string, cwd: string) => Promise<void>): Promise<void> {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-retention-safety-"));
+	const configPath = join(root, "agent", "config.json");
 	const cwd = join(root, "project");
 	await mkdir(cwd);
-	try { await run(join(root, "agent", "config.json"), cwd); }
-	finally { monitor.clear(); await rm(root, { recursive: true, force: true }); }
+	try { await run(configPath, cwd); }
+	finally {
+		monitor.clear();
+		await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
+		await rm(root, { recursive: true, force: true });
+	}
 }
 
 function record(cwd: string, sessionDir: string, overrides: Partial<ThreadRecord> = {}): ThreadRecord {

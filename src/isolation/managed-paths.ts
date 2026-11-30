@@ -71,8 +71,21 @@ async function isManagedContainer(root: string, candidate: string, name: string)
 	return isOptionalPlainDirectChild(root, candidate, "directory");
 }
 
+async function isTrustedRoot(root: string): Promise<boolean> {
+	try {
+		const entry = await lstat(root);
+		if (entry.isSymbolicLink() || !entry.isDirectory()) return false;
+		if (typeof process.getuid === "function" && entry.uid !== process.getuid()) return false;
+		return true;
+	} catch (error) {
+		if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return true;
+		throw error;
+	}
+}
+
 async function hasCanonicalProjectRoot(configPath: string, cwd: string, projectRoot: string): Promise<boolean> {
 	const subagentsRoot = getSubagentsRoot(configPath);
+	if (!await isTrustedRoot(subagentsRoot)) return false;
 	if (!samePath(projectRoot, getProjectRoot(configPath, cwd))) return false;
 	if (!isAbsolute(projectRoot) || !samePath(dirname(projectRoot), subagentsRoot)) return false;
 	return isOptionalPlainDirectChild(subagentsRoot, projectRoot, "directory");
@@ -133,6 +146,7 @@ export async function managedRecoveryGroup(
 	const worktreesRoot = dirname(group);
 	const projectRoot = dirname(worktreesRoot);
 	const subagentsRoot = getSubagentsRoot(configPath);
+	if (!await isTrustedRoot(subagentsRoot)) return undefined;
 	if (!samePath(worktreesRoot, join(projectRoot, "worktrees")) || !samePath(dirname(projectRoot), subagentsRoot)) {
 		return undefined;
 	}

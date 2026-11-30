@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { registerSubagentTool } from "../src/delegation/dispatch.ts";
 import { emptyUsage, RunControl, type RunResult } from "../src/execution/run-control.ts";
+import { getSubagentsRoot } from "../src/execution/spawn.ts";
 import type { DispatchCore } from "../src/lifecycle/dispatch-core.ts";
 import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
 import { registerLookupTools } from "../src/lifecycle/tools.ts";
@@ -32,7 +33,8 @@ async function harness(unavailableTask?: string) {
 		sendMessage: (message: any) => messages.push(message),
 		appendEntry: (_type: string, stats: string[]) => stopSummaries.push(stats),
 	} as unknown as ExtensionAPI;
-	const runtime = createRuntime(pi, join(root, "config.json"));
+	const configPath = join(root, "config.json");
+	const runtime = createRuntime(pi, configPath);
 	const ids: number[] = [];
 	const routes: string[] = [];
 	let stops = 0;
@@ -91,7 +93,12 @@ async function harness(unavailableTask?: string) {
 		renderDispatchCall: (params: unknown, expanded = false, width = Math.max(120, root.length + 80)) =>
 			tools.get("subagent").renderCall(params, theme, { expanded, cwd: root }).render(width)
 				.map((line: string) => line.trimEnd()).join("\n"),
-		async cleanup() { await runtime.shutdown(); monitor.clear(); await rm(root, { recursive: true, force: true }); },
+		async cleanup() {
+			await runtime.shutdown();
+			monitor.clear();
+			await rm(root, { recursive: true, force: true });
+			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
+		},
 	};
 }
 

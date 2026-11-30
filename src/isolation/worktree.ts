@@ -2,14 +2,14 @@
  * Detached Git worktree isolation for write-capable sub-agents.
  *
  * A handle is created by its background task and stays owned by the logical run
- * across startup retries and model candidates. Finalize
- * is idempotent: it records a binary patch, applies it to the original working
- * tree without touching its index, then removes/prunes the temporary worktree.
- * Failed integration deliberately retains both the worktree and patch.
+ * until finalization or discard. Finalize is idempotent: it records a binary
+ * patch, applies it to the original working tree without touching its index,
+ * then removes/prunes the temporary worktree. Failed integration deliberately
+ * retains both the worktree and patch.
  */
 
 import { existsSync, symlinkSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { errorMessage } from "../configuration/config.ts";
 import {
@@ -21,7 +21,7 @@ import {
 } from "./git-command.ts";
 import { comparablePath } from "./managed-paths.ts";
 import { replaceManifestFile } from "./manifest-mutation.ts";
-import { writeTempOwnerMarker } from "./temp-hygiene.ts";
+import { createOwnedTempDir } from "./temp-hygiene.ts";
 
 export type IsolationMode = "shared" | "worktree";
 
@@ -89,15 +89,7 @@ interface WorktreeTarget {
 	head: string;
 }
 
-interface WorktreeCheckpoint {
-	/** Commit checked out when this isolated generation began. */
-	baseHead: string;
-	/** Synthetic commit whose tree is the generation's complete final state. */
-	commit: string;
-}
-
-/** Persistable projection of one worktree handle. Its checkpoint commit
- * remains in the shared repository as recovery evidence. */
+/** Persistable projection of one worktree handle for crash/reload recovery. */
 export interface WorktreeSnapshot {
 	originalCwd: string;
 	originalRoot: string;
@@ -110,13 +102,11 @@ export interface WorktreeSnapshot {
 	state: "active" | "retained" | "integrated" | "no_changes";
 	/** Present when a retained worktree already applied its patch and only cleanup failed. */
 	integrated?: boolean;
-	checkpoint?: WorktreeCheckpoint;
 }
 
 interface WorktreeCreateOptions {
 	runner?: CommandRunner;
-	/** Parent directory for the worktree group: the project-scoped durable
-	 * worktrees root, so isolation never lands in the OS temp directory. */
+	/** Parent directory for the worktree group: the project-scoped worktrees root. */
 	tempBaseDir: string;
 	/** Immutable baselines shared only by tasks in one parallel dispatch. */
 	baselineCache?: Map<string, string>;
@@ -147,8 +137,6 @@ export interface WorktreeIsolation {
 	readonly state: "active" | "finalizing" | WorktreeFinalizationStatus;
 	/** True once the patch has been applied to the original working tree. */
 	readonly integrated?: boolean;
-	/** Checkpoint retained after finalization for recovery evidence. */
-	getContinuationCheckpoint(): WorktreeCheckpoint | undefined;
 	/** Remove an unused worktree whose dispatch was cancelled. */
 	discard(): Promise<void>;
 	/** Idempotent across stale generations and repeated stop/shutdown paths. */
@@ -162,13 +150,6 @@ export class WorktreeUnavailableError extends Error {
 		super(`Worktree isolation unavailable: ${reason}.`);
 		this.name = "WorktreeUnavailableError";
 		this.reason = reason;
-	}
-}
-
-class WorktreeSetupError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "WorktreeSetupError";
 	}
 }
 
@@ -243,13 +224,13 @@ async function removeWorktreeGroupUnlocked(
 				`Removing isolated worktree ${paths.worktreePath}`,
 			);
 		} catch (error) {
-			removeError = error instanceof Error ? error.message : String(error);
+			removeError = errorMessage(error);
 		}
 	}
 	try {
 		await rm(paths.tempDir, { recursive: true, force: true });
 	} catch (error) {
-		const rmError = error instanceof Error ? error.message : String(error);
+		const rmError = errorMessage(error);
 		return removeError
 			? `${removeError}; removing temporary directory failed: ${rmError}`
 			: `Removing temporary directory failed: ${rmError}`;
@@ -265,7 +246,7 @@ async function removeWorktreeGroupUnlocked(
 	} catch (error) {
 		// Temp artifacts are already deleted; stale worktree metadata alone is non-fatal.
 		if (!existsSync(paths.tempDir)) return undefined;
-		return error instanceof Error ? error.message : String(error);
+		return errorMessage(error);
 	}
 	return undefined;
 }
@@ -284,7 +265,7 @@ interface RepositoryLocation {
 }
 
 /** Resolve the canonical repository root without requiring a committed HEAD.
- * Managed repository lanes use this for empty repositories as well as normal
+ * Manifest validation uses this for empty repositories as well as normal
  * worktrees; worktree creation validates HEAD separately below. */
 async function resolveRepositoryLocation(
 	cwd: string,
@@ -294,8 +275,8 @@ async function resolveRepositoryLocation(
 	try {
 		if (!(await stat(requested)).isDirectory()) throw new Error("not a directory");
 	} catch (error) {
-		throw new WorktreeSetupError(
-			`Worktree isolation requires an existing directory; cwd ${requested} is unavailable (${error instanceof Error ? error.message : String(error)}).`,
+		throw new Error(
+			`Worktree isolation requires an existing directory; cwd ${requested} is unavailable (${errorMessage(error)}).`,
 		);
 	}
 	const originalCwd = await realpath(requested);
@@ -311,34 +292,31 @@ async function resolveRepositoryLocation(
 		if (error instanceof Error && /not a git repository/iu.test(error.message)) {
 			throw new WorktreeUnavailableError("not a Git repository");
 		}
-		throw new WorktreeSetupError(
-			`Worktree isolation requires cwd to be inside a Git worktree/repository: ${error instanceof Error ? error.message : String(error)}`,
+		throw new Error(
+			`Worktree isolation requires cwd to be inside a Git worktree/repository: ${errorMessage(error)}`,
 		);
 	}
 	const reportedRoot = topLevel.stdout.toString("utf8").replace(/\r?\n$/u, "");
 	if (!reportedRoot) {
-		throw new WorktreeSetupError(`Git repository discovery for ${originalCwd} returned no top-level path.`);
+		throw new Error(`Git repository discovery for ${originalCwd} returned no top-level path.`);
 	}
 	const originalRoot = await realpath(resolve(reportedRoot));
 	if (!isPathInside(originalRoot, originalCwd)) {
-		throw new WorktreeSetupError(
+		throw new Error(
 			`Requested cwd ${originalCwd} is not inside Git worktree root ${originalRoot}.`,
 		);
 	}
 	return { originalCwd, originalRoot };
 }
 
-export async function resolveRepositoryRoot(
-	cwd: string,
-	runner: CommandRunner = runCommand,
-): Promise<string> {
-	return (await resolveRepositoryLocation(cwd, runner)).originalRoot;
+export async function resolveRepositoryRoot(cwd: string): Promise<string> {
+	return (await resolveRepositoryLocation(cwd, runCommand)).originalRoot;
 }
 
 /** Resolve and validate the Git repository/worktree that contains cwd. */
 async function resolveWorktreeTarget(
 	cwd: string,
-	runner: CommandRunner = runCommand,
+	runner: CommandRunner,
 ): Promise<WorktreeTarget> {
 	const { originalCwd, originalRoot } = await resolveRepositoryLocation(cwd, runner);
 	let headResult: CommandResult;
@@ -355,8 +333,8 @@ async function resolveWorktreeTarget(
 		if (headResult.code !== 0) throw commandFailure(`Resolving HEAD for ${originalRoot}`, headResult);
 	} catch (error) {
 		if (error instanceof WorktreeUnavailableError) throw error;
-		throw new WorktreeSetupError(
-			`Worktree isolation requires a repository with a committed HEAD: ${error instanceof Error ? error.message : String(error)}`,
+		throw new Error(
+			`Worktree isolation requires a repository with a committed HEAD: ${errorMessage(error)}`,
 		);
 	}
 	return {
@@ -372,8 +350,6 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 	private alreadyIntegrated = false;
 	private finalization?: Promise<WorktreeFinalization>;
 	private discardPromise?: Promise<void>;
-	/** Full workspace checkpoint retained for manual recovery. */
-	private continuationCheckpoint?: WorktreeCheckpoint;
 	readonly originalCwd: string;
 	readonly originalRoot: string;
 	readonly cwd: string;
@@ -398,7 +374,6 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		restored?: {
 			state: WorktreeIsolation["state"];
 			integrated?: boolean;
-			checkpoint?: WorktreeCheckpoint;
 		},
 	) {
 		this.originalCwd = originalCwd;
@@ -413,7 +388,6 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		if (restored) {
 			this.currentState = restored.state;
 			this.alreadyIntegrated = restored.state === "integrated" || restored.integrated === true;
-			if (restored.checkpoint) this.continuationCheckpoint = { ...restored.checkpoint };
 			if (restored.state === "integrated" || restored.state === "no_changes") {
 				const integrated = restored.state === "integrated";
 				this.finalization = Promise.resolve({ status: restored.state, integrated, hadChanges: integrated });
@@ -427,10 +401,6 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 
 	get integrated(): boolean {
 		return this.alreadyIntegrated;
-	}
-
-	getContinuationCheckpoint(): WorktreeCheckpoint | undefined {
-		return this.continuationCheckpoint && { ...this.continuationCheckpoint };
 	}
 
 	discard(): Promise<void> {
@@ -499,38 +469,6 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		);
 	}
 
-	private async createCheckpoint(): Promise<WorktreeCheckpoint> {
-		await runGit(
-			this.runner,
-			this.worktreePath,
-			["-c", "core.safecrlf=false", "add", "-A", "--", "."],
-			`Preparing isolated checkpoint in ${this.worktreePath}`,
-		);
-		const tree = await runGit(
-			this.runner,
-			this.worktreePath,
-			["write-tree"],
-			`Writing isolated checkpoint tree in ${this.worktreePath}`,
-		);
-		const treeId = tree.stdout.toString("utf8").trim();
-		if (!treeId) throw new Error("Git returned no isolated checkpoint tree id.");
-		const commit = await runGit(
-			this.runner,
-			this.worktreePath,
-			[
-				"-c", "user.name=pi-subagents",
-				"-c", "user.email=pi-subagents@example.invalid",
-				"commit-tree", treeId,
-				"-p", this.head,
-				"-m", "pi-subagents isolated checkpoint",
-			],
-			`Creating isolated checkpoint commit in ${this.worktreePath}`,
-		);
-		const commitId = commit.stdout.toString("utf8").trim();
-		if (!commitId) throw new Error("Git returned no isolated checkpoint commit id.");
-		return { baseHead: this.head, commit: commitId };
-	}
-
 	/** Replace any earlier attempt's patch atomically so retrying finalization on
 	 * a restored worktree never fails with EEXIST or leaves a partial patch. */
 	private async writePatchAtomically(content: Buffer): Promise<void> {
@@ -566,9 +504,6 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 			const diff = await this.collectChanges();
 			hadChanges = diff.stdout.length > 0;
 			if (hadChanges) await this.writePatchAtomically(diff.stdout);
-			this.continuationCheckpoint = hadChanges
-				? await this.createCheckpoint()
-				: { baseHead: this.head, commit: this.head };
 			const cleanupError = await runInRepositoryWorktreeLock(this.originalRoot, async () => {
 				if (hadChanges) {
 					integrated = await this.applyPatchThreeWay();
@@ -674,6 +609,16 @@ class GitWorktreeIsolation implements WorktreeIsolation {
  * `node_modules` would enter the integration patch and be written back over the
  * real dependency tree. Best effort — a worktree without the link is still
  * usable, so failure must never abort isolation. */
+async function isNodeModulesIgnored(runner: CommandRunner, cwd: string): Promise<boolean> {
+	const result = await runner("git", gitArgs(["check-ignore", "-q", "--", "node_modules"]), {
+		cwd,
+		env: gitEnv(),
+		timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+		maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
+	});
+	return result.code === 0;
+}
+
 async function linkNodeModules(
 	runner: CommandRunner,
 	originalRoot: string,
@@ -683,29 +628,13 @@ async function linkNodeModules(
 	const link = join(worktreePath, "node_modules");
 	if (!existsSync(target) || existsSync(link)) return;
 	try {
-		const ignored = await runner("git", gitArgs(["check-ignore", "-q", "--", "node_modules"]), {
-			cwd: originalRoot,
-			env: gitEnv(),
-			timeoutMs: GIT_COMMAND_TIMEOUT_MS,
-			maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
-		});
-		if (ignored.code !== 0) return;
+		if (!await isNodeModulesIgnored(runner, originalRoot)) return;
 		symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
 		// Directory-only patterns (e.g. `node_modules/`) match real directories in
 		// originalRoot, not POSIX symlinks in the worktree; verify against the
 		// created link so unignored links cannot enter integration patches.
 		try {
-			const worktreeIgnored = await runner(
-				"git",
-				gitArgs(["check-ignore", "-q", "--", "node_modules"]),
-				{
-					cwd: worktreePath,
-					env: gitEnv(),
-					timeoutMs: GIT_COMMAND_TIMEOUT_MS,
-					maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
-				},
-			);
-			if (worktreeIgnored.code !== 0) await unlink(link);
+			if (!await isNodeModulesIgnored(runner, worktreePath)) await unlink(link);
 		} catch {
 			// unlink removes only the link (a POSIX symlink or a Windows junction),
 			// never the shared dependency tree it points to.
@@ -785,11 +714,9 @@ export async function createWorktreeIsolation(
 	const runner = options.runner ?? runCommand;
 	const target = await resolveWorktreeTarget(cwd, runner);
 	const tempBase = resolve(options.tempBaseDir);
-	await mkdir(tempBase, { recursive: true });
-	const tempDir = await mkdtemp(join(tempBase, "pi-subagent-worktree-"));
 	// Ownership is how a later load tells a worktree still in use from one a
 	// crash abandoned, since neither has a durable record until it checkpoints.
-	writeTempOwnerMarker(tempDir);
+	const tempDir = await createOwnedTempDir(tempBase, WORKTREE_TEMP_DIR_PREFIX);
 	const worktreePath = join(tempDir, "worktree");
 	const patchPath = join(tempDir, "changes.patch");
 	try {
@@ -829,7 +756,7 @@ export async function createWorktreeIsolation(
 		);
 		const retainedPaths = [worktreePath, patchPath, tempDir].filter((path) => existsSync(path));
 		const cause = errorMessage(error);
-		throw new WorktreeSetupError(
+		throw new Error(
 			`Could not create isolated Git worktree: ${cause}${rollbackError ? ` Rollback errors: ${rollbackError}` : ""}${retainedPaths.length > 0 ? ` Retained artifacts: ${retainedPaths.join(", ")}` : ""}`,
 		);
 	}
@@ -842,7 +769,6 @@ export function worktreeSnapshot(worktree: WorktreeIsolation): WorktreeSnapshot 
 	if (state !== "active" && state !== "retained" && state !== "integrated" && state !== "no_changes") {
 		return undefined;
 	}
-	const checkpoint = worktree.getContinuationCheckpoint();
 	return {
 		originalCwd: worktree.originalCwd,
 		originalRoot: worktree.originalRoot,
@@ -854,7 +780,6 @@ export function worktreeSnapshot(worktree: WorktreeIsolation): WorktreeSnapshot 
 		integrationBaseHead: worktree.integrationBaseHead,
 		state,
 		...(state === "retained" && worktree.integrated ? { integrated: true } : {}),
-		...(checkpoint && checkpoint.commit !== checkpoint.baseHead ? { checkpoint } : {}),
 	};
 }
 
@@ -879,13 +804,6 @@ export function normalizeWorktreeSnapshot(value: unknown): WorktreeSnapshot | nu
 	if (raw.state !== "active" && raw.state !== "retained" && raw.state !== "integrated" && raw.state !== "no_changes") {
 		return null;
 	}
-	let checkpoint: WorktreeCheckpoint | undefined;
-	if (raw.checkpoint && typeof raw.checkpoint === "object") {
-		const rawCheckpoint = raw.checkpoint as Record<string, unknown>;
-		if (typeof rawCheckpoint.baseHead !== "string" || !rawCheckpoint.baseHead) return null;
-		if (typeof rawCheckpoint.commit !== "string" || !rawCheckpoint.commit) return null;
-		checkpoint = { baseHead: rawCheckpoint.baseHead, commit: rawCheckpoint.commit };
-	}
 	return {
 		originalCwd: fields.originalCwd!,
 		originalRoot: fields.originalRoot!,
@@ -897,17 +815,14 @@ export function normalizeWorktreeSnapshot(value: unknown): WorktreeSnapshot | nu
 		integrationBaseHead: fields.integrationBaseHead!,
 		state: raw.state,
 		...(raw.state === "retained" && raw.integrated === true ? { integrated: true } : {}),
-		...(checkpoint ? { checkpoint } : {}),
 	};
 }
 
 /** Rebuild a handle from a persisted snapshot. Returns undefined when the
  * on-disk worktree that an active/retained snapshot promises is gone; settled
- * states (integrated/no_changes) intentionally need no filesystem. The
- * restored checkpoint retains its commit identity without duplicating patch bytes. */
+ * states (integrated/no_changes) intentionally need no filesystem. */
 export async function restoreWorktreeIsolation(
 	snapshot: WorktreeSnapshot,
-	options: { runner?: CommandRunner } = {},
 ): Promise<WorktreeIsolation | undefined> {
 	const needsWorktree = snapshot.state === "active" || (snapshot.state === "retained" && !snapshot.integrated);
 	if (needsWorktree && !existsSync(snapshot.worktreePath)) {
@@ -930,12 +845,11 @@ export async function restoreWorktreeIsolation(
 		snapshot.tempDir,
 		snapshot.patchPath,
 		snapshot.head,
-		options.runner ?? runCommand,
+		runCommand,
 		snapshot.integrationBaseHead,
 		{
 			state: snapshot.state,
 			integrated: snapshot.integrated,
-			checkpoint: snapshot.checkpoint,
 		},
 	);
 }

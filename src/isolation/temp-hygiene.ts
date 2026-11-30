@@ -21,11 +21,58 @@
  * reusing process exits or the age cap catches the directory.
  */
 
-import { type Dirent, lstatSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { type Dirent, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp } from "node:fs/promises";
 import { uptime } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const TEMP_OWNER_FILE_NAME = "owner.json";
+
+/** Managed container subdirectories inside each per-project durable root. */
+export const PROJECT_SUBDIRS = ["tmp", "sessions", "worktrees", "results"] as const;
+const PROJECT_SUBDIR_SET: ReadonlySet<string> = new Set(PROJECT_SUBDIRS);
+const WIN_RETRYABLE_MKDTEMP_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+/** Verify an existing storage root is a plain directory (not a symlink) owned
+ * by the current user on POSIX. Missing roots (`ENOENT`/`ENOTDIR`) are valid
+ * and return false; untrusted or unreadable existing roots throw fail-closed. */
+export function probeTrustedStorageRoot(rootDir: string): boolean {
+	try {
+		const stats = lstatSync(rootDir);
+		if (stats.isSymbolicLink() || !stats.isDirectory()) {
+			throw new Error(`Refusing to use untrusted subagents storage root: ${rootDir}`);
+		}
+		if (typeof process.getuid === "function" && stats.uid !== process.getuid()) {
+			throw new Error(`Refusing to use subagents storage root owned by another user: ${rootDir}`);
+		}
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return false;
+		throw error;
+	}
+}
+
+/** List direct non-symlink, non-lock project directories under a trusted root. */
+export function listProjectDirs(durableRoot: string, options: { throwOnError?: boolean } = {}): string[] {
+	try {
+		if (!probeTrustedStorageRoot(durableRoot)) return [];
+	} catch (error) {
+		if (options.throwOnError) throw error;
+		return [];
+	}
+	let entries: Dirent[];
+	try {
+		entries = readdirSync(durableRoot, { withFileTypes: true });
+	} catch (error) {
+		if (!options.throwOnError || (error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
+	}
+	return entries
+		.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && !entry.name.endsWith(".lock"))
+		.map((entry) => join(durableRoot, entry.name));
+}
 
 /** Boot-id comparisons allow this much slack. Uptime is reported at
  * second granularity and wall-clock adjustments (NTP steps, suspend accounting
@@ -43,20 +90,6 @@ export function isSameBoot(recordedBootId: number | undefined, now = Date.now())
 	return recordedBootId !== undefined && Math.abs(recordedBootId - currentBootId(now)) <= BOOT_ID_TOLERANCE_MS;
 }
 
-/** List direct non-symlink, non-lock project directories under a durable root. */
-export function listProjectDirs(durableRoot: string, options: { throwOnError?: boolean } = {}): string[] {
-	let entries: Dirent[];
-	try {
-		entries = readdirSync(durableRoot, { withFileTypes: true });
-	} catch (error) {
-		if (!options.throwOnError || (error as NodeJS.ErrnoException).code === "ENOENT") return [];
-		throw error;
-	}
-	return entries
-		.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && !entry.name.endsWith(".lock"))
-		.map((entry) => join(durableRoot, entry.name));
-}
-
 /** Transient directories created under `<project>/tmp`: the child prompt
  * copies (`pi-subagents-*`). The singular `pi-subagent-` prefixes below belong
  * to the durable roots and are swept separately, under a reference guard. */
@@ -71,8 +104,93 @@ const DURABLE_DIR_PREFIXES = ["pi-subagent-session-", "pi-subagent-worktree-"] a
 const DURABLE_SUBDIRS = ["sessions", "worktrees"] as const;
 
 /** Unmarked directories (crash before the marker write) must outlive this age
- * before removal. */
-const UNMARKED_TEMP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
+ * before removal. One hour covers any transient disk stall while preventing
+ * crash leftovers from lingering for days. */
+const UNMARKED_TEMP_MAX_AGE_MS = 60 * 60 * 1_000;
+
+/** Create an owner-marked temporary directory beneath `parentDir`, retrying
+ * briefly if a concurrent empty-directory prune removed `parentDir` between
+ * `mkdir` and `mkdtemp` (including Windows DELETE_PENDING races). Uses private
+ * permissions (`0o700`) on POSIX. */
+export async function createOwnedTempDir(parentDir: string, prefix: string): Promise<string> {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			await mkdir(parentDir, { recursive: true, mode: 0o700 });
+			const dir = await mkdtemp(join(parentDir, prefix));
+			writeTempOwnerMarker(dir);
+			return dir;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code ?? "";
+			const retryable = code === "ENOENT" || (process.platform === "win32" && WIN_RETRYABLE_MKDTEMP_CODES.has(code));
+			if (!retryable || attempt >= 3) throw error;
+			await delay(15 * (attempt + 1));
+		}
+	}
+}
+
+/** True only when `projectDir` contains nothing except empty plain managed
+ * container subdirectories (`tmp`, `sessions`, `worktrees`, `results`). Leaving
+ * empty containers intact while a sibling container is still in use avoids
+ * racing concurrent launches in active projects. */
+function isProjectDirEmpty(projectDir: string): boolean {
+	let entries: Dirent[];
+	try {
+		if (!lstatSync(projectDir).isDirectory()) return false;
+		entries = readdirSync(projectDir, { withFileTypes: true });
+	} catch {
+		return false;
+	}
+	for (const entry of entries) {
+		if (entry.isSymbolicLink() || !entry.isDirectory() || !PROJECT_SUBDIR_SET.has(entry.name)) return false;
+		try {
+			if (readdirSync(join(projectDir, entry.name)).length > 0) return false;
+		} catch {
+			return false;
+		}
+	}
+	return true;
+}
+
+/** Remove completely empty project roots (along with their empty container
+ * subdirectories) and an empty durable root itself. Fails closed on symlinked
+ * or foreign-owned roots and uses atomic `rmdirSync` so non-empty directories
+ * are never removed. Returns removed project names. */
+export function pruneEmptyProjectDirs(
+	durableRoot: string,
+	options: { keepProject?: (projectDir: string) => boolean } = {},
+): string[] {
+	try {
+		if (!probeTrustedStorageRoot(durableRoot)) return [];
+	} catch {
+		return [];
+	}
+	const removed: string[] = [];
+	for (const projectDir of listProjectDirs(durableRoot)) {
+		if (options.keepProject?.(projectDir) || !isProjectDirEmpty(projectDir)) continue;
+		for (const subdir of PROJECT_SUBDIRS) {
+			try {
+				const dir = join(projectDir, subdir);
+				if (lstatSync(dir).isDirectory()) rmdirSync(dir);
+			} catch {
+				/* non-empty, symlink, or missing */
+			}
+		}
+		try {
+			if (lstatSync(projectDir).isDirectory()) {
+				rmdirSync(projectDir);
+				removed.push(basename(projectDir));
+			}
+		} catch {
+			/* non-empty or busy */
+		}
+	}
+	try {
+		if (lstatSync(durableRoot).isDirectory()) rmdirSync(durableRoot);
+	} catch {
+		/* non-empty, symlink, or missing */
+	}
+	return removed;
+}
 
 interface TempOwner {
 	pid: number;
@@ -99,7 +217,7 @@ export function isTempOwnerAlive(owner: TempOwner): boolean {
 }
 
 /** Best-effort marker write; a missing marker only delays cleanup. */
-export function writeTempOwnerMarker(dir: string): void {
+function writeTempOwnerMarker(dir: string): void {
 	try {
 		const now = Date.now();
 		writeFileSync(

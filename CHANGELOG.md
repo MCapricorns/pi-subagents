@@ -1,5 +1,29 @@
 # Changelog
 
+## 7.0.10
+
+- Move subagent runtime storage from `~/.pi/agent/ferris-pi-subagents/` into a
+  scoped, user-private directory under the OS temp directory (`os.tmpdir()`),
+  and automatically drain legacy `~/.pi/agent/ferris-pi-subagents/` directories
+  once no recovery manifests remain.
+- Fix unbounded storage growth: remove settled overflow result files and empty
+  project directories on session shutdown, run automatic cleanup on user turns
+  and a 15-minute idle timer in addition to startup and settlement, prevent
+  sweep-refreshed empty container directories from resetting idle project expiry,
+  expire abandoned worktree recovery records after 14 days, and tighten budgets
+  (256 MB per project, 512 MB total, 24 h / 20 files / 32 MB result artifacts,
+  24 h idle project roots, 1 h unmarked temp directories, 14 d parked/recovery
+  records). Make `/subagents-cleanup` immediately reclaim settled threads'
+  sessions and result artifacts.
+- Refine main, `researcher`, and `worker` prompts and Pi tool guidelines so
+  main delegates substantive exploration and implementation by default without
+  micro-splitting or overusing subagents, children stick strictly to write scope
+  and observed evidence, and isolated workers avoid Git branch/commit side effects.
+- Remove dead code and duplication: drop unused per-finalization checkpoint
+  commits (`createCheckpoint`), `WorktreeSetupError`, redundant `runControllers`
+  shadow map, unused `RunControl` serialization queue, unused parameters,
+  unreachable branches, and duplicate helpers.
+
 ## 7.0.9
 
 - Make delegation the default. Main's contract now lists concrete researcher and

@@ -9,7 +9,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { defaultIsolationMode, registerSubagentTool } from "../src/delegation/dispatch.ts";
 import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
 import { monitor } from "../src/presentation/monitor.ts";
-import { getResultOutput, type SingleResult } from "../src/execution/spawn.ts";
+import { getResultOutput, getSubagentsRoot, type SingleResult } from "../src/execution/spawn.ts";
 
 function git(cwd: string, ...args: string[]): string {
 	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -58,6 +58,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		await runtime.shutdown();
 		process.argv[1] = previousScript;
 		monitor.clear();
+		await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 		await rm(root, { recursive: true, force: true });
 	});
 	return { project, runtime, async run(params: Record<string, unknown>, onPending?: (thread: SubagentThread) => void) {

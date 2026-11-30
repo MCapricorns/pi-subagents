@@ -9,7 +9,8 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { type Dirent, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import type { AgentConfig } from "../delegation/agents.ts";
@@ -27,7 +28,7 @@ import {
 	runCliAgentAttempt,
 	sessionExists,
 } from "./cli-run.ts";
-import { listProjectDirs, writeTempOwnerMarker } from "../isolation/temp-hygiene.ts";
+import { createOwnedTempDir, listProjectDirs, probeTrustedStorageRoot } from "../isolation/temp-hygiene.ts";
 
 export {
 	currentSubagentDepth,
@@ -37,7 +38,6 @@ export {
 };
 export type { SubagentLiveEvent, UsageStats };
 
-const SUBAGENT_THINKING_LEVEL: ThinkingLevel = DEFAULT_THINKING_LEVEL;
 /** 0 disables the watchdog; dispatch supplies the configured timeout. */
 const SUBAGENT_DEFAULT_IDLE_TIMEOUT_MS = 0;
 export interface SingleResult extends RunResult {}
@@ -62,20 +62,62 @@ function getFinalOutput(messages: Message[]): string {
 	return "";
 }
 
-const RESULT_ARTIFACT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
-const RESULT_ARTIFACT_MAX_FILES_PER_PROJECT = 50;
+const RESULT_ARTIFACT_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
+const RESULT_ARTIFACT_MAX_FILES_PER_PROJECT = 20;
+const RESULT_ARTIFACT_MAX_BYTES_PER_PROJECT = 32 * 1024 * 1024;
 // Explicit current prefix plus the strict timestamp/token convention used by 1.1.0.
 const RESULT_ARTIFACT_NAME = /^(?:pi-subagent-\d{13,}-[0-9a-f]{12}|\d{13,}-[a-z0-9]{6})-[\w.-]+\.md$/;
 
-/** Name of the single internal-state root under the pi agent directory. */
+/** Name prefix of the extension's temp-backed state root. */
 const PROJECT_ROOTS_DIR_NAME = "ferris-pi-subagents";
 
+/** Resolve the deepest existing ancestor through realpath so aliases such as
+ * macOS `/var` and Windows 8.3 short paths never split a storage key. */
+function canonicalizePath(path: string): string {
+	let ancestor = resolve(path);
+	const missing: string[] = [];
+	for (;;) {
+		try {
+			return join(realpathSync.native(ancestor), ...missing);
+		} catch {
+			const parent = dirname(ancestor);
+			if (parent === ancestor) return resolve(path);
+			missing.unshift(basename(ancestor));
+			ancestor = parent;
+		}
+	}
+}
+
+/** Deterministic temp-directory root scoped by OS user (on POSIX) and agent
+ * directory, so runtime artifacts live in system temp without colliding across
+ * users, custom `--agent-dir` instances, or parallel test fixtures. */
 export function getSubagentsRoot(configPath: string): string {
+	const agentDir = canonicalizePath(dirname(configPath));
+	const normalized = process.platform === "win32" ? agentDir.toLowerCase() : agentDir;
+	const digest = createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+	const uid = typeof process.getuid === "function" ? `${process.getuid()}-` : "";
+	return join(canonicalizePath(tmpdir()), `${PROJECT_ROOTS_DIR_NAME}-${uid}${digest}`);
+}
+
+/** Previous storage location inside the Pi agent directory, drained on startup
+ * and cleanup after upgrading to the system temp root. */
+export function getLegacySubagentsRoot(configPath: string): string {
 	return join(dirname(configPath), PROJECT_ROOTS_DIR_NAME);
 }
 
-/** Per-project directory that groups every durable artifact of one checkout:
- * `<pi home>/ferris-pi-subagents/<project-slug-hash>/{sessions,worktrees,results}`.
+/** Verify the temp storage root is a private directory owned by the current
+ * user (and not a symlink), creating it with `0o700` on POSIX if missing. */
+export function ensureSafeSubagentsRoot(configPath: string): string {
+	const root = getSubagentsRoot(configPath);
+	if (!probeTrustedStorageRoot(root)) {
+		mkdirSync(root, { recursive: true, mode: 0o700 });
+		probeTrustedStorageRoot(root);
+	}
+	return root;
+}
+
+/** Per-project directory that groups every runtime artifact of one checkout:
+ * `<tmpdir>/ferris-pi-subagents-<scope>/<project-slug-hash>/{tmp,sessions,worktrees,results}`.
  * Callers join the kind-specific subdirectory themselves. */
 export function getProjectRoot(configPath: string, cwd?: string): string {
 	return join(getSubagentsRoot(configPath), resultArtifactProjectKey(cwd));
@@ -83,12 +125,14 @@ export function getProjectRoot(configPath: string, cwd?: string): string {
 
 interface ResultArtifactRetentionOptions {
 	now?: number;
+	/** Skip projects whose results should not be touched (e.g. protected legacy projects). */
+	keepProject?: (projectDir: string) => boolean;
 }
 
 /** Remove stale and overflowing Markdown result artifacts from one project's
  * results directory, newest kept first. Unknown files and symlinks are never
- * touched. Runs on every artifact write, so an active project stays bounded
- * without ever deleting the result the current completion just linked. */
+ * touched. The single newest non-expired file is exempt from the byte cap so a
+ * freshly written large result is never deleted on write. */
 function pruneResultArtifacts(
 	resultsDir: string,
 	options: ResultArtifactRetentionOptions = {},
@@ -96,6 +140,7 @@ function pruneResultArtifacts(
 	const now = options.now ?? Date.now();
 	const maxAgeMs = RESULT_ARTIFACT_MAX_AGE_MS;
 	const maxFiles = RESULT_ARTIFACT_MAX_FILES_PER_PROJECT;
+	const maxBytes = RESULT_ARTIFACT_MAX_BYTES_PER_PROJECT;
 	let entries: Dirent[];
 	try {
 		if (!lstatSync(resultsDir).isDirectory()) return 0;
@@ -116,9 +161,16 @@ function pruneResultArtifacts(
 		})
 		.sort((left, right) => right.mtimeMs - left.mtimeMs);
 
+	let keptBytes = 0;
 	let freedBytes = 0;
 	for (const [index, artifact] of artifacts.entries()) {
-		if (index < maxFiles && now - artifact.mtimeMs <= maxAgeMs) continue;
+		const expired = now - artifact.mtimeMs > maxAgeMs;
+		const overCount = index >= maxFiles;
+		const overBytes = index > 0 && keptBytes + artifact.size > maxBytes;
+		if (!expired && !overCount && !overBytes) {
+			keptBytes += artifact.size;
+			continue;
+		}
 		try {
 			rmSync(artifact.path, { force: true });
 			freedBytes += artifact.size;
@@ -138,6 +190,7 @@ export function sweepProjectResultArtifacts(
 ): number {
 	let freedBytes = 0;
 	for (const projectDir of listProjectDirs(durableRoot)) {
+		if (options.keepProject?.(projectDir)) continue;
 		freedBytes += pruneResultArtifacts(join(projectDir, "results"), options);
 	}
 	return freedBytes;
@@ -145,22 +198,7 @@ export function sweepProjectResultArtifacts(
 
 function resultArtifactProjectKey(cwd?: string): string {
 	if (!cwd) return "default";
-	let ancestor = resolve(cwd);
-	let canonical = ancestor;
-	const missing: string[] = [];
-	for (;;) {
-		try {
-			canonical = join(realpathSync.native(ancestor), ...missing);
-			break;
-		} catch {
-			// Keep aliases in existing parents canonical when the checkout is
-			// unavailable (for example macOS /var and Windows short paths).
-			const parent = dirname(ancestor);
-			if (parent === ancestor) break;
-			missing.unshift(basename(ancestor));
-			ancestor = parent;
-		}
-	}
+	let canonical = canonicalizePath(cwd);
 	if (process.platform === "win32") canonical = canonical.toLowerCase();
 	const slug = basename(canonical).replace(/[^\w.-]+/g, "_") || "project";
 	const digest = createHash("sha256").update(canonical).digest("hex").slice(0, 12);
@@ -168,11 +206,19 @@ function resultArtifactProjectKey(cwd?: string): string {
 }
 
 export function writeResultArtifact(output: string, agentName: string, resultsRoot: string): string {
-	mkdirSync(resultsRoot, { recursive: true });
 	const safeName = agentName.replace(/[^\w.-]+/g, "_") || "agent";
 	const unique = `pi-subagent-${Date.now()}-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
 	const filePath = join(resultsRoot, `${unique}-${safeName}.md`);
-	writeFileSync(filePath, output, "utf8");
+	for (let attempt = 0; ; attempt++) {
+		mkdirSync(resultsRoot, { recursive: true, mode: 0o700 });
+		try {
+			writeFileSync(filePath, output, "utf8");
+			break;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT" && attempt === 0) continue;
+			throw error;
+		}
+	}
 	pruneResultArtifacts(resultsRoot);
 	return filePath;
 }
@@ -232,7 +278,7 @@ export function getResultOutput(result: SingleResult): string {
 /** A continuation preserves useful history, but main or siblings may have edited
  * the workspace since the selected model last read it. */
 const RESUME_CONTINUATION_RULES =
-	"Use the earlier session history as evidence. The current objective below takes precedence over earlier task requests; preserve earlier constraints unless it changes them. Reuse relevant completed work and checks. The workspace may have changed while this thread was inactive: before editing a file, re-read it unless you read it during this continuation. The current cwd is authoritative; do not reuse paths to an earlier temporary worktree. Finish with the result-only handoff your role requires.";
+	"Use the earlier session history as evidence. The current objective below takes precedence over earlier task requests; preserve earlier constraints unless it changes them. Reuse relevant completed work and checks, and re-run relevant checks after any new edits. The workspace may have changed while this thread was inactive: before editing a file, re-read it unless you read it during this continuation. The current cwd is authoritative; do not reuse paths to an earlier temporary worktree. Finish with the result-only handoff your role requires.";
 
 /** The objective is a multi-line brief, so it gets its own block instead of
  * being spliced mid-sentence (where a trailing period also doubled up). */
@@ -244,10 +290,7 @@ export function buildResumePrompt(task: string, reason: string): string {
  * marker is what lets a later load tell a session this process still owns from
  * one a crash abandoned. */
 async function createSessionDir(root: string): Promise<string> {
-	await mkdir(root, { recursive: true });
-	const dir = await mkdtemp(join(root, "pi-subagent-session-"));
-	writeTempOwnerMarker(dir);
-	return dir;
+	return createOwnedTempDir(root, "pi-subagent-session-");
 }
 
 interface RunSingleOptions {
@@ -274,7 +317,6 @@ interface RunSingleOptions {
 	env?: NodeJS.ProcessEnv;
 	/** Stable logical-generation controller for startup, steering, and cancellation. */
 	control?: RunControl;
-	startupTimeoutMs?: number;
 }
 
 function controlledDisposition(options: RunSingleOptions, base?: SingleResult): SingleResult | undefined {
@@ -363,7 +405,7 @@ export async function runWorker(options: RunSingleOptions): Promise<SingleResult
 			agentName: baseOptions.agentName,
 			task: objective,
 			cwd: baseOptions.cwd,
-			thinkingLevel: baseOptions.thinkingLevel ?? SUBAGENT_THINKING_LEVEL,
+			thinkingLevel: baseOptions.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
 			idleTimeoutMs: baseOptions.idleTimeoutMs ?? SUBAGENT_DEFAULT_IDLE_TIMEOUT_MS,
 			sessionDir,
 			sessionId,
@@ -373,7 +415,6 @@ export async function runWorker(options: RunSingleOptions): Promise<SingleResult
 			onLive: baseOptions.onLive,
 			env: baseOptions.env,
 			control: baseOptions.control,
-			startupTimeoutMs: baseOptions.startupTimeoutMs,
 		});
 	} catch (error) {
 		const message = formatErrorMessage(error);

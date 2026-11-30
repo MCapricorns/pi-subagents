@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { emptyUsage, RunControl } from "../src/execution/run-control.ts";
+import { getSubagentsRoot } from "../src/execution/spawn.ts";
 import { CANCELLATION_STATS_ENTRY, createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
 import { registerLookupTools } from "../src/lifecycle/tools.ts";
 import { cancelActiveWork, registerCancellationHooks } from "../src/lifecycle/cancellation.ts";
@@ -29,7 +30,8 @@ async function harness() {
 		registerEntryRenderer() {},
 		appendEntry: (type: string, stats: string[]) => entries.push({ type, stats }),
 	} as unknown as ExtensionAPI;
-	const runtime = createRuntime(pi, join(root, "config.json"));
+	const configPath = join(root, "config.json");
+	const runtime = createRuntime(pi, configPath);
 	registerCancellationHooks(pi, runtime);
 	const cleanupEntered = deferred();
 	const cleanupRelease = deferred();
@@ -47,7 +49,13 @@ async function harness() {
 		},
 	};
 	runtime.threads.set(id, thread);
-	return { root, pi, runtime, thread, events, sent, notices, entries, tui, cleanupEntered, cleanupRelease, finalized: () => finalized };
+	const cleanup = async () => {
+		cleanupRelease.resolve();
+		await runtime.shutdown();
+		await rm(root, { recursive: true, force: true });
+		await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
+	};
+	return { root, pi, runtime, thread, events, sent, notices, entries, tui, cleanupEntered, cleanupRelease, finalized: () => finalized, cleanup };
 }
 
 describe("parent cancellation", () => {
@@ -79,7 +87,7 @@ describe("parent cancellation", () => {
 					assert.equal(h.sent.length, 1, "repeated Escape must not duplicate the receipt");
 				}
 				assert.equal(h.runtime.suppressCompletions, false);
-			} finally { h.cleanupRelease.resolve(); await h.runtime.shutdown(); await rm(h.root, { recursive: true, force: true }); }
+			} finally { await h.cleanup(); }
 		});
 	}
 
@@ -120,7 +128,7 @@ describe("parent cancellation", () => {
 			await h.events.get("agent_settled")!({ aborted: true }, h.tui);
 			assert.equal(h.entries.length, 1, "repeated Escape must not duplicate terminal stats");
 			assert.equal(h.sent.length, 1);
-		} finally { h.cleanupRelease.resolve(); await h.runtime.shutdown(); await rm(h.root, { recursive: true, force: true }); }
+		} finally { await h.cleanup(); }
 	});
 
 	it("records cancellation performed by an awaited tool before the settled hook", async () => {
@@ -134,7 +142,7 @@ describe("parent cancellation", () => {
 			await h.events.get("agent_settled")!({ aborted: true }, h.tui);
 			assert.equal(h.sent.length, 1, "the settled hook must not lose or duplicate the receipt");
 			assert.equal(h.entries.length, 1);
-		} finally { h.cleanupRelease.resolve(); await h.runtime.shutdown(); await rm(h.root, { recursive: true, force: true }); }
+		} finally { await h.cleanup(); }
 	});
 
 	it("stop-all interrupts active writers and finalizes isolation", { timeout: 5_000 }, async () => {
@@ -151,7 +159,7 @@ describe("parent cancellation", () => {
 			await stopTool.execute("stop-all", { all: true }, undefined, undefined, { cwd: h.root });
 			assert.equal(stoppedWriter, true);
 			assert.equal(h.finalized(), true);
-		} finally { h.cleanupRelease.resolve(); await h.runtime.shutdown(); await rm(h.root, { recursive: true, force: true }); }
+		} finally { await h.cleanup(); }
 	});
 
 	it("ends old-session work without delivery on new-session shutdown", async () => {
@@ -161,7 +169,7 @@ describe("parent cancellation", () => {
 			await h.runtime.shutdown();
 			assert.equal(h.sent.length, 0);
 			assert.equal(h.runtime.threads.size, 0);
-		} finally { h.cleanupRelease.resolve(); await h.runtime.shutdown(); await rm(h.root, { recursive: true, force: true }); }
+		} finally { await h.cleanup(); }
 	});
 });
 
