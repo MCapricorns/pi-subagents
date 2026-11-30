@@ -7,13 +7,44 @@ global rule differ, treat the one here as the intended behavior for this repo.
 ## Review before committing
 
 When asked to review changes or prepare a push, proactively dispatch a read-only
-subagent to look for dead code and unused files, exports, and dependencies. Give
-it the diff and changed paths, and ask for reference evidence. Include uses
-through Pi's extension entry point, the Windows preload, and test fixtures.
+subagent to audit the diff for dead code, unused files/exports/dependencies, and
+correctness or safety edge cases (such as fail-closed storage/manifest checks or
+leaked test temp directories). Give it the diff and changed paths, and ask for
+reference evidence. Include uses through Pi's extension entry point, the Windows
+preload, and test fixtures.
 
 Before committing, review the findings, remove confirmed dead code, and run
-`npm run check`. Delegate a bounded cleanup to a worker when it can proceed
-independently. Main reviews the cleanup and owns the final check and release.
+`npm run check`, confirming tests leave no `ferris-pi-subagents-*` directories
+behind in `os.tmpdir()`. Delegate a bounded cleanup to a worker when it can
+proceed independently. Main reviews the cleanup and owns the final check and
+release.
+
+## Storage and cleanup invariants
+
+- Keep `~/.pi/agent/` config-only (`pi-subagents.json`). All ephemeral runtime
+  artifacts (`sessions/`, `results/`, `tmp/`, `worktrees/`, manifests) must live
+  under `getSubagentsRoot(configPath)` in `os.tmpdir()`.
+- Keep cleanup fail-closed: verify storage roots via `probeTrustedStorageRoot`
+  (non-symlink + UID match) and validate manifests before deleting artifacts;
+  never `rm -rf` an empty or newly created project directory by `mtime` alone;
+  on Windows, never `rmdirSync` managed subdirectories while a project still has
+  active runs (prune only once the entire project directory is empty and
+  inactive).
+- Every test calling `createRuntime`, `getSubagentsRoot`, or manifest writers
+  must remove `getSubagentsRoot(configPath)` in its teardown (`finally`,
+  `t.after`, or `cleanup`) so `npm test` leaks zero temp directories.
+
+## Prompt calibration invariants
+
+- Pi surfaces delegation guidance through both tool `promptSnippet` /
+  `promptGuidelines` in `src/delegation/dispatch.ts` and the `<subagents>`
+  directive in `src/delegation/prompt.ts` (kept under the `2900`-character
+  budget enforced by `test/prompt.test.ts`).
+- Preserve the calibrated delegation balance: proactively prefer `subagent` for
+  substantive legwork (multi-file exploration, bounded implementation, tests or
+  docs, check fixes), while explicitly forbidding overuse on direct answers,
+  reading 1–2 known files, trivial edits, or micro-splitting tightly coupled
+  changes.
 
 ## Release on green
 
@@ -40,7 +71,7 @@ passes, finalize the work without waiting to be asked:
 
 Before the commit, update the README when the change affects user-visible
 behavior (widget display, tool messages, config, commands) — keep it in sync
-with what users actually see.
+with what users actually see, and update `CHANGELOG.md` for the release.
 
 Skip the automatic bump/commit/push only when the user explicitly says not to,
 or when the check fails (fix first, then finalize).
