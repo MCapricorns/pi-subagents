@@ -1,5 +1,15 @@
 # Changelog
 
+## 7.0.13
+
+- Also guarantee the built-in retrieval tools for `worker` subagents. Pi only
+  registers the tool names passed via `--tools`, so a parent whose loadout leaves
+  `grep`/`find`/`ls` inactive (the default) previously gave the worker no way to
+  enumerate or search the tree except through a script tool. Both roles now share
+  the same fail-closed guarantee: a same-named shadowing or explicitly
+  non-read-only extension is still skipped.
+- Update `README.md` role table and add a worker regression test.
+
 ## 7.0.12
 
 - Always give `researcher` subagents Pi's built-in read-only retrieval tools

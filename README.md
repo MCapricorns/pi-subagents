@@ -119,7 +119,7 @@ review-only requests never authorize edits.
 | Role | Access | Returns |
 | --- | --- | --- |
 | `researcher` | Pi's built-in read-only retrieval tools (`read`, `grep`, `find`, `ls`) plus proven read-only extensions and `git_read`; no edits or arbitrary commands | `Answer`, `Evidence`, `Gaps` |
-| `worker` | Main's live tools, including codemode | `Status`, `Changes`, `Checks`, `Notes` |
+| `worker` | Main's live tools, including codemode, plus Pi's built-in retrieval tools (`grep`, `find`, `ls`) | `Status`, `Changes`, `Checks`, `Notes` |
 
 Children never delegate, bump versions, commit, push, or release.
 

@@ -104,15 +104,23 @@ describe("resolveAgentTools", () => {
 		assert.ok(worker && researcher);
 		const infos = [CODEMODE, READ_ONLY];
 		const active = ["read", "edit", "codemode", "docs_search"];
-		assert.deepEqual(resolveAgentTools(worker, active, infos).tools, active);
+		assert.deepEqual(resolveAgentTools(worker, active, infos).tools, [...active, "grep", "find", "ls"]);
 		assert.deepEqual(resolveAgentTools(researcher, active, infos).tools, ["read", "docs_search", "grep", "find", "ls"]);
+	});
+
+	it("also gives worker the built-in retrieval tools when the parent hides them", () => {
+		// Pi registers only the names passed via --tools: without grep/find/ls
+		// a worker cannot enumerate or search the tree, even with bash.
+		const worker = loadBuiltinAgents().find((agent) => agent.name === "worker")!;
+		const resolved = resolveAgentTools(worker, ["read", "bash", "edit", "write", "codemode"], [CODEMODE]);
+		assert.deepEqual(resolved.tools, ["read", "bash", "edit", "write", "codemode", "grep", "find", "ls"]);
 	});
 
 	it("lets worker run checks through the active tools while keeping it a leaf", () => {
 		const agent = loadBuiltinAgents().find((entry) => entry.name === "worker");
 		assert.ok(agent);
 		assert.deepEqual(resolveAgentTools(agent, ["read", "powershell", "codemode", "edit", "subagent", "subagent_status", "subagent_message", "subagent_stop"], [CODEMODE]).tools,
-			["read", "powershell", "codemode", "edit"]);
+			["read", "powershell", "codemode", "edit", "grep", "find", "ls"]);
 	});
 
 	it("hands a read-only role the script-only read-only tools the session can reach", () => {
@@ -158,9 +166,9 @@ describe("resolveAgentTools", () => {
 		const worker = loadBuiltinAgents().find((entry) => entry.name === "worker")!;
 		for (const reachingTool of ["codemode", "tool_search"]) {
 			assert.deepEqual(resolveAgentTools(worker, ["read", reachingTool, "mcp__direct__search"], infos).tools,
-				["read", reachingTool, "mcp__direct__search", "extension_deferred", "mcp__indirect__search"]);
+				["read", reachingTool, "mcp__direct__search", "extension_deferred", "mcp__indirect__search", "grep", "find", "ls"]);
 		}
 		// Pi keeps registered indirect tools callable independently of activation.
-		assert.deepEqual(resolveAgentTools(worker, ["read"], infos).tools, ["read", "extension_deferred", "mcp__indirect__search"]);
+		assert.deepEqual(resolveAgentTools(worker, ["read"], infos).tools, ["read", "extension_deferred", "mcp__indirect__search", "grep", "find", "ls"]);
 	});
 });
