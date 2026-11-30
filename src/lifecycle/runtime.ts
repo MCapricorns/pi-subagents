@@ -22,9 +22,10 @@ import { type ThinkingLevel } from "../configuration/config.ts";
 import { removeThreadRecord, threadRecordFromThread, upsertThreadRecord, type ThreadRecord } from "./durable.ts";
 import { isRunActiveStatus, monitor } from "../presentation/monitor.ts";
 import type { RunControl, SteeringReceipt } from "../execution/run-control.ts";
-import { getSubagentsRoot, isFailedResult, type SingleResult } from "../execution/spawn.ts";
-import { pruneEmptyProjectDirs } from "../isolation/temp-hygiene.ts";
-import { worktreeSnapshot, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../isolation/worktree.ts";
+import { getSubagentsRoot, isFailedResult, removeSessionArtifact, resolveSessionArtifactPath, type SingleResult } from "../execution/spawn.ts";
+import { comparablePath, isFlatSessionsContainer } from "../isolation/managed-paths.ts";
+import { pruneEmptyProjectDirs, type DirectoryOccupancyLock } from "../isolation/temp-hygiene.ts";
+import { releaseWorktreeLock, worktreeSnapshot, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../isolation/worktree.ts";
 
 export const CANCELLATION_STATS_ENTRY = "subagent-cancellation-stats";
 
@@ -133,9 +134,12 @@ export interface SubagentRuntime {
 	threads: Map<number, SubagentThread>;
 	/** Session-teardown tasks that must run before runtime state is released. */
 	shutdownHooks: Array<() => Promise<void> | void>;
-	/** Every session directory retained for this parent session. */
+	/** Every dedicated per-run session directory retained for this parent session. */
 	sessionDirs: Set<string>;
-	retainSession: (result: Pick<SingleResult, "sessionDir">) => void;
+	retainSession: (result: Pick<SingleResult, "sessionDir" | "sessionId">) => void;
+	/** Track active per-run occupancy locks so shutdown releases every handle cleanly. */
+	registerRunLock: (runId: number, lock: DirectoryOccupancyLock) => void;
+	releaseRunLock: (runId: number) => void;
 	/** Every overflow result artifact written during this parent session. */
 	resultFiles: Set<string>;
 	retainResultFile: (path: string) => void;
@@ -155,6 +159,9 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 
 	const runDeliveries = new Map<number, "background" | "await">();
 	const deferredRuns = new Set<number>();
+	const retainedFlatSessions = new Map<string, { sessionDir: string; sessionId: string }>();
+	const activeRunLocks = new Map<number, DirectoryOccupancyLock>();
+	const flatSessionKey = (sessionDir: string, sessionId: string): string => `${comparablePath(sessionDir)}|${sessionId}`;
 	const sendNextTurn = (items: CompletionMessageItem[]): void => {
 		if (!runtime.sessionActive || items.length === 0) return;
 		pi.sendMessage({
@@ -280,7 +287,27 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 		shutdownHooks: [],
 		sessionDirs: new Set<string>(),
 		retainSession: (result) => {
-			if (result.sessionDir) runtime.sessionDirs.add(result.sessionDir);
+			if (!result.sessionDir) return;
+			if (isFlatSessionsContainer(result.sessionDir)) {
+				if (result.sessionId) {
+					retainedFlatSessions.set(flatSessionKey(result.sessionDir, result.sessionId), {
+						sessionDir: result.sessionDir,
+						sessionId: result.sessionId,
+					});
+				}
+				return;
+			}
+			runtime.sessionDirs.add(result.sessionDir);
+		},
+		registerRunLock: (runId, lock) => {
+			activeRunLocks.get(runId)?.release();
+			activeRunLocks.set(runId, lock);
+		},
+		releaseRunLock: (runId) => {
+			const lock = activeRunLocks.get(runId);
+			if (!lock) return;
+			activeRunLocks.delete(runId);
+			lock.release();
 		},
 		resultFiles: new Set<string>(),
 		retainResultFile: (path) => {
@@ -290,13 +317,18 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			thread.retired = true;
 			if (!thread.sessionDir) return;
 			const sessionDir = thread.sessionDir;
+			const sessionId = thread.sessionId;
 			try {
-				rmSync(sessionDir, { recursive: true, force: true });
-				runtime.sessionDirs.delete(sessionDir);
+				removeSessionArtifact(sessionDir, sessionId);
+				if (isFlatSessionsContainer(sessionDir)) {
+					if (sessionId) retainedFlatSessions.delete(flatSessionKey(sessionDir, sessionId));
+				} else {
+					runtime.sessionDirs.delete(sessionDir);
+				}
 				thread.sessionDir = undefined;
 				thread.sessionId = undefined;
 			} catch {
-				/* best-effort; shutdown retries the still-retained directory */
+				/* best-effort; shutdown retries the still-retained artifact */
 			}
 		},
 		registerRunResult: (runId, result) => {
@@ -403,11 +435,19 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			// Retained-failure recovery records are persisted by the finalization
 			// itself; shutdown drops sessions and result excerpts no parked record
 			// needs anymore.
-			const referenced = new Set(
-				records.flatMap((record) =>
-					[record.sessionDir, record.worktree?.tempDir].filter(Boolean) as string[],
-				),
-			);
+			const referenced = new Set<string>();
+			const referencedFlatKeys = new Set<string>();
+			for (const record of records) {
+				if (record.worktree?.tempDir) referenced.add(record.worktree.tempDir);
+				if (!record.sessionDir) continue;
+				if (isFlatSessionsContainer(record.sessionDir)) {
+					if (record.sessionId) referencedFlatKeys.add(flatSessionKey(record.sessionDir, record.sessionId));
+					const artifact = resolveSessionArtifactPath(record.sessionDir, record.sessionId);
+					if (artifact) referenced.add(artifact);
+				} else {
+					referenced.add(record.sessionDir);
+				}
+			}
 			const parkedResultFiles = new Set<string>();
 			for (const thread of runtime.threads.values()) {
 				if (thread.durableId && records.some((record) => record.durableId === thread.durableId)) {
@@ -415,9 +455,17 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 				}
 			}
 			for (const sessionDir of runtime.sessionDirs) {
-				if (referenced.has(sessionDir)) continue;
+				if (referenced.has(sessionDir) || isFlatSessionsContainer(sessionDir)) continue;
 				try {
 					rmSync(sessionDir, { recursive: true, force: true });
+				} catch {
+					/* best-effort; the state-root sweep catches leftovers later */
+				}
+			}
+			for (const [key, entry] of retainedFlatSessions.entries()) {
+				if (referencedFlatKeys.has(key)) continue;
+				try {
+					removeSessionArtifact(entry.sessionDir, entry.sessionId);
 				} catch {
 					/* best-effort; the state-root sweep catches leftovers later */
 				}
@@ -437,6 +485,11 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 					/* a teardown hook must never block shutdown */
 				}
 			}
+			for (const lock of activeRunLocks.values()) lock.release();
+			activeRunLocks.clear();
+			for (const thread of runtime.threads.values()) {
+				if (thread.worktree) releaseWorktreeLock(thread.worktree.tempDir);
+			}
 			pruneEmptyProjectDirs(getSubagentsRoot(runtime.configPath));
 			runtime.settledRuns.clear();
 			runtime.settledListeners.clear();
@@ -445,6 +498,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			// sessionDirs entries still referenced by records stay owned by the
 			// manifest; the next process re-registers them at restore.
 			runtime.sessionDirs.clear();
+			retainedFlatSessions.clear();
 			runtime.resultFiles.clear();
 			runtime.threads.clear();
 			runtime.shutdownHooks = [];

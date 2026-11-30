@@ -104,8 +104,10 @@ flowchart LR
 
 1. **Plan.** Main resolves the decisions that shape the approach and splits the
    work into briefs: outcome, facts, owned paths, acceptance criteria, checks.
-2. **Dispatch.** Self-contained steps go out in the background, independent ones
-   together in one `subagent({ tasks })` call. Main keeps working or waits.
+2. **Dispatch.** Main defaults to one `subagent({ agent, task })` run (with each
+   `worker` automatically isolated in a Git worktree) and uses
+   `subagent({ tasks })` only for genuinely independent phases with disjoint
+   write scopes. Main keeps working or waits.
 3. **Review.** Results arrive after worktree integration. Main checks the real
    diff, callers, and check evidence. A worker's "done" is a handoff, not approval.
 4. **Correct or accept.** Fixes go back to the same worker via its retained
@@ -138,7 +140,7 @@ subagent({
 
 | Tool | Purpose |
 | --- | --- |
-| `subagent({ agent, task })` / `subagent({ tasks: [...] })` | Start one run, or a batch of up to five independent runs |
+| `subagent({ agent, task })` / `subagent({ tasks: [...] })` | Start one run (default), or batch up to five genuinely independent runs |
 | `subagent_status({ id })` | Progress, result, session, and recovery details; omit `id` to list |
 | `subagent_message({ id, message })` | Steer a running child or give a finished run its next step |
 | `subagent_stop({ id })` / `subagent_stop({ all: true })` | Stop one run or all active runs in this session |
@@ -147,12 +149,17 @@ subagent({
   main when results land. Print/JSON sessions wait.
 - The same task in the same directory can't be dispatched twice while a run
   owns it; reuse its result or continue it with `subagent_message`. Active
-  worker write scopes also reject overlapping writers, and main tool calls
-  against files or searches owned by an active run (or duplicated within the
-  same turn) are blocked until the run finishes or is stopped.
+  worker write scopes (parsed from explicit `Owned paths:` / multi-line sections
+  or write clauses, ignoring context, checks, and out-of-scope lists) reject
+  overlapping writers, and main tool calls against files or searches owned by an
+  active run (or duplicated within the same turn) are blocked until the run
+  finishes or is stopped.
+- `subagent`, `subagent_status`, `subagent_message`, and `subagent_stop` are
+  direct model-only tools — call them directly, never via `tools.*` inside
+  `codemode`.
 - `subagent_message` uses `context: "auto"` by default (the retained session, or
   a summary when it expired); `"session"` and `"summary"` force one or the other.
-- Long answers (over 40 lines or 8,000 characters) link a full-result file.
+- Long answers (over 120 lines or 12,000 characters) link a full-result file.
 - Press **Ctrl+O** on a dispatch card to read each full brief, directory, and result.
 
 ## Isolation and control
@@ -167,16 +174,20 @@ subagent({
 - **Escape** stops unfinished workers and shows their time, usage, and worktree
   status; finished workers still integrate. Session switches and shutdown keep
   interrupted evidence for recovery.
-- The task widget shows status, elapsed time, model, thinking, tokens, and
-  worktree state in at most ten lines.
+- The task widget pins model, thinking level, and token/cost usage right before
+  the run state (`running`, `applying`, etc.) on the primary row while streaming
+  live tool activity on the detail row, in at most ten lines.
 - Confirmation dialogs in children are cancelled, never auto-approved. Provider
   failures return to main with evidence; the worker is not retried on main's model.
 
 ## Storage
 
 Runtime data lives in your OS temp directory (`<tmpdir>/ferris-pi-subagents-<scope>/`,
-private `0o700` on POSIX), grouped by project — keeping `~/.pi/agent/` limited to
-`pi-subagents.json` and letting system temp cleaners sweep abandoned state too.
+private `0o700` on POSIX), grouped by project into fixed `sessions/`, `tmp/`,
+`results/`, and `worktrees/` folders — keeping `~/.pi/agent/` limited to
+`pi-subagents.json` and avoiding per-run folder clutter. Active runs hold an
+OS occupancy lock inside in-use temp directories until settlement so external
+cleaners or accidental deletes do not wipe running state mid-flight.
 
 - Settled sessions and overflow result files are removed on session exit, and
   empty project directories are pruned automatically.

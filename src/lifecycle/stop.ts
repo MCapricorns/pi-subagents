@@ -209,6 +209,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 				await removeRecoveryRecord(runtime.configPath, thread.durableId, PENDING_STOP_RECOVERY_ERROR).catch(() => undefined);
 			}
 			if (!ready) runtime.retireThreadSession(thread);
+			runtime.releaseRunLock(runId);
 			if (thread.lifecycleVersion === stopVersion && thread.lifecycleOperation === "stop") {
 				thread.lifecycleOperation = undefined;
 			}

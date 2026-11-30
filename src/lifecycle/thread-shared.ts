@@ -10,7 +10,7 @@ import { resolveRoleModel } from "../configuration/models.ts";
 import { monitor } from "../presentation/monitor.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
-import { ensureSafeSubagentsRoot, getProjectRoot, type SingleResult } from "../execution/spawn.ts";
+import { ensureSafeSubagentsRoot, getProjectRoot, resolveSessionArtifactPath, type SingleResult } from "../execution/spawn.ts";
 import type { IsolationMode, WorktreeIsolation } from "../isolation/worktree.ts";
 import { formatCompletionBlock } from "../presentation/format.ts";
 
@@ -113,7 +113,8 @@ export function persistThreadCheckpoint(
 			// retention window at settlement, including slow isolation finalization.
 			try {
 				const now = new Date();
-				utimesSync(thread.sessionDir, now, now);
+				const target = resolveSessionArtifactPath(thread.sessionDir, thread.sessionId) ?? thread.sessionDir;
+				utimesSync(target, now, now);
 			} catch {
 				/* A missing or locked session must not prevent settlement. */
 			}

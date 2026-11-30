@@ -57,21 +57,27 @@ describe("renderSections", () => {
 		assert.match(directive, /Main owns the plan, review, final checks, and the answer/u);
 		assert.match(directive, /Treat worker "done" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence/u);
 		assert.match(directive, /Never sleep or poll; call delegation tools directly, outside `codemode`/u);
-		assert.match(directive, /Batch independent phases in one `subagent\(\{ tasks \}\)` call within free slots \(5 maximum\)\. Sequence dependencies/u);
-		assert.match(directive, /disjoint files.*leave leased work to its owner — never duplicate it in main or re-delegate finished work/u);
+		assert.match(directive, /Default to one `subagent\(\{ agent, task \}\)` run; use `subagent\(\{ tasks \}\)` \(5 max\) only for genuinely independent phases/u);
+		assert.match(directive, /disjoint files.*leave leased work to its owner — never duplicate in main or re-delegate finished work/u);
+		assert.match(directive, /Workers auto-run in isolated Git worktrees \(when HEAD exists\) and integrate diffs serially/u);
 		assert.match(directive, /Reuse child findings and passing checks/u);
 		assert.match(directive, /Children see none of this conversation and may run on smaller models/u);
-		assert.match(directive, /For research: state the question, sources, and evidence needed.*For implementation: state owned paths, out-of-scope boundaries/u);
-		assert.match(directive, /Omit `wait` in TUI\/RPC.*Use `wait: true` only when the result is needed now and no disjoint work remains/u);
-		assert.match(directive, /Prefer `subagent_message` to steer a running child or send targeted fixes to a completed run/u);
+		assert.match(directive, /Research: question, sources, evidence\. Implementation: `Owned paths:`, out-of-scope boundaries/u);
+		assert.match(directive, /Omit `wait` in TUI\/RPC.*Use `wait: true` only when needed now with no disjoint work/u);
+		assert.match(directive, /Prefer `subagent_message` to steer a running child or send fixes to a completed run/u);
 		assert.match(directive, /Address only failed launches in a partial batch/u);
-		assert.match(directive, /For an authorized push, delegate a read-only audit.*Remove confirmed dead code and run project checks before committing and pushing/u);
+		assert.match(directive, /Before an authorized push, delegate a read-only diff audit.*Remove confirmed dead code and run project checks before committing and pushing/u);
 		assert.doesNotMatch(directive, /workflow/iu);
 		assert.doesNotMatch(directive, /Active phase leases:/u);
 
 		const workerOnly = renderSections([agent("worker")]);
 		assert.match(workerOnly, /- worker: worker description/u);
+		assert.match(workerOnly, /Git worktrees/u);
 		assert.doesNotMatch(workerOnly, /\bresearcher\b/u);
+
+		const researcherOnly = renderSections([agent("researcher")]);
+		assert.match(researcherOnly, /- researcher: researcher description/u);
+		assert.doesNotMatch(researcherOnly, /Git worktrees/u);
 	});
 
 	it("keeps the stable contract cached when only leases change", () => {

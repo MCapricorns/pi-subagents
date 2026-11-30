@@ -16,6 +16,7 @@ import { formatTaskSummary, monitor } from "../presentation/monitor.ts";
 import { duplicatePhaseConflict } from "../delegation/prompt.ts";
 import { clearThreadLease, findWriteScopeConflict } from "./lease-guard.ts";
 import { persistRecoveryRecords, recoveryRecordFromFinalization } from "../isolation/recovery.ts";
+import { acquireDirectoryOccupancyLock } from "../isolation/temp-hygiene.ts";
 import { type SubagentRuntime, type SubagentThread, type ThreadState } from "./runtime.ts";
 import {
 	ensureSafeSubagentsRoot,
@@ -173,7 +174,8 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 			finalizeIsolation: async () => undefined,
 		};
 		runtime.threads.set(runId, thread);
-		if (thread.sessionDir) runtime.retainSession({ sessionDir: thread.sessionDir });
+		runtime.registerRunLock(runId, acquireDirectoryOccupancyLock(sessionsRoot, `.active-${process.pid}-run-${runId}.lock`));
+		if (thread.sessionDir) runtime.retainSession({ sessionDir: thread.sessionDir, sessionId: thread.sessionId });
 		const installCurrentLifecycle = (): void => installThreadLifecycle(thread, {
 			runtime,
 			runCtx,
@@ -237,11 +239,14 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 				if (ownsSettlement()) {
 					thread.lifecycleOperation = undefined;
 					clearThreadLease(runtime, runId);
+					runtime.releaseRunLock(runId);
 				}
 			}
 		};
 
 		const runGeneration = async (backgroundSignal: AbortSignal, releaseSlot: () => void): Promise<void> => {
+			let enteredSettlement = false;
+			try {
 			if (runtime.threads.get(runId)?.generation !== generation) return;
 			if (isolation === "worktree" && !worktree) {
 				let prepared: WorktreeIsolation | undefined;
@@ -348,7 +353,13 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 			if (thread.isolation === "worktree" && thread.worktree && result.sessionId && result.sessionDir) {
 				persistThreadCheckpoint(runtime, thread, "parked");
 			}
+			enteredSettlement = true;
 			await settleTerminalResult(result, false);
+			} finally {
+				if (!enteredSettlement && thread.lifecycleOperation !== "stop") {
+					runtime.releaseRunLock(runId);
+				}
+			}
 		};
 		// No await separates the sessionActive check above from this enqueue, and
 		// only shutdown stops the queue after clearing sessionActive, so the

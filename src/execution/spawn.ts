@@ -9,7 +9,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { type Dirent, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
@@ -25,14 +25,18 @@ import {
 import {
 	currentSubagentDepth,
 	findSessionFile,
+	removeSessionArtifact,
+	resolveSessionArtifactPath,
 	runCliAgentAttempt,
 	sessionExists,
 } from "./cli-run.ts";
-import { createOwnedTempDir, listProjectDirs, probeTrustedStorageRoot } from "../isolation/temp-hygiene.ts";
+import { acquireDirectoryOccupancyLock, listProjectDirs, probeTrustedStorageRoot } from "../isolation/temp-hygiene.ts";
 
 export {
 	currentSubagentDepth,
 	findSessionFile,
+	removeSessionArtifact,
+	resolveSessionArtifactPath,
 	RunControl,
 	sessionExists,
 };
@@ -289,13 +293,6 @@ export function buildResumePrompt(task: string, reason: string): string {
 	return `You are resuming an earlier sub-agent session after ${reason}. ${RESUME_CONTINUATION_RULES}\n\nCurrent objective:\n${task.trim()}\n\nComplete the remaining work for this objective.`;
 }
 
-/** Create a fresh private session directory under the given root. The owner
- * marker is what lets a later load tell a session this process still owns from
- * one a crash abandoned. */
-async function createSessionDir(root: string): Promise<string> {
-	return createOwnedTempDir(root, "pi-subagent-session-");
-}
-
 interface RunSingleOptions {
 	defaultCwd: string;
 	agent: AgentConfig;
@@ -306,7 +303,7 @@ interface RunSingleOptions {
 	idleTimeoutMs?: number;
 	sessionDir?: string;
 	sessionId?: string;
-	/** Parent directory for a fresh session directory: the project-scoped
+	/** Parent directory for a fresh session file: the project-scoped
 	 * sessions root, so retained sessions survive reloads and restarts. */
 	sessionRoot: string;
 	/** Project-scoped temporary prompt files, separate from retained sessions. */
@@ -362,7 +359,8 @@ function abortedBeforeLaunchResult(options: RunSingleOptions): SingleResult {
 	};
 }
 
-/** Run one generation on the chosen worker, preserving its session for follow-ups. */
+/** Run one generation on the chosen worker, preserving its session in the fixed
+ * per-project `sessions/` directory for follow-ups. */
 export async function runWorker(options: RunSingleOptions): Promise<SingleResult> {
 	// Never create a fresh empty session directory or emit session ownership
 	// if cancellation landed before launch preparation began.
@@ -372,7 +370,10 @@ export async function runWorker(options: RunSingleOptions): Promise<SingleResult
 		return aborted;
 	}
 	const sessionId = options.sessionId ?? randomUUID();
-	const sessionDir = options.sessionDir ?? (await createSessionDir(options.sessionRoot));
+	const sessionDir = options.sessionDir ?? options.sessionRoot;
+	if (!options.sessionDir) {
+		await mkdir(sessionDir, { recursive: true, mode: 0o700 });
+	}
 	const baseOptions: RunSingleOptions = {
 		...options, sessionDir, sessionId,
 		...(options.sessionDir && options.stdinText === undefined
@@ -382,7 +383,7 @@ export async function runWorker(options: RunSingleOptions): Promise<SingleResult
 	const preLaunchStop = controlledDisposition(baseOptions);
 	if (preLaunchStop || options.signal?.aborted) {
 		if (!options.sessionDir) {
-			await rm(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+			try { removeSessionArtifact(sessionDir, sessionId); } catch { /* best-effort */ }
 		}
 		const aborted = preLaunchStop ?? abortedBeforeLaunchResult(options);
 		if (!options.sessionDir) {
@@ -398,6 +399,7 @@ export async function runWorker(options: RunSingleOptions): Promise<SingleResult
 	} catch {
 		/* never throw from event handling */
 	}
+	const sessionLock = acquireDirectoryOccupancyLock(sessionDir, `.active-${process.pid}-session-${sessionId.slice(0, 8)}.lock`);
 	let result: SingleResult;
 	try {
 		const objective = options.control?.getObjective() ?? baseOptions.task;
@@ -427,6 +429,8 @@ export async function runWorker(options: RunSingleOptions): Promise<SingleResult
 			model: options.agent.model, thinking: options.thinkingLevel,
 			stopReason: "error", errorMessage: message, dispatchFailed: true,
 		};
+	} finally {
+		sessionLock.release();
 	}
 	result = controlledDisposition(baseOptions, result) ?? result;
 	const hasPersistedSession = sessionExists(sessionDir, sessionId);
@@ -435,7 +439,7 @@ export async function runWorker(options: RunSingleOptions): Promise<SingleResult
 		result.sessionId ??= sessionId;
 		result.sessionDir ??= sessionDir;
 	} else {
-		await rm(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+		try { removeSessionArtifact(sessionDir, sessionId); } catch { /* best-effort */ }
 		result.sessionId = undefined;
 		result.sessionDir = undefined;
 	}

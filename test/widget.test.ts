@@ -12,7 +12,7 @@ const plainTheme = {
 } as unknown as Theme;
 
 describe("widget run rows", () => {
-	it("shows the current thinking strength for an active run", () => {
+	it("places model, thinking strength, and token/cost usage at a fixed position before running", () => {
 		const now = 10_000;
 		const run: RunView = {
 			id: 7,
@@ -21,17 +21,24 @@ describe("widget run rows", () => {
 			model: "openai/gpt-5.4",
 			thinking: "high",
 			status: "running",
-			usage: emptyUsage(),
+			usage: { input: 12_400, output: 1_200, cacheRead: 8_000, cacheWrite: 0, cost: 0.0421, contextTokens: 0, turns: 1 },
 			startedAt: now - 1_000,
 			activeSince: now - 1_000,
 			elapsedMs: 0,
 		};
 
-		const lines = formatSubagentWidgetLines([run], plainTheme, 160, now);
-		assert.equal(lines.length, 3);
-		assert.match(lines[0]!, /Subagents.*1 running/u);
-		assert.match(lines[1]!, /#7.*worker.*running/u);
-		assert.match(lines[2]!, /openai\/gpt-5.4.*think:high/u);
+		const noActivity = formatSubagentWidgetLines([run], plainTheme, 160, now);
+		assert.equal(noActivity.length, 2, "no empty detail line when activity and worktree are absent");
+		assert.match(noActivity[0]!, /Subagents.*1 running/u);
+		assert.match(noActivity[1]!, /#7.*worker.*openai\/gpt-5\.4 · think:high · ↑12\.4k ↓1\.2k R8\.0k \$0\.0421 · running · 1s$/u);
+
+		const shortAct = formatSubagentWidgetLines([{ ...run, activity: "thinking" }], plainTheme, 160, now);
+		const longAct = formatSubagentWidgetLines([{ ...run, activity: "read src/configuration/some/very/deep/nested/file.ts" }], plainTheme, 160, now);
+		assert.equal(shortAct.length, 3);
+		assert.equal(longAct.length, 3);
+		assert.equal(shortAct[1], longAct[1], "dynamic activity updates must not shift model, thinking, usage, or running");
+		assert.match(shortAct[2]!, /↳ thinking$/u);
+		assert.match(longAct[2]!, /↳ read src\/configuration\/some\/very\/deep\/nested\/file\.ts$/u);
 	});
 });
 

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, utimesSync } from "node:fs";
+import { existsSync, rmSync, utimesSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { cleanupLegacySubagentsRoot, formatBytes, measureDurableUsage, measureStorageUsage, resetAutomaticCleanupClock, runAutomaticCleanup, runStorageCleanup } from "../src/isolation/cleanup.ts";
+import { acquireDirectoryOccupancyLock, sweepProjectTempDirs } from "../src/isolation/temp-hygiene.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
 import { formatRuntimeCompletionBlock, persistThreadCheckpoint } from "../src/lifecycle/thread-shared.ts";
@@ -416,6 +417,95 @@ describe("automatic cleanup", () => {
 			await assert.rejects(runStorageCleanup(configPath));
 			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, true);
 			assert.equal(existsSync(expiredSession), true, "expired thread artifact stays untouched when recovery manifest is corrupt");
+		});
+	});
+
+	it("manages flat per-project sessions without deleting parked siblings on shutdown or cleanup", async () => {
+		await fixture(async (configPath, cwd) => {
+			const projectRoot = getProjectRoot(configPath, cwd);
+			const sessionsDir = join(projectRoot, "sessions");
+			await mkdir(sessionsDir, { recursive: true });
+			const parkedFile = join(sessionsDir, "2026-01-01T00-00-00.000Z_flat-parked.jsonl");
+			const expiredFile = join(sessionsDir, "2026-01-01T00-00-00.000Z_flat-expired.jsonl");
+			await writeFile(parkedFile, "parked\n".repeat(100));
+			await writeFile(expiredFile, "expired\n".repeat(100));
+			const oldDate = new Date(Date.now() - 2 * 60 * 60 * 1_000);
+			utimesSync(parkedFile, oldDate, oldDate);
+			utimesSync(expiredFile, oldDate, oldDate);
+
+			const usage = measureDurableUsage(getSubagentsRoot(configPath));
+			assert.equal(usage.projects.length, 1);
+			assert.equal(usage.projects[0]!.sessions, 2);
+
+			const pi = {
+				on: () => undefined,
+				getActiveTools: () => [],
+				getAllTools: () => [],
+				sendMessage: () => undefined,
+			} as unknown as ExtensionAPI;
+			const runtime = createRuntime(pi, configPath);
+			runtime.threads.set(1, {
+				id: 1, durableId: "flat-parked-1", generation: 1, agentName: "researcher", task: "parked flat",
+				cwd, executionCwd: cwd, isolation: "shared", state: "parked",
+				control: new RunControl("parked flat"), generationCompletion: Promise.resolve(),
+				lifecycleVersion: 0, elapsedMs: 1, sessionDir: sessionsDir, sessionId: "flat-parked",
+				finalizeIsolation: async () => undefined,
+			});
+			runtime.threads.set(2, {
+				id: 2, durableId: "flat-done-2", generation: 1, agentName: "researcher", task: "done flat",
+				cwd, executionCwd: cwd, isolation: "shared", state: "completed",
+				control: new RunControl("done flat"), generationCompletion: Promise.resolve(),
+				lifecycleVersion: 0, elapsedMs: 1, sessionDir: sessionsDir, sessionId: "flat-expired",
+				finalizeIsolation: async () => undefined,
+			});
+			runtime.retainSession({ sessionDir: sessionsDir, sessionId: "flat-parked" });
+			runtime.retainSession({ sessionDir: sessionsDir, sessionId: "flat-expired" });
+
+			await runtime.shutdown();
+			assert.equal(existsSync(parkedFile), true, "parked flat session survives shutdown");
+			assert.equal(existsSync(expiredFile), false, "completed flat session is removed on shutdown without deleting sessions/");
+			assert.equal(existsSync(sessionsDir), true);
+
+			// Re-create expired flat session and confirm automatic cleanup reclaims only the unreferenced file.
+			await writeFile(expiredFile, "expired\n".repeat(100));
+			utimesSync(expiredFile, oldDate, oldDate);
+			resetAutomaticCleanupClock();
+			const auto = await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true });
+			assert.equal(auto.skipped, false);
+			assert.equal(existsSync(parkedFile), true, "manifest-claimed flat session stays protected");
+			assert.equal(existsSync(expiredFile), false, "unclaimed expired flat session is reclaimed");
+		});
+	});
+
+	it("holds an occupancy lock on active temp folders and sweeps dead-PID flat tmp/lock files", async () => {
+		await fixture(async (configPath, cwd) => {
+			const projectRoot = getProjectRoot(configPath, cwd);
+			const sessionsDir = join(projectRoot, "sessions");
+			const tmpDir = join(projectRoot, "tmp");
+			const lock = acquireDirectoryOccupancyLock(sessionsDir, `.active-${process.pid}-run-1.lock`);
+			try {
+				assert.equal(existsSync(lock.lockPath), true);
+				if (process.platform === "win32") {
+					assert.throws(() => rmSync(getSubagentsRoot(configPath), { recursive: true, force: true }));
+					assert.equal(existsSync(sessionsDir), true, "locked active directory cannot be deleted on Windows");
+				}
+			} finally {
+				lock.release();
+			}
+			assert.equal(existsSync(lock.lockPath), false, "release removes its active lock file");
+
+			await mkdir(tmpDir, { recursive: true });
+			const deadPrompt = join(tmpDir, "prompt-999999-abc123-worker.md");
+			const deadLock = join(sessionsDir, ".active-999999-run-9.lock");
+			const livePrompt = join(tmpDir, `prompt-${process.pid}-abc123-worker.md`);
+			await writeFile(deadPrompt, "stale prompt");
+			await writeFile(deadLock, "");
+			await writeFile(livePrompt, "live prompt");
+
+			sweepProjectTempDirs(getSubagentsRoot(configPath));
+			assert.equal(existsSync(deadPrompt), false);
+			assert.equal(existsSync(deadLock), false);
+			assert.equal(existsSync(livePrompt), true);
 		});
 	});
 });

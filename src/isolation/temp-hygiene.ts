@@ -21,13 +21,104 @@
  * reusing process exits or the age cap catches the directory.
  */
 
-import { type Dirent, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, type Dirent, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { uptime } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 export const TEMP_OWNER_FILE_NAME = "owner.json";
+
+const FLAT_TMP_FILE_RE = /^(?:prompt|activate)-(\d+)-[a-z0-9]+.*\.(?:md|mjs)$/iu;
+const ACTIVE_LOCK_FILE_RE = /^\.active-(\d+)-.+\.lock$/iu;
+
+type DatabaseSyncCtor = new (location: string) => { close(): void };
+let cachedSqliteCtor: DatabaseSyncCtor | null | undefined;
+
+function loadSqliteDatabaseSync(): DatabaseSyncCtor | null {
+	if (cachedSqliteCtor !== undefined) return cachedSqliteCtor;
+	try {
+		const mod = createRequire(import.meta.url)("node:sqlite") as { DatabaseSync?: DatabaseSyncCtor };
+		cachedSqliteCtor = typeof mod.DatabaseSync === "function" ? mod.DatabaseSync : null;
+	} catch {
+		cachedSqliteCtor = null;
+	}
+	return cachedSqliteCtor;
+}
+
+export interface DirectoryOccupancyLock {
+	readonly lockPath: string;
+	release(): void;
+}
+
+/** Hold an OS-level handle inside `dir` while a subagent run is active so
+ * external temp cleaners or accidental deletes cannot remove in-use folders.
+ * On Windows, opening a 0-byte SQLite database handle omits FILE_SHARE_DELETE,
+ * blocking rmSync, PowerShell Remove-Item, cmd rmdir, and Explorer deletes on
+ * `dir` and every ancestor until `release()` closes and removes the lock file. */
+export function acquireDirectoryOccupancyLock(
+	dir: string,
+	fileName = `.active-${process.pid}-run.lock`,
+): DirectoryOccupancyLock {
+	const lockPath = join(dir, fileName);
+	let released = false;
+	let db: { close(): void } | undefined;
+	let fd: number | undefined;
+	try {
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		if (process.platform === "win32") {
+			const Sqlite = loadSqliteDatabaseSync();
+			if (Sqlite) {
+				try {
+					db = new Sqlite(lockPath);
+				} catch {
+					db = undefined;
+				}
+			}
+		}
+		if (!db) {
+			fd = openSync(lockPath, "a");
+		}
+	} catch {
+		/* best-effort protection; lock creation failure must never abort a run */
+	}
+	return {
+		lockPath,
+		release(): void {
+			if (released) return;
+			released = true;
+			if (db) {
+				try { db.close(); } catch { /* ignore close errors */ }
+				db = undefined;
+			}
+			if (fd !== undefined) {
+				try { closeSync(fd); } catch { /* ignore close errors */ }
+				fd = undefined;
+			}
+			try { rmSync(lockPath, { force: true }); } catch { /* best-effort */ }
+		},
+	};
+}
+
+/** True when another live Pi process holds an active occupancy lock in `dir`. */
+export function hasForeignLiveActiveLock(dir: string): boolean {
+	let entries: Dirent[];
+	try {
+		if (!lstatSync(dir).isDirectory()) return false;
+		entries = readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return false;
+	}
+	for (const entry of entries) {
+		if (!entry.isFile() || entry.isSymbolicLink()) continue;
+		const match = ACTIVE_LOCK_FILE_RE.exec(entry.name);
+		if (!match) continue;
+		const pid = Number(match[1]);
+		if (pid !== process.pid && isProcessAlive(pid)) return true;
+	}
+	return false;
+}
 
 /** Managed container subdirectories inside each per-project durable root. */
 export const PROJECT_SUBDIRS = ["tmp", "sessions", "worktrees", "results"] as const;
@@ -309,14 +400,54 @@ function sweepOrphanTempDirs(
 	}
 }
 
-/** Sweep every project's transient tmp directory under the durable extension
- * root, so crash leftovers from any checkout die on the next load. */
+function sweepDeadPidFiles(
+	dir: string,
+	pattern: RegExp,
+	options: SweepOptions = {},
+): void {
+	let entries: Dirent[];
+	try {
+		if (!lstatSync(dir).isDirectory()) return;
+		entries = readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return;
+	}
+	for (const entry of entries) {
+		if (!entry.isFile() || entry.isSymbolicLink()) continue;
+		const match = pattern.exec(entry.name);
+		if (!match) continue;
+		const pid = Number(match[1]);
+		if (isProcessAlive(pid)) continue;
+		const path = join(dir, entry.name);
+		if (options.keep?.(path)) continue;
+		let size = 0;
+		try {
+			size = statSync(path).size;
+		} catch {
+			/* ignore stat errors */
+		}
+		try {
+			rmSync(path, { force: true });
+			options.onRemoved?.(size);
+		} catch {
+			/* locked files wait for a later sweep */
+		}
+	}
+}
+
+/** Sweep every project's transient tmp directory and dead-PID lock files under
+ * the durable extension root, so crash leftovers from any checkout die on the
+ * next load. */
 export function sweepProjectTempDirs(
 	durableRoot: string,
 	options: SweepOptions = {},
 ): void {
 	for (const projectDir of listProjectDirs(durableRoot)) {
-		sweepOrphanTempDirs(join(projectDir, "tmp"), TEMP_DIR_PREFIXES, options);
+		const tmpDir = join(projectDir, "tmp");
+		sweepOrphanTempDirs(tmpDir, TEMP_DIR_PREFIXES, options);
+		sweepDeadPidFiles(tmpDir, FLAT_TMP_FILE_RE, options);
+		sweepDeadPidFiles(tmpDir, ACTIVE_LOCK_FILE_RE, options);
+		sweepDeadPidFiles(join(projectDir, "sessions"), ACTIVE_LOCK_FILE_RE, options);
 	}
 }
 

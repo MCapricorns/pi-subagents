@@ -114,7 +114,7 @@ export async function restoreDurableThreads(runtime: SubagentRuntime, cwd: strin
 		const thread = createRestoredThread(runtime, record, worktree, restorationFailed ? "failed" : "parked");
 		runtime.threads.set(record.runId, thread);
 		restoredIdentities.add(identity);
-		if (thread.sessionDir) runtime.sessionDirs.add(thread.sessionDir);
+		if (thread.sessionDir) runtime.retainSession({ sessionDir: thread.sessionDir, sessionId: thread.sessionId });
 		if (restorationFailed) {
 			const reason = `Run #${record.runId}'s recorded worktree could not be restored; isolated edits may be unavailable. The durable record and any remaining artifacts were kept for manual recovery by main.`;
 			thread.restorationRecord = record;

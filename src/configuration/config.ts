@@ -11,7 +11,7 @@ export type AgentName = (typeof BUILTIN_AGENT_NAMES)[number];
 const THINKING_LEVEL_VALUES = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVEL_VALUES)[number];
 export const DEFAULT_THINKING_LEVEL: ThinkingLevel = "medium";
-export const DEFAULT_MAX_RESULT_LINES = 40;
+export const DEFAULT_MAX_RESULT_LINES = 120;
 export const DEFAULT_IDLE_TIMEOUT_SEC = 1800;
 
 interface AgentSettings {

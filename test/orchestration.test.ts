@@ -72,9 +72,11 @@ it("resets old settings and installs live orchestration without changing the sta
 	assert.match(stable!, /Dispatch by default/u);
 	assert.match(stable!, /Main owns the plan, review, final checks, and the answer/u);
 	const subagentTool = tools.get("subagent");
-	assert.match(subagentTool.promptSnippet, /researcher.*worker/u, "the tool is listed in Pi's tools section");
-	assert.match(subagentTool.promptGuidelines.join("\n"), /Prefer subagent over doing multi-file exploration/u);
+	assert.match(subagentTool.promptSnippet, /researcher.*worker.*Git worktree/u, "the tool is listed in Pi's tools section with worktree info");
+	assert.match(subagentTool.description, /default.*Git worktree/u, "tool description defaults to single run and documents worktrees");
+	assert.match(subagentTool.promptGuidelines.join("\n"), /Prefer subagent over doing multi-file exploration.*default to a single subagent/u);
 	assert.match(subagentTool.promptGuidelines.join("\n"), /Do not overuse subagent/u);
+	assert.match(subagentTool.promptGuidelines.join("\n"), /Workers run automatically in isolated Git worktrees/u);
 	assert.match(subagentTool.promptGuidelines.join("\n"), /Never duplicate work across main and subagents/u);
 	assert.match(sections[ORCHESTRATION_SECTION]!, /researcher: fixture\/main \(follows main\)/u);
 	await updateConfig(configPath, (config) => { config.worker = { model: "fixture/worker", thinking: "low" }; });

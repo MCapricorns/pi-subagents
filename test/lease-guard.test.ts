@@ -113,6 +113,177 @@ describe("extractBriefTargets", () => {
 		assert.ok([...targets.dirs][0]!.endsWith(join("src", "delegation").toLowerCase()) || [...targets.dirs][0]!.endsWith(join("src", "delegation")));
 		assert.equal(targets.files.size, 1);
 	});
+
+	it("parses multi-line Markdown sections, bold headers, and Chinese labels without leaking context or out-of-scope paths", () => {
+		const cwd = process.cwd();
+		const en = extractBriefTargets(
+			[
+				"Context / Verified facts:",
+				"- src/delegation/dispatch.ts uses src/delegation/prompt.ts",
+				"**Owned paths**:",
+				"- src/featureA.ts (follow the pattern in src/types.ts)",
+				"- test/featureA.test.ts",
+				"**Out-of-scope**:",
+				"- src/index.ts",
+				"- README.md",
+				"Checks:",
+				"- node --test test/featureA.test.ts",
+			].join("\n"),
+			cwd,
+			"write",
+		);
+		assert.equal(en.files.size, 2);
+		assert.equal(en.dirs.size, 0);
+		assert.ok(en.files.has(join(cwd, "src", "featureA.ts").toLowerCase()) || en.files.has(join(cwd, "src", "featureA.ts")));
+		assert.ok(en.files.has(join(cwd, "test", "featureA.test.ts").toLowerCase()) || en.files.has(join(cwd, "test", "featureA.test.ts")));
+
+		const plainHeading = extractBriefTargets(
+			[
+				"Context: src/delegation/dispatch.ts.",
+				"Owned paths:",
+				"- src/featureB.ts",
+				"Out-of-scope:",
+				"- README.md",
+			].join("\n"),
+			cwd,
+			"write",
+		);
+		assert.equal(plainHeading.files.size, 1);
+		assert.ok(plainHeading.files.has(join(cwd, "src", "featureB.ts").toLowerCase()) || plainHeading.files.has(join(cwd, "src", "featureB.ts")));
+
+		const zh = extractBriefTargets(
+			[
+				"背景：",
+				"- src/types.ts 定义了配置结构",
+				"**修改文件**：",
+				"- src/zh.ts",
+				"**范围外**：",
+				"- package.json",
+			].join("\n"),
+			cwd,
+			"write",
+		);
+		assert.equal(zh.files.size, 1);
+		assert.ok(zh.files.has(join(cwd, "src", "zh.ts").toLowerCase()) || zh.files.has(join(cwd, "src", "zh.ts")));
+	});
+
+	it("avoids false write targets from facts, checks, read+write clauses, reference phrases, and prose parent dirs", () => {
+		const cwd = process.cwd();
+		const prose = extractBriefTargets(
+			[
+				"Fix bug in src/featureA.ts.",
+				"Verified facts: src/delegation/prompt.ts defines sections and package.json has test scripts.",
+				"Checks: run node --test test/featureA.test.ts.",
+			].join("\n"),
+			cwd,
+			"write",
+		);
+		assert.equal(prose.files.size, 1);
+		assert.ok(prose.files.has(join(cwd, "src", "featureA.ts").toLowerCase()) || prose.files.has(join(cwd, "src", "featureA.ts")));
+
+		const proseDir = extractBriefTargets("In src/delegation/, fix prompt handling in src/delegation/prompt.ts.", cwd, "write");
+		assert.equal(proseDir.dirs.size, 0);
+		assert.equal(proseDir.files.size, 1);
+
+		const narrowedExplicit = extractBriefTargets("Owned paths: src/delegation/ (src/delegation/prompt.ts)", cwd, "write");
+		assert.equal(narrowedExplicit.dirs.size, 0);
+		assert.equal(narrowedExplicit.files.size, 1);
+
+		const explicitDir = extractBriefTargets("Owned paths: src/delegation/", cwd, "write");
+		assert.equal(explicitDir.dirs.size, 1);
+		assert.equal(explicitDir.files.size, 0);
+
+		const compoundEn = extractBriefTargets("Read src/delegation/prompt.ts and update src/delegation/dispatch.ts.", cwd, "write");
+		assert.equal(compoundEn.files.size, 1);
+		assert.ok(compoundEn.files.has(join(cwd, "src", "delegation", "dispatch.ts").toLowerCase()) || compoundEn.files.has(join(cwd, "src", "delegation", "dispatch.ts")));
+
+		const compoundZh = extractBriefTargets("先读 src/types.ts 再修改 src/a.ts。", cwd, "write");
+		assert.equal(compoundZh.files.size, 1);
+		assert.ok(compoundZh.files.has(join(cwd, "src", "a.ts").toLowerCase()) || compoundZh.files.has(join(cwd, "src", "a.ts")));
+
+		const refUsing = extractBriefTargets("Update src/featureA.ts using types from src/types.ts.", cwd, "write");
+		assert.equal(refUsing.files.size, 1);
+		assert.ok(refUsing.files.has(join(cwd, "src", "featureA.ts").toLowerCase()) || refUsing.files.has(join(cwd, "src", "featureA.ts")));
+
+		const refDescribed = extractBriefTargets("Fix the bug described in docs/spec.md in src/a.ts.", cwd, "write");
+		assert.equal(refDescribed.files.size, 1);
+		assert.ok(refDescribed.files.has(join(cwd, "src", "a.ts").toLowerCase()) || refDescribed.files.has(join(cwd, "src", "a.ts")));
+
+		const removeFrom = extractBriefTargets("Remove dead code from src/a.ts.", cwd, "write");
+		assert.equal(removeFrom.files.size, 1);
+		assert.ok(removeFrom.files.has(join(cwd, "src", "a.ts").toLowerCase()) || removeFrom.files.has(join(cwd, "src", "a.ts")));
+
+		const singleLineContext = extractBriefTargets("Context: src/types.ts defines Config. Edit src/a.ts.", cwd, "write");
+		assert.equal(singleLineContext.files.size, 1);
+		assert.ok(singleLineContext.files.has(join(cwd, "src", "a.ts").toLowerCase()) || singleLineContext.files.has(join(cwd, "src", "a.ts")));
+
+		const readWithOutOfScope = extractBriefTargets("Inspect src/a.ts\nOut-of-scope:\n- src/b.ts", cwd, "read");
+		assert.equal(readWithOutOfScope.files.size, 1);
+		assert.ok(readWithOutOfScope.files.has(join(cwd, "src", "a.ts").toLowerCase()) || readWithOutOfScope.files.has(join(cwd, "src", "a.ts")));
+	});
+
+	it("handles section prose termination, blank lines after Markdown headings, semicolons, safe reference terms, mid-sentence write-only, and POSIX paths", () => {
+		const cwd = process.cwd();
+		const proseAfterContext = extractBriefTargets("### Context\nFix the bug in src/cache.ts", cwd, "write");
+		assert.equal(proseAfterContext.files.size, 1);
+		assert.ok(proseAfterContext.files.has(join(cwd, "src", "cache.ts").toLowerCase()) || proseAfterContext.files.has(join(cwd, "src", "cache.ts")));
+
+		const proseAfterNegative = extractBriefTargets("### Out-of-scope\nREADME.md\nEdit src/cache.ts", cwd, "write");
+		assert.equal(proseAfterNegative.files.size, 1);
+		assert.ok(proseAfterNegative.files.has(join(cwd, "src", "cache.ts").toLowerCase()) || proseAfterNegative.files.has(join(cwd, "src", "cache.ts")));
+
+		const proseAfterOwned = extractBriefTargets("### Owned paths\nsrc/a.ts\nAlso check src/b.ts before finishing", cwd, "write");
+		assert.equal(proseAfterOwned.files.size, 1);
+		assert.ok(proseAfterOwned.files.has(join(cwd, "src", "a.ts").toLowerCase()) || proseAfterOwned.files.has(join(cwd, "src", "a.ts")));
+
+		const blankAfterHeading = extractBriefTargets("### Owned paths\n\n- src/cache.ts\n- test/cache.test.ts", cwd, "write");
+		assert.equal(blankAfterHeading.files.size, 2);
+
+		const blankAfterOutOfScopeRead = extractBriefTargets("Inspect src/a.ts\n\n### Out-of-scope\n\n- src/b.ts", cwd, "read");
+		assert.equal(blankAfterOutOfScopeRead.files.size, 1);
+		assert.ok(blankAfterOutOfScopeRead.files.has(join(cwd, "src", "a.ts").toLowerCase()) || blankAfterOutOfScopeRead.files.has(join(cwd, "src", "a.ts")));
+
+		const blankAfterOutOfScopeWrite = extractBriefTargets("### Out-of-scope\n\n- Edit README.md or bump package.json", cwd, "write");
+		assert.equal(blankAfterOutOfScopeWrite.files.size, 0);
+
+		const semiOwnedEn = extractBriefTargets("Owned paths: src/a.ts; src/b.ts", cwd, "write");
+		assert.equal(semiOwnedEn.files.size, 2);
+
+		const semiOwnedZh = extractBriefTargets("修改文件：src/a.ts；src/b.ts", cwd, "write");
+		assert.equal(semiOwnedZh.files.size, 2);
+
+		const semiOutOfScopeRead = extractBriefTargets("Inspect src/c.ts\nOut-of-scope: src/a.ts; src/b.ts", cwd, "read");
+		assert.equal(semiOutOfScopeRead.files.size, 1);
+		assert.ok(semiOutOfScopeRead.files.has(join(cwd, "src", "c.ts").toLowerCase()) || semiOutOfScopeRead.files.has(join(cwd, "src", "c.ts")));
+
+		const semiMixed = extractBriefTargets("Owned paths: src/a.ts; out-of-scope: src/b.ts", cwd, "write");
+		assert.equal(semiMixed.files.size, 1);
+		assert.ok(semiMixed.files.has(join(cwd, "src", "a.ts").toLowerCase()) || semiMixed.files.has(join(cwd, "src", "a.ts")));
+
+		for (const brief of [
+			"Update per-file cache in src/cache.ts",
+			"修复常见错误 src/cache.ts",
+			"根据 docs/spec.md 修改 src/cache.ts",
+			"Fix matching logic in src/cache.ts",
+		]) {
+			const res = extractBriefTargets(brief, cwd, "write");
+			assert.equal(res.files.size, 1, brief);
+			assert.ok(res.files.has(join(cwd, "src", "cache.ts").toLowerCase()) || res.files.has(join(cwd, "src", "cache.ts")), brief);
+		}
+
+		const midSentenceWriteOnly = extractBriefTargets("Check src/types.ts and write only src/cache.ts", cwd, "write");
+		assert.equal(midSentenceWriteOnly.files.size, 1);
+		assert.ok(midSentenceWriteOnly.files.has(join(cwd, "src", "cache.ts").toLowerCase()) || midSentenceWriteOnly.files.has(join(cwd, "src", "cache.ts")));
+
+		const posixAbs = extractBriefTargets("Edit /tmp/repo/src/cache.ts", cwd, "write");
+		assert.equal(posixAbs.files.size, 1);
+		assert.ok(![...posixAbs.files][0]!.includes(join(cwd, "tmp").toLowerCase()));
+
+		const slashCommand = extractBriefTargets("Fix /subagents-cleanup handler in index.ts and document /api in README.md", cwd, "write");
+		assert.equal(slashCommand.files.size, 2);
+		assert.ok(slashCommand.files.has(join(cwd, "index.ts").toLowerCase()) || slashCommand.files.has(join(cwd, "index.ts")));
+		assert.ok(slashCommand.files.has(join(cwd, "README.md").toLowerCase()) || slashCommand.files.has(join(cwd, "README.md")));
+	});
 });
 
 describe("runtime lease guard", () => {
@@ -230,6 +401,18 @@ describe("runtime lease guard", () => {
 			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "msg-1", toolName: "subagent_message", input: { id: 9, message: "Focus on tests" } }), undefined);
 			const dupSteer = await h.emit("tool_call", { type: "tool_call", toolCallId: "msg-2", toolName: "subagent_message", input: { id: 9, message: "  Focus   on tests " } });
 			assert.equal(dupSteer?.block, true);
+
+			// Calling model-only delegation tools via tools.* inside codemode is blocked with direct-call guidance.
+			const badCodemodeStop = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-1", toolName: "codemode", input: { code: "await tools.subagent_stop({ all: true })" } });
+			assert.equal(badCodemodeStop?.block, true);
+			assert.match(badCodemodeStop?.reason ?? "", /subagent_stop is a direct model-only tool.*Call subagent_stop directly/u);
+			const badCodemodeBracket = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-2", toolName: "codemode", input: { code: 'await tools["subagent_status"]({})' } });
+			assert.equal(badCodemodeBracket?.block, true);
+			assert.match(badCodemodeBracket?.reason ?? "", /subagent_status is a direct model-only tool/u);
+			const badCodemodeOptional = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-2b", toolName: "codemode", input: { code: "await tools?.subagent_stop({ id: '1' })" } });
+			assert.equal(badCodemodeOptional?.block, true);
+			const okCodemode = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-3", toolName: "codemode", input: { code: 'await tools.read({ path: "src/ok.ts" })' } });
+			assert.equal(okCodemode, undefined);
 		} finally { await h.cleanup(); }
 	});
 
@@ -261,9 +444,53 @@ describe("runtime lease guard", () => {
 						{ agent: "worker", task: "Add docstrings to src/cache.ts" },
 					],
 				}, new AbortController().signal, undefined, ctx),
-				/overlapping write scope on src\/cache\.ts between tasks\[0\] and tasks\[1\]/u,
+				/overlapping write scope on src\/cache\.ts between tasks\[0\] and tasks\[1\]; merge related work into a single subagent\(\{ agent: "worker", task \}\) run/u,
 			);
 			assert.equal(started, 0);
+
+			// Explicit directory write scope still blocks a sibling worker targeting a file inside that directory.
+			await assert.rejects(
+				subagent.execute("b1-dir", {
+					tasks: [
+						{ agent: "worker", task: "Owned paths: src/delegation/" },
+						{ agent: "worker", task: "Owned paths: src/delegation/dispatch.ts" },
+					],
+				}, new AbortController().signal, undefined, ctx),
+				/overlapping write scope on src\/delegation\/dispatch\.ts between tasks\[0\] and tasks\[1\]/u,
+			);
+			assert.equal(started, 0);
+
+			// Structured worker briefs sharing context, out-of-scope lists, and checks are admitted when Owned paths are disjoint.
+			const structuredDisjoint = await subagent.execute("b1-structured", {
+				tasks: [
+					{
+						agent: "worker",
+						task: [
+							"Context: src/types.ts defines Config.",
+							"**Owned paths**:",
+							"- src/structuredA.ts",
+							"**Out-of-scope**:",
+							"- src/index.ts",
+							"Checks: node --test test/all.test.ts",
+						].join("\n"),
+					},
+					{
+						agent: "worker",
+						task: [
+							"Context: src/types.ts defines Config.",
+							"**Owned paths**:",
+							"- src/structuredB.ts",
+							"**Out-of-scope**:",
+							"- src/index.ts",
+							"Checks: node --test test/all.test.ts",
+						].join("\n"),
+					},
+				],
+			}, new AbortController().signal, undefined, ctx);
+			assert.equal(started, 2);
+			assert.match(structuredDisjoint.content[0].text, /Accepted 2 subagent runs/u);
+			h.runtime.threads.clear();
+			started = 0;
 
 			// Disjoint writers referencing the same read-only header are admitted.
 			const disjoint = await subagent.execute("b2", {

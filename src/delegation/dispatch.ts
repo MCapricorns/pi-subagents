@@ -60,14 +60,14 @@ const TaskItem = Type.Object({
 });
 
 const SubagentParams = Type.Object({
-	agent: Type.Optional(agentSchema("Role that runs the task (single mode)")),
+	agent: Type.Optional(agentSchema("Role that runs the task (default single-run mode)")),
 	task: Type.Optional(
-		Type.String({ ...NON_BLANK_TASK_OPTIONS, description: `${TASK_BRIEF_DESCRIPTION} (single mode)` }),
+		Type.String({ ...NON_BLANK_TASK_OPTIONS, description: `${TASK_BRIEF_DESCRIPTION} (default single-run mode)` }),
 	),
 	tasks: Type.Optional(Type.Array(TaskItem, {
 		minItems: 1,
 		maxItems: MAX_CONCURRENT_SUBAGENTS,
-		description: `Batch independent phases here, up to ${MAX_CONCURRENT_SUBAGENTS} active runs total. Omit top-level agent and task when using tasks.`,
+		description: `Only for genuinely independent phases (up to ${MAX_CONCURRENT_SUBAGENTS} active runs total), such as separate read-only research or workers with strictly disjoint owned files. For a single change or related edits, use top-level { agent, task } instead. Omit top-level agent and task when using tasks.`,
 	})),
 	cwd: Type.Optional(Type.String({ description: "Working directory for a single run or base directory for a batch. Relative to the parent session cwd." })),
 	isolation: Type.Optional(stringEnum(["shared", "worktree"] as const, {
@@ -169,12 +169,14 @@ export function registerSubagentTool(
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
-		description: `Dispatch one bounded phase with agent and task, or batch independent phases with tasks (${MAX_CONCURRENT_SUBAGENTS} active slots total). Researcher retrieves evidence and worker implements and verifies. Assign disjoint write scopes, never duplicate leased work in main or re-delegate work main already finished, and reuse results from owned phases. Background runs deliver automatically after integration; end your turn if no disjoint work remains. Main reviews the evidence and owns acceptance.`,
-		promptSnippet: "Delegate multi-step research (researcher) and bounded implementation/tests (worker) to parallel background subagents on their own models",
+		description: `Dispatch one bounded phase with { agent, task } by default; use { tasks } (up to ${MAX_CONCURRENT_SUBAGENTS} active slots total) only for genuinely independent phases with disjoint write scopes. Researcher retrieves evidence (read-only); worker implements and verifies in an automatic isolated Git worktree (integrated serially on completion; override with isolation: "shared" or "worktree"). Keep related edits in one worker brief, never duplicate leased work in main or re-delegate finished work, and reuse results from owned phases. Background runs deliver automatically after integration; end your turn if no disjoint work remains. Main reviews the evidence and owns acceptance.`,
+		promptSnippet: "Delegate multi-step research (researcher) and bounded implementation/tests (worker, auto Git worktree) to background subagents on their own models",
 		promptGuidelines: [
-			`Prefer subagent over doing multi-file exploration, bounded implementation, test/doc writing, or check-fixing in main; batch independent tasks in one subagent({ tasks }) call (up to ${MAX_CONCURRENT_SUBAGENTS}).`,
-			"Do not overuse subagent: handle direct answers, reading 1–2 known files, or a trivial 1–2 edit tweak in main, and keep tightly coupled edits in one cohesive worker brief instead of micro-splitting.",
+			`Prefer subagent over doing multi-file exploration, bounded implementation, test/doc writing, or check-fixing in main; default to a single subagent({ agent, task }) run, and use subagent({ tasks }) (up to ${MAX_CONCURRENT_SUBAGENTS}) only for genuinely independent phases with non-overlapping write scopes.`,
+			"Do not overuse subagent: handle direct answers, reading 1–2 known files, or a trivial 1–2 edit tweak in main, and keep related edits/tests in one cohesive worker brief instead of splitting them across parallel workers.",
+			"Workers run automatically in isolated Git worktrees (when HEAD exists) and integrate their diffs serially on completion; pass isolation: \"shared\" to edit the checkout directly or \"worktree\" to require isolation.",
 			"Never duplicate work across main and subagents: once a phase is dispatched, leave its files, reads, edits, and checks to the owner (end your turn without tool calls if no disjoint work remains); do not re-delegate work main already completed, and reuse child evidence and passing checks.",
+			"Call subagent, subagent_status, subagent_message, and subagent_stop directly as top-level tools — they are model-only and do not exist on tools.* inside codemode.",
 		],
 		// Admission and lease reservation finish synchronously before child startup.
 		// Awaited runs must not block unrelated dispatch calls.

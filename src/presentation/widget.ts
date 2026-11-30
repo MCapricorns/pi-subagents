@@ -36,16 +36,46 @@ interface TaskRow {
 	state: string;
 }
 
-function metadata(run: RunView): string[] {
-	return [run.model, run.thinking ? "think:" + run.thinking : undefined,
-		formatUsageCompact(run.usage), worktreeBadge(run)].filter((part): part is string => Boolean(part));
+/** Build the fixed right-side block for wide rows: `[model, think, usage, state, elapsed]`,
+ * keeping model, thinking, and token/cost telemetry pinned directly before `running`
+ * so dynamic activity updates on the detail line never shift or hide them. */
+function primaryRightBlock(run: RunView, state: string, elapsed: string, width: number): string {
+	if (width < 60) return elapsed;
+	const tail = [state, elapsed].filter(Boolean);
+	const minIdentity = Math.min(28, Math.ceil(width / 2));
+	const maxRight = width - minIdentity - 2;
+	const model = run.model;
+	const thinking = run.thinking ? "think:" + run.thinking : undefined;
+	const usage = formatUsageCompact(run.usage) || undefined;
+	const candidates: Array<Array<string | undefined>> = [
+		[model, thinking, usage],
+		[model, usage],
+		[model, thinking],
+		[model],
+		[],
+	];
+	for (const group of candidates) {
+		const parts = [...group.filter((part): part is string => Boolean(part)), ...tail];
+		const text = parts.join(SEPARATOR);
+		if (visibleWidth(text) <= maxRight) return text;
+	}
+	return tail.join(SEPARATOR);
 }
 
 function detailLine(run: RunView, theme: Theme, width: number): string | undefined {
-	const parts = run.activity ? ["↳ " + formatTaskSummary(run.activity, Math.max(1, width - 6), false)] : [];
-	for (const part of metadata(run)) {
-		if (visibleWidth([...parts, part].join(SEPARATOR)) > width - 4) break;
-		parts.push(part);
+	const badge = worktreeBadge(run);
+	const parts: string[] = [];
+	if (run.activity) {
+		const activityBudget = Math.max(1, width - 6 - (badge ? visibleWidth(badge) + SEPARATOR.length : 0));
+		parts.push("↳ " + formatTaskSummary(run.activity, Math.max(1, width - 6), false));
+		if (badge && visibleWidth([...parts, badge].join(SEPARATOR)) <= width - 4) {
+			parts.push(badge);
+		} else if (badge && activityBudget >= 16) {
+			parts[0] = "↳ " + formatTaskSummary(run.activity, activityBudget, false);
+			if (visibleWidth([...parts, badge].join(SEPARATOR)) <= width - 4) parts.push(badge);
+		}
+	} else if (badge && visibleWidth(badge) <= width - 4) {
+		parts.push(badge);
 	}
 	return parts.length ? theme.fg("dim", "    " + parts.join(SEPARATOR)) : undefined;
 }
@@ -56,7 +86,7 @@ function runRow(run: RunView, theme: Theme, width: number, now: number): TaskRow
 	const narrowState = width < 60 && state !== "running" ? " · " + state : "";
 	const identity = statusIcon(state === "applying" ? "running" : run.status, theme) + " " + theme.fg("dim", "#" + run.id) + " " + run.agent + narrowState + " · " + label;
 	const elapsed = formatElapsed(run, now);
-	const primary = splitLine(identity, width >= 60 ? [state, elapsed].filter(Boolean).join(SEPARATOR) : elapsed, theme, width);
+	const primary = splitLine(identity, primaryRightBlock(run, state, elapsed, width), theme, width);
 	return {
 		primary, detail: detailLine(run, theme, width),
 		requiredDetail: run.status === "failed" && Boolean(run.activity),

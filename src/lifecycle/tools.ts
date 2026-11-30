@@ -74,7 +74,8 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 	pi.registerTool({
 		name: "subagent_status",
 		label: "Subagent Status",
-		description: "Inspect run ownership, progress, and failures. An exact run id also returns its retained result so completed work can be reused. Omit id to list runs. Results arrive automatically; do not poll.",
+		description: "Inspect run ownership, progress, and failures. An exact run id also returns its retained result so completed work can be reused. Omit id to list runs. Results arrive automatically; do not poll. Direct model-only tool — call directly, never via tools.subagent_status inside codemode.",
+		promptSnippet: "Inspect subagent run status, progress, and retained results (direct tool only, outside codemode)",
 		exposure: "model-only",
 		executionMode: "parallel",
 		annotations: {
@@ -179,7 +180,8 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 	pi.registerTool({
 		name: "subagent_message",
 		label: "Subagent Message",
-		description: "Steer a running child or give a completed run its next bounded objective in the same role and workspace. Steering reports the child's acknowledgement. A continuation uses one dispatch slot. Choose its history with context and use the returned run ID for further work.",
+		description: "Steer a running child or give a completed run its next bounded objective in the same role and workspace. Steering reports the child's acknowledgement. A continuation uses one dispatch slot. Choose its history with context and use the returned run ID for further work. Direct model-only tool — call directly, never via tools.subagent_message inside codemode.",
+		promptSnippet: "Steer a running subagent or send a follow-up to a completed run (direct tool only, outside codemode)",
 		exposure: "model-only",
 		executionMode: "parallel",
 		parameters: Type.Object({
@@ -319,7 +321,8 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 	pi.registerTool({
 		name: "subagent_stop",
 		label: "Subagent Stop",
-		description: "Destructively stop and retire one run by id, or this session’s active runs with all: true. all takes precedence over id. Other Pi sessions and projects are not targeted. Delivers partial results; stopped runs cannot resume.",
+		description: "Destructively stop and retire one run by id, or this session’s active runs with all: true. all takes precedence over id. Other Pi sessions and projects are not targeted. Delivers partial results; stopped runs cannot resume. Direct model-only tool — call directly, never via tools.subagent_stop inside codemode.",
+		promptSnippet: "Stop and retire one or all active subagent runs in this session (direct tool only, outside codemode)",
 		exposure: "model-only",
 		executionMode: "sequential",
 		annotations: {

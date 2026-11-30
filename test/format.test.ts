@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { DEFAULT_MAX_RESULT_LINES } from "../src/configuration/config.ts";
 import { formatCompletionBlock, RESULT_LINE_CHARS } from "../src/presentation/format.ts";
 import { emptyUsage } from "../src/execution/run-control.ts";
 import type { SingleResult } from "../src/execution/spawn.ts";
@@ -87,6 +88,11 @@ describe("formatCompletionBlock", () => {
 		const block = formatCompletionBlock(answer(`${paragraph}\nshort`), 40);
 		assert.ok(block.includes(paragraph));
 		assert.doesNotMatch(block, /result file/iu);
+
+		const report = Array.from({ length: 69 }, (_, i) => `- item ${i + 1}: concise finding`).join("\n");
+		const inlineBlock = formatCompletionBlock(answer(report), DEFAULT_MAX_RESULT_LINES);
+		assert.ok(inlineBlock.includes("item 69: concise finding"));
+		assert.doesNotMatch(inlineBlock, /result file/iu);
 	});
 
 	it("routes an answer over the character budget to one full-result file", () => {

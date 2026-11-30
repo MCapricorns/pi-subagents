@@ -83,7 +83,7 @@ interface CompletionFormatOptions {
 const COMPLETION_LABEL_MAX = 24;
 
 /** Characters of one full line in the inline budget of a completion block. */
-export const RESULT_LINE_CHARS = 200;
+export const RESULT_LINE_CHARS = 100;
 
 /** The result's existing artifact when it already holds exactly this output.
  * Results derived from a delivered one (a crash or stop wrapper) carry its path

@@ -10,7 +10,7 @@
 
 import { type Dirent, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, sweepProjectResultArtifacts } from "../execution/spawn.ts";
+import { getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, removeSessionArtifact, resolveSessionArtifactPath, sweepProjectResultArtifacts } from "../execution/spawn.ts";
 import {
 	isIdleSince,
 	PROJECT_ROOT_MAX_AGE_MS,
@@ -20,7 +20,7 @@ import {
 	type ThreadRecord,
 } from "../lifecycle/durable.ts";
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
-import { samePath } from "./managed-paths.ts";
+import { isFlatSessionsContainer, samePath } from "./managed-paths.ts";
 import {
 	pruneRecoveryRecords,
 	readRecoveryRecords,
@@ -28,6 +28,7 @@ import {
 	referencedRecoveryPaths,
 } from "./recovery.ts";
 import {
+	hasForeignLiveActiveLock,
 	isTempOwnerAlive,
 	listProjectDirs,
 	probeTrustedStorageRoot,
@@ -84,6 +85,19 @@ function countDirectories(path: string, prefixes: readonly string[]): number {
 	}
 }
 
+function countSessions(sessionsDir: string): number {
+	try {
+		if (!lstatSync(sessionsDir).isDirectory()) return 0;
+		return readdirSync(sessionsDir, { withFileTypes: true })
+			.filter((entry) => !entry.isSymbolicLink() && (
+				(entry.isDirectory() && entry.name.startsWith("pi-subagent-session-")) ||
+				(entry.isFile() && entry.name.endsWith(".jsonl"))
+			)).length;
+	} catch {
+		return 0;
+	}
+}
+
 /** Report what the durable root currently holds, so cleanup decisions are
  * evidence-based instead of a guess about which run left what. */
 export function measureDurableUsage(root: string): CleanupUsage {
@@ -91,7 +105,7 @@ export function measureDurableUsage(root: string): CleanupUsage {
 		.map((path) => ({
 			path,
 			bytes: directoryBytes(path),
-			sessions: countDirectories(join(path, "sessions"), ["pi-subagent-session-"]),
+			sessions: countSessions(join(path, "sessions")),
 			worktrees: countDirectories(join(path, "worktrees"), ["pi-subagent-worktree-"]),
 		}))
 		.sort((left, right) => right.bytes - left.bytes);
@@ -235,8 +249,9 @@ export async function runStorageCleanup(
 				if (resultFile) protectedResults.add(resultFile);
 				continue;
 			}
-			if (thread.sessionDir && !keep(thread.sessionDir)) {
-				try { rmSync(thread.sessionDir, { recursive: true, force: true }); } catch { /* wait for next pass */ }
+			const sessionArtifact = resolveSessionArtifactPath(thread.sessionDir, thread.sessionId);
+			if (thread.sessionDir && (!sessionArtifact || !keep(sessionArtifact))) {
+				try { removeSessionArtifact(thread.sessionDir, thread.sessionId); } catch { /* wait for next pass */ }
 			}
 			if (resultFile && !keep(resultFile)) {
 				try { rmSync(resultFile, { force: true }); } catch { /* best-effort */ }
@@ -327,6 +342,7 @@ function hasForeignLiveOwner(path: string): boolean {
 interface SettledSession {
 	path: string;
 	mtimeMs: number;
+	isFile: boolean;
 }
 
 function settledSessions(projectRoot: string): SettledSession[] {
@@ -338,11 +354,13 @@ function settledSessions(projectRoot: string): SettledSession[] {
 	} catch {
 		return [];
 	}
-	return entries
-		.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && entry.name.startsWith("pi-subagent-session-"))
-		.flatMap((entry) => {
-			const path = join(dir, entry.name);
-			if (hasForeignLiveOwner(path)) return [];
+	const foreignActive = hasForeignLiveActiveLock(dir);
+	const results: SettledSession[] = [];
+	for (const entry of entries) {
+		if (entry.isSymbolicLink()) continue;
+		const path = join(dir, entry.name);
+		if (entry.isDirectory() && entry.name.startsWith("pi-subagent-session-")) {
+			if (hasForeignLiveOwner(path)) continue;
 			try {
 				// Pi appends the transcript in place, leaving the parent mtime
 				// unchanged. Settlement also refreshes the directory timestamp.
@@ -350,11 +368,27 @@ function settledSessions(projectRoot: string): SettledSession[] {
 				for (const file of readdirSync(path, { withFileTypes: true })) {
 					if (file.isFile()) mtimeMs = Math.max(mtimeMs, statSync(join(path, file.name)).mtimeMs);
 				}
-				return [{ path, mtimeMs }];
+				results.push({ path, mtimeMs, isFile: false });
 			} catch {
-				return [];
+				/* ignore racing delete */
 			}
-		});
+			continue;
+		}
+		if (entry.isFile() && entry.name.endsWith(".jsonl") && !foreignActive) {
+			try {
+				results.push({ path, mtimeMs: statSync(path).mtimeMs, isFile: true });
+			} catch {
+				/* ignore racing delete */
+			}
+		}
+	}
+	return results;
+}
+
+function removeSettledSession(session: SettledSession): number {
+	const bytes = session.isFile ? statSync(session.path).size : directoryBytes(session.path);
+	rmSync(session.path, session.isFile ? { force: true } : { recursive: true, force: true });
+	return bytes;
 }
 
 /** Reclaim expired sessions, then the oldest eligible sessions under budget
@@ -381,12 +415,11 @@ function reclaimSettledSessions(
 			if (projectBytes <= budgetBytes) break;
 		}
 		try {
-			const bytes = directoryBytes(session.path);
-			rmSync(session.path, { recursive: true, force: true });
+			const bytes = removeSettledSession(session);
 			freed += bytes;
 			if (projectBytes !== undefined) projectBytes = Math.max(0, projectBytes - bytes);
 		} catch {
-			/* a locked directory waits for the next pass */
+			/* a locked entry waits for the next pass */
 		}
 	}
 	return freed;
@@ -413,12 +446,11 @@ function reclaimAcrossProjects(
 	for (const session of candidates) {
 		if (totalBytes <= totalBudgetBytes) break;
 		try {
-			const bytes = directoryBytes(session.path);
-			rmSync(session.path, { recursive: true, force: true });
+			const bytes = removeSettledSession(session);
 			freed += bytes;
 			totalBytes = Math.max(0, totalBytes - bytes);
 		} catch {
-			/* a locked directory waits for the next pass */
+			/* a locked entry waits for the next pass */
 		}
 	}
 	return freed;
@@ -427,13 +459,18 @@ function reclaimAcrossProjects(
 function protectedSessionPaths(runtime: Pick<SubagentRuntime, "threads">, claimed: ReadonlySet<string>): string[] {
 	const protectedPaths = [...claimed];
 	for (const thread of runtime.threads.values()) {
-		// A parked or unfinished thread keeps its session for recovery; a live
-		// thread may be resumed by a follow-up that is already running.
-		if (thread.state === "queued" || thread.state === "running" || thread.state === "interrupting" || thread.state === "parked") {
-			if (thread.sessionDir) protectedPaths.push(thread.sessionDir);
-			continue;
+		const activeOrParked = thread.lifecycleOperation !== undefined
+			|| thread.state === "queued"
+			|| thread.state === "running"
+			|| thread.state === "interrupting"
+			|| thread.state === "parked";
+		if (!activeOrParked || !thread.sessionDir) continue;
+		if (isFlatSessionsContainer(thread.sessionDir)) {
+			const artifact = resolveSessionArtifactPath(thread.sessionDir, thread.sessionId);
+			if (artifact) protectedPaths.push(artifact);
+		} else {
+			protectedPaths.push(thread.sessionDir);
 		}
-		if (thread.lifecycleOperation !== undefined && thread.sessionDir) protectedPaths.push(thread.sessionDir);
 	}
 	return protectedPaths;
 }

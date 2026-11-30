@@ -21,7 +21,7 @@ import {
 } from "./git-command.ts";
 import { comparablePath } from "./managed-paths.ts";
 import { replaceManifestFile } from "./manifest-mutation.ts";
-import { createOwnedTempDir } from "./temp-hygiene.ts";
+import { acquireDirectoryOccupancyLock, createOwnedTempDir, type DirectoryOccupancyLock } from "./temp-hygiene.ts";
 
 export type IsolationMode = "shared" | "worktree";
 
@@ -43,6 +43,21 @@ const SANITIZED_GIT_ENV: Readonly<Record<string, string | undefined>> = {
 };
 
 const repositoryOperationTails = new Map<string, Promise<void>>();
+const activeWorktreeLocks = new Map<string, DirectoryOccupancyLock>();
+
+function registerWorktreeLock(tempDir: string, lock: DirectoryOccupancyLock): void {
+	const key = comparablePath(tempDir);
+	activeWorktreeLocks.get(key)?.release();
+	activeWorktreeLocks.set(key, lock);
+}
+
+export function releaseWorktreeLock(tempDir: string): void {
+	const key = comparablePath(tempDir);
+	const lock = activeWorktreeLocks.get(key);
+	if (!lock) return;
+	activeWorktreeLocks.delete(key);
+	lock.release();
+}
 
 /** Serialize original-repository index snapshots, patch integration, and Git
  * worktree metadata mutations per repository root so concurrent parallel workers
@@ -214,6 +229,7 @@ async function removeWorktreeGroupUnlocked(
 	paths: { originalRoot?: string; tempDir: string; worktreePath: string },
 	runner: CommandRunner = runCommand,
 ): Promise<string | undefined> {
+	releaseWorktreeLock(paths.tempDir);
 	let removeError: string | undefined;
 	if (paths.originalRoot && existsSync(paths.worktreePath)) {
 		try {
@@ -409,6 +425,7 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 			return this.finalization.then(() => undefined);
 		}
 		this.currentState = "finalizing";
+		releaseWorktreeLock(this.tempDir);
 		this.discardPromise = removeWorktreeGroup(
 			{ originalRoot: this.originalRoot, worktreePath: this.worktreePath, tempDir: this.tempDir },
 			this.runner,
@@ -486,6 +503,7 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		// retry removal without re-applying the patch to the caller's working tree.
 		if (this.alreadyIntegrated) {
 			try {
+				releaseWorktreeLock(this.tempDir);
 				const cleanupError = await runInRepositoryWorktreeLock(this.originalRoot, () =>
 					removeWorktreeGroupUnlocked(
 						{ originalRoot: this.originalRoot, worktreePath: this.worktreePath, tempDir: this.tempDir },
@@ -509,6 +527,7 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 					integrated = await this.applyPatchThreeWay();
 					this.alreadyIntegrated = integrated;
 				}
+				releaseWorktreeLock(this.tempDir);
 				return removeWorktreeGroupUnlocked(
 					{ originalRoot: this.originalRoot, worktreePath: this.worktreePath, tempDir: this.tempDir },
 					this.runner,
@@ -528,6 +547,8 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 				integrated,
 				errorMessage(error),
 			);
+		} finally {
+			releaseWorktreeLock(this.tempDir);
 		}
 	}
 
@@ -717,6 +738,7 @@ export async function createWorktreeIsolation(
 	// Ownership is how a later load tells a worktree still in use from one a
 	// crash abandoned, since neither has a durable record until it checkpoints.
 	const tempDir = await createOwnedTempDir(tempBase, WORKTREE_TEMP_DIR_PREFIX);
+	registerWorktreeLock(tempDir, acquireDirectoryOccupancyLock(tempDir, `.active-${process.pid}-worktree.lock`));
 	const worktreePath = join(tempDir, "worktree");
 	const patchPath = join(tempDir, "changes.patch");
 	try {
@@ -749,6 +771,7 @@ export async function createWorktreeIsolation(
 			runner,
 		);
 	} catch (error) {
+		releaseWorktreeLock(tempDir);
 		// Remove the worktree, then delete tempDir, then prune Git metadata in order.
 		const rollbackError = await removeWorktreeGroup(
 			{ originalRoot: target.originalRoot, worktreePath, tempDir },

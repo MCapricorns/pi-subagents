@@ -1,8 +1,9 @@
 /** Run a child using Pi RPC, with a session retained after settlement. */
 
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
-import { readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, rmSync } from "node:fs";
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
@@ -10,7 +11,8 @@ import type { Message, Usage } from "@earendil-works/pi-ai";
 import type { JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { BUILTIN_READ_ONLY_TOOL_NAMES, SUBAGENT_TOOL_NAMES, type AgentConfig } from "../delegation/agents.ts";
 import type { ThinkingLevel } from "../configuration/config.ts";
-import { createOwnedTempDir } from "../isolation/temp-hygiene.ts";
+import { isFlatSessionsContainer } from "../isolation/managed-paths.ts";
+import { acquireDirectoryOccupancyLock, type DirectoryOccupancyLock } from "../isolation/temp-hygiene.ts";
 import { RESEARCHER_GIT_TOOL_NAME } from "./git-read.ts";
 import { terminateProcessTree } from "./process-tree.ts";
 import { asPlainTextPrompt, emptyUsage, type RunControl, type AttemptControl, type RunResult, type SteeringReceipt, type SubagentLiveEvent } from "./run-control.ts";
@@ -70,6 +72,28 @@ export function findSessionFile(sessionDir: string, sessionId: string): string |
 
 export function sessionExists(sessionDir: string, sessionId: string): boolean {
 	return findSessionFile(sessionDir, sessionId) !== undefined;
+}
+
+/** Resolve the exact filesystem path representing a session: the specific `.jsonl`
+ * file when stored inside the fixed flat `<project>/sessions/` folder, or the
+ * dedicated per-run directory for follow-up copies and legacy layouts. */
+export function resolveSessionArtifactPath(sessionDir: string | undefined, sessionId?: string): string | undefined {
+	if (!sessionDir) return undefined;
+	if (!isFlatSessionsContainer(sessionDir)) return sessionDir;
+	return sessionId ? findSessionFile(sessionDir, sessionId) : undefined;
+}
+
+/** Remove only this session's artifact without ever deleting the shared fixed
+ * `<project>/sessions/` directory. */
+export function removeSessionArtifact(sessionDir: string | undefined, sessionId?: string): void {
+	if (!sessionDir) return;
+	if (!isFlatSessionsContainer(sessionDir)) {
+		rmSync(sessionDir, { recursive: true, force: true });
+		return;
+	}
+	if (!sessionId) return;
+	const file = findSessionFile(sessionDir, sessionId);
+	if (file) rmSync(file, { force: true });
 }
 
 /** Pi restores cwd from the session header, even when its process starts in a
@@ -145,26 +169,22 @@ function recordReferencedFiles(files: Set<string>, value: unknown, depth = 0): v
 	}
 }
 
-/** Hand the agent body to the child as a file rather than inline argv text.
- * `--append-system-prompt` takes either, but a system prompt is unbounded — a
- * role can carry a whole spec — while Windows caps a command line at
- * 32767 characters, so inlining turns a long agent into an opaque spawn failure.
- * The file lives in the run's scratch dir and is removed when the attempt ends. */
+/** Hand the agent body to the child as a flat PID-tagged file inside the fixed
+ * project `tmp/` folder rather than creating a new directory per run.
+ * `--append-system-prompt` takes either, but Windows caps argv at 32767 chars.
+ * The file is deleted when the attempt ends, and dead-PID leftovers are swept
+ * on the next startup. */
 async function writePromptToTempFile(
 	scratchRoot: string,
 	agentName: string,
 	prompt: string,
-): Promise<{ dir: string; filePath: string }> {
-	const dir = await createOwnedTempDir(scratchRoot, "pi-subagents-");
+	attemptToken: string,
+): Promise<string> {
+	await mkdir(scratchRoot, { recursive: true, mode: 0o700 });
 	const safeName = agentName.replace(/[^\w.-]+/g, "_");
-	const filePath = join(dir, `prompt-${safeName}.md`);
-	try {
-		await writeFile(filePath, prompt, "utf8");
-		return { dir, filePath };
-	} catch (error) {
-		await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-		throw error;
-	}
+	const filePath = join(scratchRoot, `prompt-${process.pid}-${attemptToken}-${safeName}.md`);
+	await writeFile(filePath, prompt, "utf8");
+	return filePath;
 }
 
 
@@ -244,7 +264,10 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 		model: agent.model, thinking: options.thinkingLevel,
 		sessionId: options.sessionId, sessionDir: options.sessionDir,
 	};
-	let promptFile: Awaited<ReturnType<typeof writePromptToTempFile>> | undefined;
+	const attemptToken = randomUUID().replaceAll("-", "").slice(0, 12);
+	let promptFilePath: string | undefined;
+	let toolActivationPath: string | undefined;
+	let scratchLock: DirectoryOccupancyLock | undefined;
 	try {
 		if (signal?.aborted || control?.isStopRequested()) {
 			return { ...result, exitCode: 1, stopReason: "aborted", errorMessage: control?.getStopMessage() ?? "Subagent was aborted" };
@@ -254,10 +277,13 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 			? [...agent.tools!, RESEARCHER_GIT_TOOL_NAME]
 			: agent.tools;
 		const launchAgent = launchTools === agent.tools ? agent : { ...agent, tools: launchTools };
-		if (agent.systemPrompt.trim() || activateResearcherTools) promptFile = await writePromptToTempFile(options.scratchRoot, agent.name, agent.systemPrompt);
-		let toolActivationPath: string | undefined;
-		if (activateResearcherTools && promptFile) {
-			toolActivationPath = join(promptFile.dir, "activate-researcher-tools.mjs");
+		if (agent.systemPrompt.trim() || activateResearcherTools) {
+			scratchLock = acquireDirectoryOccupancyLock(options.scratchRoot, `.active-${process.pid}-attempt-${attemptToken}.lock`);
+			promptFilePath = await writePromptToTempFile(options.scratchRoot, agent.name, agent.systemPrompt, attemptToken);
+		}
+		if (activateResearcherTools) {
+			await mkdir(options.scratchRoot, { recursive: true, mode: 0o700 });
+			toolActivationPath = join(options.scratchRoot, `activate-${process.pid}-${attemptToken}.mjs`);
 			await writeFile(toolActivationPath, `
 export default function (pi) {
  const approved = new Set(${JSON.stringify(launchTools)});
@@ -299,7 +325,7 @@ export default function (pi) {
 			sessionDir: options.sessionDir, sessionId: options.sessionId,
 			resumeExistingSession: sessionFile !== undefined,
 			extraExtensions: activateResearcherTools ? [RESEARCHER_GIT_EXTENSION_PATH] : undefined,
-			promptPath: promptFile?.filePath, toolActivationPath,
+			promptPath: promptFilePath, toolActivationPath,
 		});
 		const invocation = getPiInvocation(args);
 		const processGroup = process.platform !== "win32";
@@ -622,6 +648,8 @@ export default function (pi) {
 			if (token !== undefined) control?.detach(token);
 		}
 	} finally {
-		if (promptFile) await rm(promptFile.dir, { recursive: true, force: true }).catch(() => undefined);
+		if (promptFilePath) await rm(promptFilePath, { force: true }).catch(() => undefined);
+		if (toolActivationPath) await rm(toolActivationPath, { force: true }).catch(() => undefined);
+		scratchLock?.release();
 	}
 }

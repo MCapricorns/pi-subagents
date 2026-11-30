@@ -92,11 +92,18 @@ describe("subagent_status", () => {
 			assert.equal(status.executionMode, "parallel");
 			assert.equal(status.annotations?.readOnlyHint, true);
 			assert.equal(status.annotations?.destructiveHint, false);
+			assert.match((status as any).promptSnippet ?? "", /outside codemode/u);
+			assert.match((status as any).description ?? "", /never via tools\.subagent_status inside codemode/u);
+			const message = tools.get("subagent_message")!;
+			assert.match((message as any).promptSnippet ?? "", /outside codemode/u);
+			assert.match((message as any).description ?? "", /never via tools\.subagent_message inside codemode/u);
 			const stop = tools.get("subagent_stop")!;
 			assert.equal(stop.exposure, "model-only");
 			assert.equal(stop.executionMode, "sequential");
 			assert.equal(stop.annotations?.destructiveHint, true);
 			assert.equal(stop.annotations?.readOnlyHint, false);
+			assert.match((stop as any).promptSnippet ?? "", /outside codemode/u);
+			assert.match((stop as any).description ?? "", /never via tools\.subagent_stop inside codemode/u);
 		} finally { await shutdown(runtime); }
 	});
 
@@ -139,7 +146,7 @@ describe("subagent_status", () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-status-result-"));
 		const { runtime, tools, sent } = harness(join(root, "config.json"));
 		const thread = makeThread(8, "completed");
-		const output = Array.from({ length: 80 }, (_, index) => `Result line ${index}`).join("\n");
+		const output = Array.from({ length: 140 }, (_, index) => `Result line ${index}`).join("\n");
 		thread.lastResult = {
 			agent: "worker", task: thread.task, exitCode: 0, stderr: "", usage: emptyUsage(),
 			messages: [{ role: "assistant", content: [{ type: "text", text: output }], stopReason: "stop" } as never],

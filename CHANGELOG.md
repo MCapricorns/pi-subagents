@@ -1,5 +1,40 @@
 # Changelog
 
+## 7.0.16
+
+- Calibrate tool guidelines, parameter descriptions, and `<subagents>` prompt
+  sections so main defaults to a single `subagent({ agent, task })` run and
+  reserves `subagent({ tasks })` for genuinely independent phases with disjoint
+  write scopes, while clearly surfacing automatic Git worktree isolation (and
+  `isolation: "shared" | "worktree"` overrides) for `worker` runs.
+- Fix false-positive `Parallel admission rejected` write-scope conflicts in
+  `src/lifecycle/lease-guard.ts` (`extractBriefTargets`):
+  - Parse multi-line Markdown sections, blank lines after headings, semicolons,
+    and bold/Chinese headers (such as `**Owned paths**:`, `**修改文件**：`,
+    `Out-of-scope:`, `Context:`, `Checks:`) accurately without leaking context,
+    checks, or out-of-scope items into write scopes.
+  - Require write verbs in fallback prose extraction, split compound read+write
+    clauses, tighten reference-phrase stripping (preserving `per-file`, `常见`,
+    `根据 ... 修改 ...`, `matching`), slice mid-sentence `write only` clauses
+    from the label onward, and stop claiming whole directories from casual prose.
+  - Point overlapping-batch conflict errors directly at merging related work
+    into a single `subagent({ agent: "worker", task })` run or declaring
+    disjoint `Owned paths:`.
+- Prevent `TypeError: tools.subagent_stop does not exist` inside `codemode`:
+  add direct-only `promptSnippet` / descriptions to `subagent_status`,
+  `subagent_message`, and `subagent_stop`, and block `codemode` scripts that
+  reference `tools.subagent*` with an explicit top-level call instruction.
+- Flatten fresh child sessions and transient prompt/activation files into the
+  fixed per-project `sessions/` and `tmp/` folders (no per-run random folder
+  spam) and hold an OS-level occupancy lock inside active temp directories while
+  runs are executing or settling so temp folders cannot be deleted mid-run.
+- Pin model, thinking level, and token/cost telemetry at a fixed position before
+  `running` on the widget's primary row so live activity updates on the detail
+  row never shift or hide telemetry.
+- Raise the inline completion result threshold from 40 lines / 8,000 characters
+  to 120 lines / 12,000 characters and tighten `researcher`/`worker` structured
+  handoff rules to stay concise without pasting raw diffs or code dumps.
+
 ## 7.0.15
 
 - Add a runtime lease guard (`src/lifecycle/lease-guard.ts`) that tracks active

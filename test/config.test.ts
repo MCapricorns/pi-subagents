@@ -19,7 +19,7 @@ describe("worker configuration", () => {
 	it("ships implementation and read-only research with independent default settings", () => {
 		assert.deepEqual(BUILTIN_AGENT_NAMES, ["researcher", "worker"]);
 		assert.deepEqual(DEFAULT_CONFIG, { version: 2, researcher: { thinking: "medium" }, worker: { thinking: "medium" } });
-		assert.equal(DEFAULT_MAX_RESULT_LINES, 40);
+		assert.equal(DEFAULT_MAX_RESULT_LINES, 120);
 		assert.equal(DEFAULT_IDLE_TIMEOUT_SEC, 1800);
 	});
 

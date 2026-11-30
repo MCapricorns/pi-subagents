@@ -18,8 +18,8 @@ import { readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
 import type { UsageStats } from "../execution/run-control.ts";
 import type { SubagentThread } from "./runtime.ts";
-import { ensureSafeSubagentsRoot, getResultOutput, getProjectRoot, getSubagentsRoot, type SingleResult } from "../execution/spawn.ts";
-import { isCanonicalAbsolute, isManagedSessionDir, isManagedWorktreeLayout, samePath } from "../isolation/managed-paths.ts";
+import { ensureSafeSubagentsRoot, getResultOutput, getProjectRoot, getSubagentsRoot, removeSessionArtifact, resolveSessionArtifactPath, type SingleResult } from "../execution/spawn.ts";
+import { isCanonicalAbsolute, isFlatSessionsContainer, isManagedSessionDir, isManagedWorktreeLayout, samePath } from "../isolation/managed-paths.ts";
 import { readRecoveryRecords, referencedRecoveryPaths, type RecoveryRecord } from "../isolation/recovery.ts";
 import {
 	currentBootId,
@@ -445,8 +445,9 @@ export async function discardRecordArtifacts(
 		}
 		return false;
 	};
-	if (record.sessionDir && !isProtected(record.sessionDir)) {
-		await rm(record.sessionDir, { recursive: true, force: true }).catch(() => undefined);
+	const sessionArtifact = resolveSessionArtifactPath(record.sessionDir, record.sessionId);
+	if (record.sessionDir && (!sessionArtifact || !isProtected(sessionArtifact))) {
+		try { removeSessionArtifact(record.sessionDir, record.sessionId); } catch { /* best-effort */ }
 	}
 	if (
 		record.worktree &&
@@ -497,17 +498,25 @@ export async function pruneThreadRecords(
 		surviving.push(...kept);
 	}
 	const claimed = new Set<string>(options.protectedPaths);
-	for (const path of referencedDurablePaths(surviving)) claimed.add(path);
+	for (const path of referencedDurablePaths(configPath, surviving)) claimed.add(path);
 	for (const record of expiredAll) await discardRecordArtifacts(record, claimed);
 	return surviving;
 }
 
 /** Paths a thread manifest still references; combined with recovery references by
  * startup retention before any durable directory is swept. */
-function referencedDurablePaths(records: readonly ThreadRecord[]): Set<string> {
+function referencedDurablePaths(configPath: string, records: readonly ThreadRecord[]): Set<string> {
 	const paths = new Set<string>();
 	for (const record of records) {
-		if (record.sessionDir) paths.add(record.sessionDir);
+		paths.add(getThreadsManifestPath(configPath, record.cwd));
+		if (record.sessionDir) {
+			if (isFlatSessionsContainer(record.sessionDir)) {
+				const artifact = resolveSessionArtifactPath(record.sessionDir, record.sessionId);
+				if (artifact) paths.add(artifact);
+			} else {
+				paths.add(record.sessionDir);
+			}
+		}
 		if (record.worktree) paths.add(record.worktree.tempDir);
 	}
 	return paths;
@@ -523,7 +532,7 @@ export async function readReferencedDurablePaths(
 	records?: readonly ThreadRecord[],
 	recoveryRecords?: readonly RecoveryRecord[],
 ): Promise<Set<string>> {
-	const referenced = referencedDurablePaths(records ?? await readThreadRecords(configPath));
+	const referenced = referencedDurablePaths(configPath, records ?? await readThreadRecords(configPath));
 	const resolvedRecovery = recoveryRecords ?? await readRecoveryRecords(configPath);
 	for (const path of await referencedRecoveryPaths(configPath, resolvedRecovery)) referenced.add(path);
 	return referenced;

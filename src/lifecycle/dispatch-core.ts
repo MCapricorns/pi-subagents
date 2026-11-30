@@ -94,7 +94,7 @@ export function createDispatchCore(runtime: SubagentRuntime): DispatchCore {
 					monitor.setUsage(runId, e.usage, e.model);
 					break;
 				case "session": {
-					runtime.retainSession({ sessionDir: e.sessionDir });
+					runtime.retainSession({ sessionDir: e.sessionDir, sessionId: e.sessionId });
 					const thread = runtime.threads.get(runId);
 					if (thread) {
 						thread.sessionId = e.sessionId;

@@ -101,21 +101,42 @@ function isInsideSubagentsRoot(runtime: Pick<SubagentRuntime, "configPath">, can
 }
 
 const NEGATIVE_CLAUSE_RE =
-	/(?:\b(?:out[- ]of[- ]scope|do not (?:touch|edit|modify|write|change|update|read|inspect)|don't (?:touch|edit|modify|write|change|update|read|inspect)|never (?:touch|edit|modify|write|change)|without (?:touching|editing|modifying|changing)|leave\b[^.!?\n]*\buntouched|excluding?|except)\b|范围外|不要(?:改|修改|动|编辑|写|读|碰)|勿(?:改|修改|动|编辑|写)|禁止修改|不包括|除了)/iu;
+	/(?:\b(?:out[- ]of[- ]scope|not in scope|do not (?:touch|edit|modify|write|change|update|read|inspect|break)|don't (?:touch|edit|modify|write|change|update|read|inspect|break)|must not (?:touch|edit|modify|write|change|update)|never (?:touch|edit|modify|write|change)|avoid (?:touching|editing|modifying|changing)|without (?:touching|editing|modifying|changing)|leave\b[^.!?\n]*\buntouched|keep\b[^.!?\n]*\bunchanged|excluding?|except)\b|范围外|非本任务范围|不要(?:改|修改|动|编辑|写|读|碰)|不(?:修改|改动)|别改|勿(?:改|修改|动|编辑|写)|禁止修改|不包括|除了)/iu;
 
-const EXPLICIT_WRITE_SCOPE_RE =
-	/(?:\b(?:owned paths?|write scope|write only|files? to (?:edit|modify|change|update|write)|write targets?)\b[:\s]|(?:修改文件|改动范围|可写路径)[:：\s])/iu;
+const EXPLICIT_WRITE_HEADER_RE =
+	/^(?:owned paths?|write scope|write only|write targets?|files? to (?:edit|modify|change|update|write|touch|create)|editable (?:files?|paths?)|target (?:files?|paths?)|modify only|edit only|修改文件|改动文件|改动范围|可写路径|可写文件|修改范围|编辑文件|负责文件|目标文件)(?:\s*\([^)]*\))?$/iu;
+
+const NEGATIVE_HEADER_RE =
+	/^(?:out[- ]of[- ]scope(?:\s+boundaries)?|non[- ]goals?|not in scope|do not (?:touch|edit|modify|write|change|update)|don't (?:touch|edit|modify|write|change|update)|never (?:touch|edit|modify|write|change)|untouched|exclud(?:ed|ing)|范围外|非本任务范围|不修改|不要修改|不要动|勿改|禁止修改|排除)(?:\s*\([^)]*\))?$/iu;
+
+const NON_WRITE_HEADER_RE =
+	/^(?:context|background|verified facts?|facts?|reference(?:s|\s+files?)?|read[- ]only(?:\s+(?:files?|paths?))?|existing\s+(?:code|implementation|behavior)|checks?|verification|test\s+commands?|commands?(?:\s+to\s+run)?|acceptance(?:\s+criteria)?|constraints?|notes?|evidence|sources?|callers?|背景|上下文|已知事实|已验证事实|参考|参考文件|只读|检查|验证|验收标准|约束|备注|调用方)(?:\s*\([^)]*\))?$/iu;
+
+const EXPLICIT_WRITE_INLINE_RE =
+	/(?:\b(?:owned paths?|write scope|write only|write targets?|files? to (?:edit|modify|change|update|write|touch|create)|modify only|edit only)\b(?:\*{1,2}|_{1,2})?[:\s]|(?:修改文件|改动文件|改动范围|可写路径|可写文件|修改范围|编辑文件|负责文件|目标文件)(?:\*{1,2}|_{1,2})?[:：\s])/iu;
 
 const REFERENCE_TAIL_RE =
-	/(?:\b(?:based on|following(?: the pattern in)?|pattern in|compare(?:d)? (?:with|against)|matching|see(?: also)?|refer(?:ence|ring)? to|read[- ]only)\b[^,;.!?\n]*|(?:参考|对照|参照|仅作参考|只读)[^，。；！？\n]*)/giu;
+	/(?:\b(?:based on|follow(?:ing)?(?: the pattern in)?|pattern in|compare(?:d)? (?:with|against)|matching\s+(?:the\s+)?(?:pattern|style|convention|behavior|format)\s+(?:in|of)|see(?: also)?|refer(?:ence|ring)? to|read[- ]only|according to)\b[^,;.!?\n]*|\bper\s+[`"'(\[]?[^\s,;.!?)\]`"']+(?!-)|\b(?:described|defined|declared|documented|specified|exported|shown|located)\s+(?:in|by|at)\s+[`"'(\[]?[^\s,;.!?)\]`"']+|\b(?:using|reusing|importing?)\b[^,;.!?\n]*?\bfrom\s+[`"'(\[]?[^\s,;.!?)\]`"']+|(?:详见|参见)[^，。；！？\n]*|(?:参考|对照|参照|仅作参考|只读|依据|根据|复用|定义在)[^，。；！？\n]*?(?=(?:修改|改|编辑|修复|更新|创建|实现|重构|新增|删除|重写|清理|调整|优化|补充|完善)|[，。；！？\n]|$))/giu;
 
-const PURE_READ_VERB_RE = /\b(?:read|inspect|check|verify|review|view|compare|follow|reference|see)\b|查看|检查|读取|参考|对照/iu;
-const WRITE_VERB_RE = /\b(?:edit|write|fix|modify|update|create|implement|refactor|add|remove|delete|patch|rewrite)\b|改|修改|编辑|修复|更新|创建|实现|重构|新增|删除|重写/iu;
+const WRITE_VERB_RE =
+	/\b(?:edit|write|fix|modify|update|create|implement|refactor|add|remove|delete|patch|rewrite|rename|move|replace|clean|wire|integrate|migrate|extract|inline|split|merge|format|document|adjust|change|tweak|polish|harden|simplify|deduplicate|stabilize|handle|support|expose|export|register|bind|extend|bump|sync|restore|rework|port|convert|upgrade)\b|改|修改|编辑|修复|更新|创建|实现|重构|新增|删除|重写|清理|重命名|移动|替换|接入|迁移|提取|合并|拆分|调整|优化|补充|完善|增加|去掉|移除|恢复|同步|升级|补测/iu;
+
+const SENTENCE_END_RE = /[。!?]+|\.(?=\s|$)/u;
+const SENTENCE_SPLIT_RE = /[;；。!?]+|\.(?=\s|$)/u;
+const FALLBACK_SUBCLAUSE_SPLIT_RE =
+	/[,，]|\b(?:and then|then|before|after)\b|\band\s+(?=(?:edit|write|fix|modify|update|create|implement|refactor|add|remove|delete|patch|rewrite|rename|move|replace|clean|read|inspect|check|verify|review|run)\b)|(?:然后|再|并|并且)/iu;
+const STRIP_LINE_PREFIX_RE = /^\s*(?:#{1,6}\s+|(?:[-*•]|\d+[.)])\s+)+/u;
+const BULLET_OR_INDENTED_RE = /^(?:\s*(?:[-*•]|\d+[.)])\s+|(?:\t| {2,})\S)/u;
+const PATH_LIST_CONNECTOR_RE = /^(?:and|&|or|、|和|以及)$/iu;
+const CODEMODE_SUBAGENT_TOOL_RE = /\btools\s*(?:\??\.\s*|\[\s*["'`])(subagent(?:_(?:status|message|stop))?)\b/u;
+
+type SectionKind = "explicit-write" | "negative" | "non-write";
 
 const URL_RE = /https?:\/\/\S+/giu;
-const SLASH_PATH_RE = /(?<![A-Za-z0-9_@.-])(?:\.{1,2}[\\/]|[A-Za-z]:[\\/]|[A-Za-z0-9_.-]+[\\/])[A-Za-z0-9_.*\\/-]+/gu;
-const BARE_FILE_RE =
-	/(?<![A-Za-z0-9_.\\/-])[A-Za-z0-9_-]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|json|md|txt|yml|yaml|toml|rs|go|py|css|scss|html|sh|ps1|sql|lock|c|cc|cpp|h|hpp|java|rb|php)(?![A-Za-z0-9_.(\\/-])/gu;
+const SLASH_PATH_RE = /(?<![A-Za-z0-9_@.-])(?:\.{1,2}[\\/]|[A-Za-z]:[\\/]|\/|[A-Za-z0-9_.-]+[\\/])[A-Za-z0-9_.*\\/-]+/gu;
+const BARE_FILE_EXTENSIONS = "ts|tsx|mts|cts|js|jsx|mjs|cjs|json|md|txt|yml|yaml|toml|rs|go|py|css|scss|html|sh|ps1|sql|lock|c|cc|cpp|h|hpp|java|rb|php";
+const BARE_FILE_RE = new RegExp(`(?<![A-Za-z0-9_.\\\\/-])[A-Za-z0-9_-]+\\.(?:${BARE_FILE_EXTENSIONS})(?![A-Za-z0-9_.(\\\\/-])`, "gu");
+const BARE_FILE_EXACT_RE = new RegExp(`^[A-Za-z0-9_-]+\\.(?:${BARE_FILE_EXTENSIONS})$`, "u");
 const BROAD_TOP_DIRS = new Set(["src", "test", "tests", "lib", "dist", "docs", "scripts", "packages"]);
 
 function cleanCandidateToken(raw: string): string {
@@ -137,9 +158,11 @@ function classifyPathToken(token: string, cwd: string): { path: string; kind: "f
 	const hasExtension = /\.[A-Za-z0-9]{1,10}$/u.test(lastSegment) && !lastSegment.startsWith(".");
 
 	if (hasSlash && !trailingSlash && !hasExtension) {
-		// Reject prose slash pairs such as TUI/RPC, read/write, 3/5 unless
-		// explicitly prefixed (`./foo`), nested (`a/b/c`), or existing on disk.
-		const explicitRel = /^(?:\.{1,2}[\\/]|[A-Za-z]:[\\/]|\/)/u.test(cleaned);
+		// Reject prose slash pairs such as TUI/RPC, read/write, 3/5 and single-segment
+		// slash commands/routes (/subagents-cleanup, /api) unless explicitly prefixed
+		// (`./foo`, `C:\foo`), nested (`a/b/c`, `/tmp/repo`), or existing on disk.
+		const explicitRel = /^(?:\.{1,2}[\\/]|[A-Za-z]:[\\/])/u.test(cleaned);
+		const leadingSlash = cleaned.startsWith("/");
 		const segmentCount = cleaned.split(/[\\/]/u).filter(Boolean).length;
 		const resolved = resolve(cwd, cleaned);
 		if (existsSync(resolved)) {
@@ -150,7 +173,8 @@ function classifyPathToken(token: string, cwd: string): { path: string; kind: "f
 				/* fall back to structural classification */
 			}
 		}
-		if (!explicitRel && segmentCount < 3) return undefined;
+		if (leadingSlash && segmentCount < 2) return undefined;
+		if (!explicitRel && !leadingSlash && segmentCount < 3) return undefined;
 	}
 
 	const resolved = resolve(cwd, cleaned);
@@ -184,6 +208,7 @@ function collectPathsFromSegment(
 	cwd: string,
 	out: ExtractedTargets,
 	explicitWriteScope: boolean,
+	allowDirs = true,
 ): void {
 	const sanitized = segment.replace(URL_RE, " ");
 	const tokens = new Set<string>();
@@ -194,53 +219,227 @@ function collectPathsFromSegment(
 		if (!classified) continue;
 		if (classified.kind === "file") {
 			out.files.add(classified.path);
-		} else if (isSpecificDirectory(classified.path, cwd, explicitWriteScope)) {
+		} else if (allowDirs && isSpecificDirectory(classified.path, cwd, explicitWriteScope)) {
 			out.dirs.add(classified.path);
 		}
 	}
 }
 
-/** Extract claimed file and specific directory targets from a subagent brief,
- * ignoring negative/out-of-scope clauses and (for write mode) reference tails. */
-export function extractBriefTargets(task: string, cwd: string, mode: "read" | "write"): ExtractedTargets {
-	const out = emptyTargets();
-	const rawClauses = task.split(/\r?\n|[;；。!?]+|\.(?=\s|$)/u);
-	const positiveClauses: string[] = [];
+function classifyHeaderLabel(rawLabel: string): SectionKind | undefined {
+	const cleaned = rawLabel.replace(/^[*_`\s]+|[*_`\s]+$/gu, "").trim();
+	if (!cleaned) return undefined;
+	const parts = cleaned.split(/\s*[/&]\s*/u).map((part) => part.trim()).filter(Boolean);
+	if (parts.length === 0) return undefined;
+	if (parts.every((part) => EXPLICIT_WRITE_HEADER_RE.test(part))) return "explicit-write";
+	if (parts.every((part) => NEGATIVE_HEADER_RE.test(part))) return "negative";
+	if (parts.every((part) => NON_WRITE_HEADER_RE.test(part))) return "non-write";
+	return undefined;
+}
 
-	for (const raw of rawClauses) {
-		const trimmed = raw.trim();
-		if (!trimmed) continue;
-		const negMatch = NEGATIVE_CLAUSE_RE.exec(trimmed);
-		const kept = negMatch ? trimmed.slice(0, negMatch.index).trim() : trimmed;
-		if (kept) positiveClauses.push(kept);
+function parseSectionHeader(rawLine: string): { kind: SectionKind; remainder: string } | undefined {
+	const isMarkdownHeading = /^\s*#{1,6}\s+/u.test(rawLine);
+	const stripped = rawLine.replace(STRIP_LINE_PREFIX_RE, "").trim();
+	if (!stripped) return undefined;
+	const colonMatch = /^(?:[*_`]{1,2})?([^:：\n]{1,60}?)(?:[*_`]{1,2})?\s*[:：](?:[*_`]{1,2})?\s*(.*)$/u.exec(stripped);
+	if (colonMatch) {
+		const kind = classifyHeaderLabel(colonMatch[1]!);
+		if (kind) return { kind, remainder: colonMatch[2] ?? "" };
 	}
+	if (isMarkdownHeading) {
+		const kind = classifyHeaderLabel(stripped);
+		if (kind) return { kind, remainder: "" };
+	}
+	return undefined;
+}
 
-	if (mode === "read") {
-		for (const clause of positiveClauses) {
-			collectPathsFromSegment(clause, cwd, out, false);
+function stripNegativeTail(text: string): string {
+	const negMatch = NEGATIVE_CLAUSE_RE.exec(text);
+	return (negMatch ? text.slice(0, negMatch.index) : text).trim();
+}
+
+function collectExplicitWriteSegment(segment: string, cwd: string, out: ExtractedTargets): void {
+	const kept = stripNegativeTail(segment);
+	if (!kept) return;
+	for (const sub of kept.split(/[,，]/u)) {
+		const withoutReference = sub.replace(REFERENCE_TAIL_RE, "").trim();
+		if (!withoutReference) continue;
+		collectPathsFromSegment(withoutReference, cwd, out, true, true);
+	}
+}
+
+function isPurePathListLine(trimmed: string, cwd: string): boolean {
+	const withoutUrls = trimmed.replace(URL_RE, " ");
+	const rawTokens = withoutUrls
+		.split(/[\s,，;；]+/u)
+		.map((token) => token.trim())
+		.filter(Boolean);
+	if (rawTokens.length === 0) return false;
+	let pathCount = 0;
+	for (const token of rawTokens) {
+		if (PATH_LIST_CONNECTOR_RE.test(token)) continue;
+		const cleaned = cleanCandidateToken(token);
+		if (!cleaned || (!/[\\/]/u.test(cleaned) && !BARE_FILE_EXACT_RE.test(cleaned))) return false;
+		if (!classifyPathToken(cleaned, cwd)) return false;
+		pathCount++;
+	}
+	return pathCount > 0;
+}
+
+function pruneBroadParentDirs(targets: ExtractedTargets): void {
+	for (const dir of [...targets.dirs]) {
+		let narrowed = false;
+		for (const file of targets.files) {
+			if (isSameOrInside(dir, file)) {
+				narrowed = true;
+				break;
+			}
 		}
-		return out;
+		if (!narrowed) {
+			for (const otherDir of targets.dirs) {
+				if (otherDir !== dir && isSameOrInside(dir, otherDir)) {
+					narrowed = true;
+					break;
+				}
+			}
+		}
+		if (narrowed) targets.dirs.delete(dir);
 	}
+}
 
-	const explicitClauses = positiveClauses.filter((clause) => EXPLICIT_WRITE_SCOPE_RE.test(clause));
-	const candidates = explicitClauses.length > 0 ? explicitClauses : positiveClauses;
+/** Extract claimed file and specific directory targets from a subagent brief,
+ * ignoring negative/out-of-scope sections and (for write mode) context/check
+ * sections, reference phrases, and non-write clauses. */
+export function extractBriefTargets(task: string, cwd: string, mode: "read" | "write"): ExtractedTargets {
+	const readOut = emptyTargets();
+	const explicitOut = emptyTargets();
+	const fallbackSentences: string[] = [];
 
-	for (const clause of candidates) {
-		const subclauses = clause.split(/[,，]/u);
-		for (const sub of subclauses) {
-			const withoutReference = sub.replace(REFERENCE_TAIL_RE, "").trim();
-			if (!withoutReference) continue;
-			if (
-				!EXPLICIT_WRITE_SCOPE_RE.test(clause)
-				&& PURE_READ_VERB_RE.test(withoutReference)
-				&& !WRITE_VERB_RE.test(withoutReference)
-			) {
+	const processSentence = (sentence: string): void => {
+		const inlineHeader = parseSectionHeader(sentence);
+		if (inlineHeader) {
+			if (inlineHeader.kind === "negative") return;
+			if (inlineHeader.kind === "non-write") {
+				if (mode === "read") {
+					const kept = stripNegativeTail(inlineHeader.remainder);
+					if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
+				}
+				return;
+			}
+			if (mode === "read") {
+				const kept = stripNegativeTail(inlineHeader.remainder);
+				if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
+			} else {
+				collectExplicitWriteSegment(inlineHeader.remainder, cwd, explicitOut);
+			}
+			return;
+		}
+		const kept = stripNegativeTail(sentence);
+		if (!kept) return;
+		if (mode === "read") {
+			collectPathsFromSegment(kept, cwd, readOut, false, true);
+			return;
+		}
+		const inlineMatch = EXPLICIT_WRITE_INLINE_RE.exec(kept);
+		if (inlineMatch) {
+			collectExplicitWriteSegment(kept.slice(inlineMatch.index), cwd, explicitOut);
+			return;
+		}
+		fallbackSentences.push(kept);
+	};
+
+	let activeSection: { kind: SectionKind; strictBulletsOnly: boolean; hasItems: boolean } | undefined;
+	for (const rawLine of task.split(/\r?\n/u)) {
+		const trimmed = rawLine.trim();
+		if (!trimmed) {
+			if (activeSection?.hasItems) activeSection = undefined;
+			continue;
+		}
+		const header = parseSectionHeader(rawLine);
+		if (header) {
+			const rem = header.remainder.trim();
+			if (!rem) {
+				activeSection = { kind: header.kind, strictBulletsOnly: false, hasItems: false };
 				continue;
 			}
-			collectPathsFromSegment(withoutReference, cwd, out, EXPLICIT_WRITE_SCOPE_RE.test(clause));
+			const sentences = rem.split(SENTENCE_END_RE).map((part) => part.trim()).filter(Boolean);
+			const first = sentences[0] ?? "";
+			const semicolonParts = first.split(/[;；]+/u).map((part) => part.trim()).filter(Boolean);
+			let delegatedSemicolon = false;
+			for (let idx = 0; idx < semicolonParts.length; idx++) {
+				const part = semicolonParts[idx]!;
+				if (idx > 0 && (parseSectionHeader(part) || NEGATIVE_CLAUSE_RE.exec(part)?.index === 0)) {
+					delegatedSemicolon = true;
+					processSentence(part);
+					continue;
+				}
+				if (delegatedSemicolon) {
+					processSentence(part);
+					continue;
+				}
+				if (header.kind === "explicit-write") {
+					if (mode === "read") {
+						const kept = stripNegativeTail(part);
+						if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
+					} else {
+						collectExplicitWriteSegment(part, cwd, explicitOut);
+					}
+				} else if (header.kind === "non-write" && mode === "read") {
+					const kept = stripNegativeTail(part);
+					if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
+				}
+			}
+			for (const extra of sentences.slice(1)) processSentence(extra);
+			activeSection = sentences.length <= 1 && !delegatedSemicolon
+				? { kind: header.kind, strictBulletsOnly: true, hasItems: true }
+				: undefined;
+			continue;
+		}
+
+		if (activeSection) {
+			const continues = BULLET_OR_INDENTED_RE.test(rawLine)
+				|| (!activeSection.strictBulletsOnly && isPurePathListLine(trimmed, cwd));
+			if (!continues) activeSection = undefined;
+		}
+
+		if (activeSection) {
+			activeSection.hasItems = true;
+			if (activeSection.kind === "negative") continue;
+			if (activeSection.kind === "non-write") {
+				if (mode === "write") continue;
+				const kept = stripNegativeTail(trimmed);
+				if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
+				continue;
+			}
+			if (mode === "read") {
+				const kept = stripNegativeTail(trimmed);
+				if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
+			} else {
+				collectExplicitWriteSegment(trimmed, cwd, explicitOut);
+			}
+			continue;
+		}
+
+		for (const sentence of trimmed.split(SENTENCE_SPLIT_RE)) {
+			const clean = sentence.trim();
+			if (clean) processSentence(clean);
 		}
 	}
-	return out;
+
+	if (mode === "read") return readOut;
+	if (explicitOut.files.size > 0 || explicitOut.dirs.size > 0) {
+		pruneBroadParentDirs(explicitOut);
+		return explicitOut;
+	}
+
+	const fallbackOut = emptyTargets();
+	for (const sentence of fallbackSentences) {
+		for (const sub of sentence.split(FALLBACK_SUBCLAUSE_SPLIT_RE)) {
+			const withoutReference = sub.replace(REFERENCE_TAIL_RE, "").trim();
+			if (!withoutReference || !WRITE_VERB_RE.test(withoutReference)) continue;
+			collectPathsFromSegment(withoutReference, cwd, fallbackOut, false, false);
+		}
+	}
+	return fallbackOut;
 }
 
 function resolveChildArgPath(
@@ -433,7 +632,7 @@ export function findBatchWriteScopeConflict(
 			const overlap = targetSetOverlaps(left.targets, right.targets);
 			if (overlap) {
 				const label = displayRelativePath(overlap, left.cwd);
-				return `overlapping write scope on ${label} between tasks[${left.index}] and tasks[${right.index}]; merge them into one worker brief or assign disjoint paths.`;
+				return `overlapping write scope on ${label} between tasks[${left.index}] and tasks[${right.index}]; merge related work into a single subagent({ agent: "worker", task }) run, or declare strictly disjoint Owned paths: for each worker.`;
 			}
 		}
 	}
@@ -649,6 +848,19 @@ export function evaluateMainToolCall(
 ): ToolCallEventResult | undefined {
 	if (!runtime.sessionActive) return undefined;
 	const state = getState(runtime);
+
+	if (event.toolName === "codemode") {
+		const code = typeof event.input.code === "string" ? event.input.code : "";
+		const match = CODEMODE_SUBAGENT_TOOL_RE.exec(code);
+		if (match) {
+			const matchedTool = match[1]!;
+			return {
+				block: true,
+				reason: `${matchedTool} is a direct model-only tool and does not exist on tools.* inside codemode. Call ${matchedTool} directly as a top-level tool call instead of calling it from a codemode script.`,
+			};
+		}
+		return undefined;
+	}
 
 	if (event.toolName === "subagent") {
 		return evaluateSubagentCall(state, event, cwd);

@@ -91,6 +91,12 @@ async function hasCanonicalProjectRoot(configPath: string, cwd: string, projectR
 	return isOptionalPlainDirectChild(subagentsRoot, projectRoot, "directory");
 }
 
+/** True when `sessionDir` is the fixed per-project `sessions/` container rather
+ * than a dedicated per-run `pi-subagent-session-*` subdirectory. */
+export function isFlatSessionsContainer(sessionDir: string): boolean {
+	return basename(resolve(sessionDir)).toLowerCase() === "sessions";
+}
+
 export async function isManagedSessionDir(
 	configPath: string,
 	cwd: string,
@@ -100,6 +106,7 @@ export async function isManagedSessionDir(
 	if (!await hasCanonicalProjectRoot(configPath, cwd, projectRoot)) return false;
 	const sessionsRoot = join(projectRoot, "sessions");
 	if (!await isManagedContainer(projectRoot, sessionsRoot, "sessions")) return false;
+	if (isCanonicalAbsolute(sessionDir) && samePath(sessionDir, sessionsRoot)) return true;
 	return isManagedDirectory(sessionsRoot, sessionDir, SESSION_DIR_NAME);
 }
 
