@@ -41,3 +41,20 @@ process.exitCode = readFileSync("source.txt", "utf8") === "clean" ? 0 : 7;
 	assert.equal(git("show", ":source.txt"), "clean");
 	assert.equal(await readFile(source, "utf8"), "unused");
 });
+
+it("installs .githooks even when cwd drive letter differs in case and .git/hooks contains OS metadata", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "pi-subagents-hooks-test-"));
+	t.after(async () => { await rm(root, { recursive: true, force: true }); });
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+	const installer = fileURLToPath(new URL("../scripts/install-git-hooks.mjs", import.meta.url));
+	git("init", "-q");
+	await mkdir(join(root, ".githooks"), { recursive: true });
+	await writeFile(join(root, ".githooks", "pre-commit"), "#!/bin/sh\nexit 0\n");
+	await mkdir(join(root, ".git", "hooks"), { recursive: true });
+	await writeFile(join(root, ".git", "hooks", ".DS_Store"), "junk");
+	await writeFile(join(root, ".git", "hooks", "Thumbs.db"), "junk");
+	const cwd = process.platform === "win32" && /^[A-Z]:/u.test(root) ? root[0]!.toLowerCase() + root.slice(1) : root;
+	const result = spawnSync(process.execPath, [installer], { cwd, encoding: "utf8" });
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(git("config", "--get", "core.hooksPath"), ".githooks");
+});

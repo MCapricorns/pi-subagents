@@ -113,6 +113,23 @@ describe("storage cleanup", () => {
 			assert.equal(existsSync(transcript), true);
 		});
 	});
+
+	it("reclaims expired settled sessions of the current process when given runtime", async () => {
+		await fixture(async (configPath, cwd) => {
+			const projectRoot = getProjectRoot(configPath, cwd);
+			const session = join(projectRoot, "sessions", "pi-subagent-session-current-expired");
+			await mkdir(session, { recursive: true });
+			await writeFile(join(session, "owner.json"), JSON.stringify({ pid: process.pid, createdAt: 1 }));
+			await writeFile(join(session, "transcript.jsonl"), "x".repeat(2_048));
+			const old = new Date(Date.now() - 45 * 60_000);
+			for (const path of [join(session, "owner.json"), join(session, "transcript.jsonl"), session]) utimesSync(path, old, old);
+
+			const result = await runStorageCleanup(configPath, { runtime: { threads: new Map() } });
+			assert.equal(existsSync(session), false);
+			assert.equal(existsSync(projectRoot), false, "empty project root is removed after its last container empties");
+			assert.ok(result.freedBytes >= 2_048);
+		});
+	});
 });
 describe("automatic cleanup", () => {
 	function thread(id: number, state: SubagentThread["state"], sessionDir: string): SubagentThread {

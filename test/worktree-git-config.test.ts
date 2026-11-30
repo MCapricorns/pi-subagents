@@ -10,6 +10,8 @@ import { runCommand, type CommandRunner } from "../src/isolation/git-command.ts"
 import {
 	createWorktreeIsolation,
 	removeWorktreeGroup,
+	restoreWorktreeIsolation,
+	worktreeSnapshot,
 	type WorktreeIsolation,
 } from "../src/isolation/worktree.ts";
 
@@ -194,6 +196,59 @@ describe("worktree Git config, symlink ignore, longpaths, and prune handling", (
 				runner,
 			);
 			assert.equal(directError, undefined);
+		});
+	});
+
+	it("integrates despite diff.suppressBlankEmpty, diff.context=0, missing diff.orderFile, and leaked GIT_* env", async () => {
+		await withRepo(async (repository, tempBaseDir, track) => {
+			await writeFile(join(repository, "tracked.txt"), "line 1\n\nline 3\n");
+			await git(repository, "add", "tracked.txt");
+			await git(repository, "commit", "-m", "Add blank line");
+			await git(repository, "config", "diff.suppressBlankEmpty", "true");
+			await git(repository, "config", "diff.context", "0");
+			await git(repository, "config", "diff.orderFile", "no-such-orderfile.txt");
+
+			const prevDiffOpts = process.env.GIT_DIFF_OPTS;
+			const prevGitDir = process.env.GIT_DIR;
+			process.env.GIT_DIFF_OPTS = "-u0";
+			process.env.GIT_DIR = join(repository, "nonexistent.git");
+			try {
+				const worktree = track(await createWorktreeIsolation(repository, { tempBaseDir }));
+				await writeFile(join(worktree.cwd, "tracked.txt"), "line 1\n\nline 3 updated\n");
+				const result = await worktree.finalize();
+				assert.deepEqual(result, { status: "integrated", integrated: true, hadChanges: true });
+				assert.equal(await readFile(join(repository, "tracked.txt"), "utf8"), "line 1\n\nline 3 updated\n");
+			} finally {
+				if (prevDiffOpts === undefined) delete process.env.GIT_DIFF_OPTS;
+				else process.env.GIT_DIFF_OPTS = prevDiffOpts;
+				if (prevGitDir === undefined) delete process.env.GIT_DIR;
+				else process.env.GIT_DIR = prevGitDir;
+			}
+		});
+	});
+
+	it("retries finalization on a restored retained worktree without EEXIST or double-apply", async () => {
+		await withRepo(async (repository, tempBaseDir, track) => {
+			let failCheckpoint = true;
+			const checkpointRunner: CommandRunner = (command, args, options) => {
+				if (failCheckpoint && args.includes("pi-subagents isolated checkpoint")) {
+					throw new Error("transient checkpoint failure");
+				}
+				return runCommand(command, args, options);
+			};
+			const first = track(await createWorktreeIsolation(repository, { tempBaseDir, runner: checkpointRunner }));
+			await writeFile(join(first.cwd, "tracked.txt"), "restored edit\n");
+			const retained = await first.finalize();
+			assert.equal(retained.status, "retained");
+			assert.equal(existsSync(first.patchPath), true);
+
+			failCheckpoint = false;
+			const restored = await restoreWorktreeIsolation(worktreeSnapshot(first)!);
+			assert.ok(restored);
+			const retried = await restored.finalize();
+			assert.deepEqual(retried, { status: "integrated", integrated: true, hadChanges: true });
+			assert.equal(await readFile(join(repository, "tracked.txt"), "utf8"), "restored edit\n");
+			assert.equal(existsSync(first.tempDir), false);
 		});
 	});
 });

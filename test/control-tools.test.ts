@@ -462,6 +462,12 @@ describe("subagent_message", () => {
 				assert.match(resultText(response), /subagent_status.*unfinished work in main/u);
 				assert.doesNotMatch(resultText(response), /wait/u);
 			}
+			const settling = makeThread(70, "running");
+			settling.lifecycleOperation = "settle";
+			runtime.threads.set(70, settling);
+			const settlingResponse = await execute(tools.get("subagent_message")!, { id: 70, message: "Continue" });
+			assert.equal(settlingResponse.isError, true);
+			assert.match(resultText(settlingResponse), /Run #70 is settling;/u);
 		} finally { await shutdown(runtime); }
 	});
 

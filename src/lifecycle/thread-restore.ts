@@ -79,7 +79,7 @@ function createRestoredThread(
  * child are left alone; missing session files do not discard isolated
  * edits. Settled records are removed with their managed artifacts. */
 export async function restoreDurableThreads(runtime: SubagentRuntime, cwd: string): Promise<number[]> {
-	const records = await readThreadRecords(runtime.configPath);
+	const records = await readThreadRecords(runtime.configPath, { tolerateCorrupt: true });
 	const restoredIds: number[] = [];
 	const projectRoot = getProjectRoot(runtime.configPath, cwd);
 	const localRecords = records.filter((record) =>
@@ -143,11 +143,14 @@ export async function restoreDurableThreads(runtime: SubagentRuntime, cwd: strin
 				agent: record.agentName,
 				task: record.task,
 				status: "failed",
+				activity: reason,
 				elapsedMs: record.elapsedMs,
 				isolation: "worktree",
 				integrationStatus: "retained",
 			});
+			// Deliver on the user's next turn without firing an unsolicited LLM call during session_start.
 			runtime.claimRunDelivery(record.runId, "background");
+			runtime.deferRunDelivery(record.runId);
 			runtime.publishRunCompletion(record.runId, {
 				agent: record.agentName,
 				block: `### Subagent restoration failed: #${record.runId} ${record.agentName}\n\n${reason}`,

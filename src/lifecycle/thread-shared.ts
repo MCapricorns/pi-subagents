@@ -6,18 +6,45 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "../delegation/agents.ts";
 import { BUILTIN_AGENT_NAMES, type AgentName, type SubagentsConfig, type ThinkingLevel } from "../configuration/config.ts";
 import { removeThreadRecord, threadRecordFromThread, upsertThreadRecord } from "./durable.ts";
-import {
-	availableModelsInScope,
-	currentModelRef,
-	findModelByRef,
-	modelRef,
-	resolveAgentModelRoute,
-	resolveThinkingLevel,
-} from "../configuration/models.ts";
+import { resolveRoleModel } from "../configuration/models.ts";
+import { monitor } from "../presentation/monitor.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
 import { getProjectRoot, type SingleResult } from "../execution/spawn.ts";
 import type { IsolationMode, WorktreeIsolation } from "../isolation/worktree.ts";
+
+/** True while a thread has an active execution, stop, or settlement operation. */
+export function isActiveThread(
+	thread: Pick<SubagentThread, "state" | "lifecycleOperation">,
+): boolean {
+	return thread.lifecycleOperation !== undefined
+		|| thread.state === "queued"
+		|| thread.state === "running"
+		|| thread.state === "interrupting";
+}
+
+/** User- and model-facing lifecycle state shared by status and message controls. */
+export function statusDisplayState(
+	thread: Pick<SubagentThread, "state" | "lifecycleOperation" | "retired">,
+): string {
+	if (thread.lifecycleOperation === "stop") return "interrupting";
+	if (thread.retired) return "stopped";
+	if (thread.lifecycleOperation === "settle") return "settling";
+	return thread.state === "parked" ? "interrupted" : thread.state;
+}
+
+/** Best-effort UI toast; terminal/UI errors must never corrupt run settlement. */
+export function safeNotify(
+	ui: { notify(message: string, kind: "info" | "warning" | "error"): void } | undefined,
+	message: string,
+	kind: "info" | "warning" | "error",
+): void {
+	try {
+		ui?.notify(message, kind);
+	} catch {
+		/* UI notification failures must not interrupt background lifecycle transitions */
+	}
+}
 
 /** True while a logical thread holds one of the live concurrency slots.
  * Settling runs (child finished, only Git integration remains), stopped runs,
@@ -79,21 +106,25 @@ export function persistThreadCheckpoint(
 	thread: SubagentThread,
 	state: "parked" | "completed" | "failed",
 ): void {
-	if (state !== "parked" && thread.sessionDir) {
-		// Transcript appends do not touch the directory. Start the follow-up
-		// retention window at settlement, including slow isolation finalization.
-		try {
-			const now = new Date();
-			utimesSync(thread.sessionDir, now, now);
-		} catch {
-			/* A missing or locked session must not prevent settlement. */
+	if (state !== "parked") {
+		if (thread.sessionDir) {
+			// Transcript appends do not touch the directory. Start the follow-up
+			// retention window at settlement, including slow isolation finalization.
+			try {
+				const now = new Date();
+				utimesSync(thread.sessionDir, now, now);
+			} catch {
+				/* A missing or locked session must not prevent settlement. */
+			}
 		}
+		if (thread.durableId) {
+			void removeThreadRecord(runtime.configPath, thread.durableId, thread.cwd).catch(() => undefined);
+		}
+		return;
 	}
-	const record = threadRecordFromThread(thread, state);
-	const write = state === "parked"
-		? upsertThreadRecord(runtime.configPath, record)
-		: removeThreadRecord(runtime.configPath, record.durableId, thread.cwd);
-	void write.catch(() => undefined);
+	thread.elapsedMs = monitor.getElapsedMs(thread.id) ?? thread.elapsedMs;
+	const record = threadRecordFromThread(thread, "parked");
+	void upsertThreadRecord(runtime.configPath, record).catch(() => undefined);
 }
 
 /** Briefs name paths in the caller's checkout. Naming both roots lets an
@@ -152,20 +183,11 @@ export function resolveDispatchModelRoute(
 	ctx: ExtensionContext,
 ): DispatchModelRoute {
 	if (!(BUILTIN_AGENT_NAMES as readonly string[]).includes(agent.name)) throw new Error(`Unknown subagent role: ${agent.name}`);
-	const settings = config[agent.name as AgentName];
-	const availableModels = availableModelsInScope(ctx);
-	const mainRef = currentModelRef(ctx);
-	const route = resolveAgentModelRoute({
-		selectedRef: settings.model,
-		mainRef,
-		availableRefs: availableModels.map(modelRef),
-	});
-	const model = route.primaryRef === mainRef && ctx.model
-		? ctx.model : findModelByRef(availableModels, route.primaryRef);
+	const resolved = resolveRoleModel(config, agent.name as AgentName, ctx);
 	return {
-		agent: { ...agent, model: route.primaryRef },
-		thinkingLevel: resolveThinkingLevel(model, settings.thinking),
-		...(route.unavailableSelectedRef ? { error: `${agent.name} model ${route.unavailableSelectedRef} is unavailable in this session. Dispatch paused; restore availability or choose another model with /subagents-setup. No main-model worker was started.` } : {}),
+		agent: { ...agent, model: resolved.ref },
+		thinkingLevel: resolved.thinkingLevel,
+		...(resolved.unavailableSelectedRef ? { error: `${agent.name} model ${resolved.unavailableSelectedRef} is unavailable in this session. Dispatch paused; restore availability or choose another model with /subagents-setup. No main-model ${agent.name} was started.` } : {}),
 	};
 }
 

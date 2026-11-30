@@ -5,6 +5,7 @@
 
 import { readFileSync } from "node:fs";
 import { stripVTControlCharacters } from "node:util";
+import { errorMessage } from "../configuration/config.ts";
 import type { AgentConfig } from "../delegation/agents.ts";
 import { formatUsageCompact, runLabel, shrinkRunLabel } from "./monitor.ts";
 import { emptyUsage } from "../execution/run-control.ts";
@@ -47,13 +48,13 @@ export function failedStartResult(agentName: string, task: string, errorMessage:
 /** Failed result for a background task that crashed with an exception (spawn
  * infra, delivery API, ...) instead of returning a normal result. */
 export function dispatchFailedResult(agent: AgentConfig, task: string, error: unknown, thinking?: string): SingleResult {
-	const errorMessage = error instanceof Error ? error.message : String(error);
+	const message = errorMessage(error);
 	return {
 		...queuedResult(agent, task, thinking),
 		exitCode: 1,
-		stderr: errorMessage,
+		stderr: message,
 		stopReason: "error",
-		errorMessage,
+		errorMessage: message,
 		dispatchFailed: true,
 	};
 }
@@ -182,12 +183,11 @@ export function formatCompletionBlock(
 					artifact = writeResultArtifact(output, result.agent, options.resultRoot);
 					result.resultFile = artifact;
 				} catch (error) {
-					saveFailure = error instanceof Error ? error.message : String(error);
+					saveFailure = errorMessage(error);
 				}
 			}
 		}
 		if (artifact) {
-			if (options.resultRoot) result.resultFile = artifact;
 			lines.push(
 				"",
 				`⚠ The child's answer (${overflow}) is not inlined here, so it is delivered exactly once. Read the complete result file \`${artifact}\`; it holds the full, untruncated output.`,

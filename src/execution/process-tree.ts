@@ -5,12 +5,20 @@ import { spawn, type ChildProcess } from "node:child_process";
 /** Terminate a spawned child and every process in its tree. Windows uses
  * `taskkill /t`, falling back to a direct kill when taskkill is unavailable or
  * fails. POSIX children spawned as process-group leaders are signalled through
- * the negative pid so non-detached descendants receive the signal too. */
+ * the negative pid so non-detached descendants receive the signal too, falling
+ * back to the child pid if the process left its group. */
 export function terminateProcessTree(proc: ChildProcess, force: boolean, processGroup = false): void {
+	// Never signal or taskkill an already-exited pid (the OS may have reused it).
+	if (proc.exitCode != null || proc.signalCode != null) return;
+	const signal = force ? "SIGKILL" : "SIGTERM";
+
 	if (process.platform === "win32" && proc.pid !== undefined) {
+		let fellBack = false;
 		const fallback = (): void => {
+			if (fellBack || proc.exitCode != null || proc.signalCode != null) return;
+			fellBack = true;
 			try {
-				proc.kill(force ? "SIGKILL" : "SIGTERM");
+				proc.kill(signal);
 			} catch {
 				/* process may already be gone */
 			}
@@ -30,12 +38,16 @@ export function terminateProcessTree(proc: ChildProcess, force: boolean, process
 		return;
 	}
 
-	try {
-		if (processGroup && proc.pid !== undefined) {
-			process.kill(-proc.pid, force ? "SIGKILL" : "SIGTERM");
-		} else {
-			proc.kill(force ? "SIGKILL" : "SIGTERM");
+	if (processGroup && proc.pid !== undefined) {
+		try {
+			process.kill(-proc.pid, signal);
+			return;
+		} catch {
+			/* fall back to signalling the child directly if it detached from its process group */
 		}
+	}
+	try {
+		proc.kill(signal);
 	} catch {
 		/* process may already be gone */
 	}

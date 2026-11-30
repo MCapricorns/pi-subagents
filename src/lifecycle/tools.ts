@@ -3,24 +3,31 @@
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { DEFAULT_MAX_RESULT_LINES, loadConfig } from "../configuration/config.ts";
+import { DEFAULT_MAX_RESULT_LINES, errorMessage, loadConfig } from "../configuration/config.ts";
+import { stringEnum } from "../configuration/schema.ts";
 import { loadBuiltinAgents } from "../delegation/agents.ts";
 import { duplicatePhaseConflict, formatDispatchSlots } from "../delegation/prompt.ts";
-import { findSessionFile, getProjectRoot, getResultOutput, isFailedResult, sessionExists } from "../execution/spawn.ts";
+import { findSessionFile, getProjectRoot, getResultError, getResultOutput, isFailedResult, sessionExists } from "../execution/spawn.ts";
 import { writeTempOwnerMarker } from "../isolation/temp-hygiene.ts";
 import type { DispatchCore } from "./dispatch-core.ts";
-import { awaitRunResults, WaitSchema } from "./await-results.ts";
-import { cancelActiveWork, isSettlingThread } from "./cancellation.ts";
+import { awaitRunResultsAndFinalize, WaitSchema } from "./await-results.ts";
+import { isSettlingThread } from "./cancellation.ts";
 import { stopThreads } from "./stop.ts";
 import { formatCompletionBlock, formatExpandedBrief } from "../presentation/format.ts";
 import { emptyUsage } from "../execution/run-control.ts";
 import { formatDuration, formatTaskSummary, monitor } from "../presentation/monitor.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
-import { concurrencyAdmissionConflict, dispatchCapacity, projectResultsRoot } from "./thread-shared.ts";
-import { getResultError } from "../execution/spawn.ts";
+import {
+	concurrencyAdmissionConflict,
+	dispatchCapacity,
+	isActiveThread,
+	projectResultsRoot,
+	statusDisplayState,
+} from "./thread-shared.ts";
 
 function renderFirstLine(result: { content?: unknown }, label: string, theme: Theme): Text {
 	const parts = (result.content ?? []) as Array<{ type: string; text?: string }>;
@@ -29,7 +36,13 @@ function renderFirstLine(result: { content?: unknown }, label: string, theme: Th
 		.join(" ")
 		.trim();
 	const firstLine = text.split("\n").find((line) => line.trim()) ?? "(no output)";
-	return new Text(`${theme.fg("toolTitle", theme.bold(label))}${theme.fg("dim", firstLine.slice(0, 60))}`, 0, 0);
+	return new Text(`${theme.fg("toolTitle", theme.bold(label))}${theme.fg("dim", formatTaskSummary(firstLine, 60, false))}`, 0, 0);
+}
+
+function renderExpandedText(result: { content?: unknown }): Text {
+	const parts = (result.content ?? []) as Array<{ type: string; text?: string }>;
+	const text = stripVTControlCharacters(parts.map((part) => (part.type === "text" && typeof part.text === "string" ? part.text : "")).join("\n"));
+	return new Text(text, 0, 0);
 }
 
 /** Brief for a summary follow-up: what the run was asked, what it delivered,
@@ -87,10 +100,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			const runs = threads.map((thread) => {
 				const live = monitor.findRun(thread.id);
 				const result = runtime.settledRuns.get(thread.id) ?? thread.lastResult;
-				const state = thread.lifecycleOperation === "stop" ? "interrupting"
-					: thread.retired ? "stopped"
-					: thread.lifecycleOperation === "settle" ? "settling"
-					: thread.state === "parked" ? "interrupted" : thread.state;
+				const state = statusDisplayState(thread);
 				return {
 					id: thread.id,
 					agent: thread.agentName,
@@ -160,7 +170,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			return new Text(`${theme.fg("toolTitle", theme.bold("subagent_status "))}${theme.fg("accent", args.id === undefined ? "all" : `#${args.id}`)}`, 0, 0);
 		},
 		renderResult(result, options, theme) {
-			if (options.expanded) return new Text(result.content.map((part) => part.type === "text" ? part.text : "").join("\n"), 0, 0);
+			if (options.expanded) return renderExpandedText(result);
 			return renderFirstLine(result, "subagent_status ", theme);
 		},
 	});
@@ -174,7 +184,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 		parameters: Type.Object({
 			id: Type.Integer({ minimum: 1, description: "Exact run id in this parent session." }),
 			message: Type.String({ minLength: 1, pattern: "\\S", description: "Additional instruction or follow-up question." }),
-			context: Type.Optional(Type.String({ enum: ["auto", "session", "summary"], description: "Completed-run history. auto (default): continue a copy of the retained session when available, otherwise start from a bounded summary and report the fallback. session: require the full history, reusing the provider cache key; fails when unavailable. summary: start fresh with only the earlier objective, result, and touched files." })),
+			context: Type.Optional(stringEnum(["auto", "session", "summary"] as const, { description: "Completed-run history. auto (default): continue a copy of the retained session when available, otherwise start from a bounded summary and report the fallback. session: require the full history, reusing the provider cache key; fails when unavailable. summary: start fresh with only the earlier objective, result, and touched files." })),
 			wait: WaitSchema,
 		}),
 		async execute(_toolCallId, params, _signal, onUpdate, ctx) {
@@ -195,10 +205,10 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 						content: [{ type: "text" as const, text: `${status}${receipt.requestId ? `\nChild RPC acknowledgement: ${receipt.requestId}` : ""}` }],
 						details: { id: thread.id, steering: thread.lastSteering },
 					};
-				} catch (error) { return fail(`Steering to #${thread.id} was not confirmed: ${error instanceof Error ? error.message : String(error)}`); }
+				} catch (error) { return fail(`Steering to #${thread.id} was not confirmed: ${errorMessage(error)}`); }
 			}
 			if (thread.state !== "completed" || thread.lifecycleOperation) {
-				const state = thread.state === "parked" ? "interrupted" : thread.state;
+				const state = statusDisplayState(thread);
 				const terminal = !thread.lifecycleOperation && ["parked", "failed", "stopped"].includes(thread.state);
 				return fail(`Run #${thread.id} is ${state}; ${terminal
 					? "this run cannot be continued with subagent_message. Inspect retained results with subagent_status, then dispatch a corrected brief with subagent or finish the unfinished work in main."
@@ -256,10 +266,8 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				const receipt = `Follow-up #${result.runId} from #${thread.id} with ${contextNote}${fallbackReason ? ` (${fallbackReason})` : ""}`;
 				const details = { id: result.runId, sourceId: thread.id, context: selectedContext, ...(fallbackReason ? { fallbackReason } : {}) };
 				if (wait) {
-					const blocks = await awaitRunResults(runtime, [result.runId], _signal, DEFAULT_MAX_RESULT_LINES, thread.cwd, onUpdate
+					const blocks = await awaitRunResultsAndFinalize(runtime, [result.runId], _signal, DEFAULT_MAX_RESULT_LINES, thread.cwd, ctx, onUpdate
 						? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined);
-					if (_signal?.aborted) await cancelActiveWork(runtime, "Parent run was cancelled.", { context: ctx });
-					else runtime.completeAwaitDelivery([result.runId]);
 					const settled = runtime.settledRuns.get(result.runId);
 					return {
 						content: [{ type: "text" as const, text: `${receipt}\n\n${blocks}` }], details,
@@ -272,7 +280,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				};
 			} catch (error) {
 				if (copyDir) await rm(copyDir, { recursive: true, force: true }).catch(() => undefined);
-				return fail(`Could not continue #${thread.id}: ${error instanceof Error ? error.message : String(error)}`);
+				return fail(`Could not continue #${thread.id}: ${errorMessage(error)}`);
 			}
 		},
 		renderCall(args, theme, { expanded }) {
@@ -282,7 +290,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			return new TruncatedText(heading + " " + theme.fg("dim", formatTaskSummary(message, 80, false)));
 		},
 		renderResult(result, options, theme) {
-			if (options.expanded) return new Text(result.content.map((part) => part.type === "text" ? part.text : "").join("\n"), 0, 0);
+			if (options.expanded) return renderExpandedText(result);
 			return renderFirstLine(result, "subagent_message ", theme);
 		},
 	});
@@ -326,7 +334,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				? [...new Set([
 					...runtime.runControllers.keys(),
 					...[...runtime.threads.values()]
-						.filter((thread) => thread.lifecycleOperation !== undefined || ["queued", "running", "interrupting"].includes(thread.state))
+						.filter(isActiveThread)
 						.map((thread) => thread.id),
 				])].filter((id) => {
 					// A settling run's child is already done, so stop-all leaves its
@@ -370,8 +378,13 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 		},
 
 		renderCall(args, theme) {
+			const target = args.all === true
+				? "all"
+				: typeof args.id === "string" && args.id.trim()
+					? `#${stripVTControlCharacters(args.id).trim().replace(/^#/u, "")}`
+					: "?";
 			return new Text(
-				`${theme.fg("toolTitle", theme.bold("subagent_stop "))}${theme.fg("accent", args.all === true ? "all" : args.id ? `#${args.id}` : "?")}`,
+				`${theme.fg("toolTitle", theme.bold("subagent_stop "))}${theme.fg("accent", target)}`,
 				0,
 				0,
 			);

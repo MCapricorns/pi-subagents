@@ -13,22 +13,24 @@ import {
 	type Model,
 } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_THINKING_LEVEL, type ThinkingLevel } from "./config.ts";
+import { DEFAULT_THINKING_LEVEL, type AgentName, type SubagentsConfig, type ThinkingLevel } from "./config.ts";
 
 export type ModelContext = Pick<ExtensionContext, "model" | "modelRegistry" | "scopedModels">;
 
 export const CURRENT_MAIN_MODEL = "__current_main_model__";
 
-interface ModelPickerItem {
+export interface ModelPickerItem {
 	value: string;
 	label: string;
+	/** The currently saved choice, marked independently of the cursor. */
 	saved?: boolean;
 }
 
 type ModelListEntry = Pick<Model<Api>, "provider" | "id" | "name">;
 
 export interface ResolvedAgentModelRoute {
-	/** Effective first candidate. Undefined means let Pi use its normal default. */
+	/** Effective model ref when dispatch is allowed. Undefined when following
+	 * Pi's default without a main model, or when `unavailableSelectedRef` blocks dispatch. */
 	primaryRef?: string;
 	/** Configured ref that blocks dispatch until it is available or changed. */
 	unavailableSelectedRef?: string;
@@ -37,7 +39,7 @@ export interface ResolvedAgentModelRoute {
 export interface AgentModelRouteInput {
 	selectedRef?: string;
 	mainRef?: string;
-	/** When supplied, a configured selection outside this live set is skipped. */
+	/** When supplied, a configured selection outside this live set blocks dispatch. */
 	availableRefs?: readonly string[];
 }
 
@@ -46,7 +48,7 @@ function cleanModelRef(ref: string | undefined): string | undefined {
 	return trimmed || undefined;
 }
 
-export function modelRef(model: { provider: string; id: string }): string {
+function modelRef(model: { provider: string; id: string }): string {
 	return `${model.provider}/${model.id}`;
 }
 
@@ -101,11 +103,49 @@ export function supportedThinkingLevels(model: Model<Api> | undefined): Thinking
 }
 
 /** Clamp an agent preference to the effective model's actual capability map. */
-export function resolveThinkingLevel(
+function resolveThinkingLevel(
 	model: Model<Api> | undefined,
 	preferred: ThinkingLevel = DEFAULT_THINKING_LEVEL,
 ): ThinkingLevel {
 	return model ? (clampThinkingLevel(model, preferred) as ThinkingLevel) : preferred;
+}
+
+interface ResolvedRoleModel {
+	ref?: string;
+	unavailableSelectedRef?: string;
+	model?: Model<Api>;
+	thinkingLevel: ThinkingLevel;
+}
+
+/** Resolve one role's effective model, availability, and capability-clamped
+ * thinking level using live registry metadata when available. */
+export function resolveRoleModel(
+	config: SubagentsConfig,
+	role: AgentName,
+	ctx: ModelContext,
+	models: readonly Model<Api>[] = availableModelsInScope(ctx),
+): ResolvedRoleModel {
+	const settings = config[role];
+	const mainRef = currentModelRef(ctx);
+	const route = resolveAgentModelRoute({
+		selectedRef: settings.model,
+		mainRef,
+		availableRefs: models.map(modelRef),
+	});
+	const model = route.unavailableSelectedRef
+		? undefined
+		: settings.model
+			? findModelByRef(models, route.primaryRef)
+			: ctx.model;
+	const thinkingLevel = route.unavailableSelectedRef
+		? settings.thinking
+		: resolveThinkingLevel(model, settings.thinking);
+	return {
+		ref: route.primaryRef,
+		...(route.unavailableSelectedRef ? { unavailableSelectedRef: route.unavailableSelectedRef } : {}),
+		model,
+		thinkingLevel,
+	};
 }
 
 /** Build the model list for setup: Follow main first, then the saved model,

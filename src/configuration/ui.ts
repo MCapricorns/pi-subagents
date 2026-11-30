@@ -2,26 +2,25 @@
 
 import {
 	Input, fuzzyFilter, truncateToWidth, visibleWidth,
-	type Component, type Focusable, type KeybindingsManager, type SelectItem, type TUI,
+	type Component, type Focusable, type KeybindingsManager, type TUI,
 } from "@earendil-works/pi-tui";
 import type { ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ModelPickerItem } from "./models.ts";
 
 type PickerContext = Pick<ExtensionCommandContext, "ui">;
 const PAGE_SIZE = 10;
-
-export interface SetupItem extends SelectItem {
-	/** The currently saved choice, marked independently of the cursor. */
-	saved?: boolean;
-}
+const BRACKETED_PASTE_START = "\x1b[200~";
+const BRACKETED_PASTE_END = "\x1b[201~";
 
 /** Input owns Unicode editing, paste, and the IME cursor; arrows and paging move the list. */
 class Picker implements Component, Focusable {
 	private _focused = false;
 	private cursor = 0;
-	private filtered: SetupItem[];
+	private inBracketedPaste = false;
+	private filtered: ModelPickerItem[];
 	private readonly search = new Input({ prompt: "Search: ", placeholder: "type to filter" });
 
-	private readonly items: SetupItem[];
+	private readonly items: ModelPickerItem[];
 	private readonly title: string;
 	private readonly hint: string;
 	private readonly tui: TUI;
@@ -30,7 +29,7 @@ class Picker implements Component, Focusable {
 	private readonly done: (value: string | undefined) => void;
 
 	constructor(
-		items: SetupItem[], title: string, hint: string, tui: TUI, theme: Theme,
+		items: ModelPickerItem[], title: string, hint: string, tui: TUI, theme: Theme,
 		keys: KeybindingsManager, done: (value: string | undefined) => void,
 	) {
 		this.items = items;
@@ -64,7 +63,9 @@ class Picker implements Component, Focusable {
 		const visible = this.filtered.slice(start, start + PAGE_SIZE);
 		if (!visible.length) lines.push(dim(fit("  No matches. Clear or change the search.")));
 		for (const [index, item] of visible.entries()) {
-			const suffix = item.saved ? " (current)" : "";
+			const candidateSuffix = item.saved ? " (current)" : "";
+			// Drop the saved suffix on very narrow terminals rather than crushing the label to nothing.
+			const suffix = candidateSuffix && width - 2 - visibleWidth(candidateSuffix) >= 6 ? candidateSuffix : "";
 			const label = truncateToWidth(item.label, Math.max(0, width - 2 - visibleWidth(suffix)), "…") + suffix;
 			lines.push(fit(start + index === this.cursor ? theme.fg("accent", "› " + theme.bold(label)) : "  " + label));
 		}
@@ -74,6 +75,15 @@ class Picker implements Component, Focusable {
 	}
 
 	handleInput(data: string): void {
+		const startIdx = data.lastIndexOf(BRACKETED_PASTE_START);
+		const endIdx = data.lastIndexOf(BRACKETED_PASTE_END);
+		if (this.inBracketedPaste || startIdx !== -1) {
+			if (startIdx > endIdx) this.inBracketedPaste = true;
+			else if (endIdx !== -1) this.inBracketedPaste = false;
+			this.forwardToSearch(data);
+			this.tui.requestRender();
+			return;
+		}
 		const kb = this.keys;
 		const count = this.filtered.length;
 		if (kb.matches(data, "tui.select.cancel")) {
@@ -94,22 +104,27 @@ class Picker implements Component, Focusable {
 		} else if (kb.matches(data, "tui.select.pageDown")) {
 			this.cursor = Math.max(0, Math.min(count - 1, this.cursor + PAGE_SIZE));
 		} else {
-			const before = this.search.getValue();
-			this.search.handleInput(data);
-			const query = this.search.getValue().trim();
-			if (before.trim() !== query) {
-				this.filtered = query ? fuzzyFilter(this.items, query, (item) => item.value + " " + item.label) : this.items;
-				this.cursor = 0;
-			}
+			this.forwardToSearch(data);
 		}
 		this.tui.requestRender();
+	}
+
+	private forwardToSearch(data: string): void {
+		const before = this.search.getValue();
+		this.search.handleInput(data);
+		const query = this.search.getValue().trim();
+		if (before.trim() !== query) {
+			// Match against visible labels only so sentinel values (e.g. __current_main_model__) never leak into search.
+			this.filtered = query ? fuzzyFilter(this.items, query, (item) => item.label) : this.items;
+			this.cursor = 0;
+		}
 	}
 
 	invalidate(): void { this.search.invalidate(); }
 }
 
 /** Single-select list with type-to-filter and paging. Esc resolves undefined. Callers check for the TUI. */
-export function promptSelectOne(ctx: PickerContext, title: string, hint: string, items: SetupItem[]): Promise<string | undefined> {
+export function promptSelectOne(ctx: PickerContext, title: string, hint: string, items: ModelPickerItem[]): Promise<string | undefined> {
 	return ctx.ui.custom<string | undefined>(
 		(tui, theme, keys, done) => new Picker(items, title, hint, tui, theme, keys, done),
 		{ blocked: { kind: "question", message: title } },

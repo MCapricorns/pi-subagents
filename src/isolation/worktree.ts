@@ -11,6 +11,7 @@
 import { existsSync, symlinkSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { errorMessage } from "../configuration/config.ts";
 import {
 	GIT_COMMAND_TIMEOUT_MS,
 	GIT_OUTPUT_MAX_BYTES,
@@ -18,11 +19,28 @@ import {
 	type CommandResult,
 	type CommandRunner,
 } from "./git-command.ts";
+import { comparablePath } from "./managed-paths.ts";
+import { replaceManifestFile } from "./manifest-mutation.ts";
 import { writeTempOwnerMarker } from "./temp-hygiene.ts";
 
 export type IsolationMode = "shared" | "worktree";
 
 const WORKTREE_TEMP_DIR_PREFIX = "pi-subagent-worktree-";
+
+/** Git environment variables that redirect repository/index discovery or alter
+ * diff formatting must not leak from parent hooks/rebases into isolation commands. */
+const SANITIZED_GIT_ENV: Readonly<Record<string, string | undefined>> = {
+	GIT_DIR: undefined,
+	GIT_WORK_TREE: undefined,
+	GIT_INDEX_FILE: undefined,
+	GIT_COMMON_DIR: undefined,
+	GIT_OBJECT_DIRECTORY: undefined,
+	GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+	GIT_PREFIX: undefined,
+	GIT_DIFF_OPTS: undefined,
+	GIT_EXTERNAL_DIFF: undefined,
+	GIT_TERMINAL_PROMPT: "0",
+};
 
 const repositoryOperationTails = new Map<string, Promise<void>>();
 
@@ -34,7 +52,7 @@ function runInRepositoryWorktreeLock<T>(
 	repositoryRoot: string,
 	operation: () => Promise<T>,
 ): Promise<T> {
-	const key = process.platform === "win32" ? resolve(repositoryRoot).toLowerCase() : resolve(repositoryRoot);
+	const key = comparablePath(repositoryRoot);
 	const previous = repositoryOperationTails.get(key) ?? Promise.resolve();
 	let release!: () => void;
 	const gate = new Promise<void>((resolveGate) => {
@@ -90,6 +108,8 @@ export interface WorktreeSnapshot {
 	head: string;
 	integrationBaseHead: string;
 	state: "active" | "retained" | "integrated" | "no_changes";
+	/** Present when a retained worktree already applied its patch and only cleanup failed. */
+	integrated?: boolean;
 	checkpoint?: WorktreeCheckpoint;
 }
 
@@ -125,6 +145,8 @@ export interface WorktreeIsolation {
 	/** Diff base retained in snapshots so recovery never reapplies integrated work. */
 	readonly integrationBaseHead: string;
 	readonly state: "active" | "finalizing" | WorktreeFinalizationStatus;
+	/** True once the patch has been applied to the original working tree. */
+	readonly integrated?: boolean;
 	/** Checkpoint retained after finalization for recovery evidence. */
 	getContinuationCheckpoint(): WorktreeCheckpoint | undefined;
 	/** Remove an unused worktree whose dispatch was cancelled. */
@@ -169,25 +191,27 @@ function gitArgs(args: readonly string[]): readonly string[] {
 	return process.platform === "win32" ? ["-c", "core.longpaths=true", ...args] : args;
 }
 
+function gitEnv(extra?: Record<string, string>): Record<string, string | undefined> {
+	return extra ? { ...SANITIZED_GIT_ENV, ...extra } : { ...SANITIZED_GIT_ENV };
+}
+
 async function runGit(
 	runner: CommandRunner,
 	cwd: string,
 	args: readonly string[],
 	action: string,
-	input?: Buffer,
 	env?: Record<string, string>,
 ): Promise<CommandResult> {
 	let result: CommandResult;
 	try {
 		result = await runner("git", gitArgs(args), {
 			cwd,
-			input,
-			env,
+			env: gitEnv(env),
 			timeoutMs: GIT_COMMAND_TIMEOUT_MS,
 			maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
 		});
 	} catch (error) {
-		throw new Error(`${action} failed: ${error instanceof Error ? error.message : String(error)}`);
+		throw new Error(`${action} failed: ${errorMessage(error)}`);
 	}
 	if (result.code !== 0) throw commandFailure(action, result);
 	return result;
@@ -321,6 +345,7 @@ async function resolveWorktreeTarget(
 	try {
 		headResult = await runner("git", gitArgs(["rev-parse", "--verify", "--quiet", "HEAD"]), {
 			cwd: originalRoot,
+			env: gitEnv(),
 			timeoutMs: GIT_COMMAND_TIMEOUT_MS,
 			maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
 		});
@@ -344,6 +369,7 @@ async function resolveWorktreeTarget(
 
 class GitWorktreeIsolation implements WorktreeIsolation {
 	private currentState: WorktreeIsolation["state"] = "active";
+	private alreadyIntegrated = false;
 	private finalization?: Promise<WorktreeFinalization>;
 	private discardPromise?: Promise<void>;
 	/** Full workspace checkpoint retained for manual recovery. */
@@ -371,6 +397,7 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		integrationBaseHead: string = head,
 		restored?: {
 			state: WorktreeIsolation["state"];
+			integrated?: boolean;
 			checkpoint?: WorktreeCheckpoint;
 		},
 	) {
@@ -385,6 +412,7 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		this.integrationBaseHead = integrationBaseHead;
 		if (restored) {
 			this.currentState = restored.state;
+			this.alreadyIntegrated = restored.state === "integrated" || restored.integrated === true;
 			if (restored.checkpoint) this.continuationCheckpoint = { ...restored.checkpoint };
 			if (restored.state === "integrated" || restored.state === "no_changes") {
 				const integrated = restored.state === "integrated";
@@ -395,6 +423,10 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 
 	get state(): WorktreeIsolation["state"] {
 		return this.currentState;
+	}
+
+	get integrated(): boolean {
+		return this.alreadyIntegrated;
 	}
 
 	getContinuationCheckpoint(): WorktreeCheckpoint | undefined {
@@ -422,6 +454,12 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 
 	finalize(): Promise<WorktreeFinalization> {
 		if (this.finalization) return this.finalization;
+		if (this.discardPromise) {
+			return this.discardPromise.then(
+				() => ({ status: "no_changes" as const, integrated: false, hadChanges: false }),
+				(error) => this.retainedResult(false, false, errorMessage(error)),
+			);
+		}
 		this.currentState = "finalizing";
 		this.finalization = this.finalizeOnce().then((result) => {
 			this.currentState = result.status;
@@ -434,13 +472,15 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		await runGit(
 			this.runner,
 			this.worktreePath,
-			["add", "-N", "--", "."],
+			["-c", "core.safecrlf=false", "add", "-N", "--", "."],
 			`Collecting untracked files in isolated worktree ${this.worktreePath}`,
 		);
 		return runGit(
 			this.runner,
 			this.worktreePath,
 			[
+				"-c", "diff.suppressBlankEmpty=false",
+				"-c", "diff.ignoreSubmodules=none",
 				"diff",
 				"--binary",
 				"--no-ext-diff",
@@ -449,6 +489,9 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 				"--src-prefix=a/",
 				"--dst-prefix=b/",
 				"--no-relative",
+				"--submodule=short",
+				"-O/dev/null",
+				"-U3",
 				this.head,
 				"--",
 			],
@@ -460,7 +503,7 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		await runGit(
 			this.runner,
 			this.worktreePath,
-			["add", "-A", "--", "."],
+			["-c", "core.safecrlf=false", "add", "-A", "--", "."],
 			`Preparing isolated checkpoint in ${this.worktreePath}`,
 		);
 		const tree = await runGit(
@@ -488,27 +531,49 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		return { baseHead: this.head, commit: commitId };
 	}
 
+	/** Replace any earlier attempt's patch atomically so retrying finalization on
+	 * a restored worktree never fails with EEXIST or leaves a partial patch. */
+	private async writePatchAtomically(content: Buffer): Promise<void> {
+		const temporaryPath = `${this.patchPath}.${process.pid}.${Date.now()}.tmp`;
+		try {
+			await writeFile(temporaryPath, content);
+			await replaceManifestFile(temporaryPath, this.patchPath);
+		} finally {
+			await rm(temporaryPath, { force: true }).catch(() => undefined);
+		}
+	}
+
 	private async finalizeOnce(): Promise<WorktreeFinalization> {
+		// If a previous attempt already applied the patch and only cleanup failed,
+		// retry removal without re-applying the patch to the caller's working tree.
+		if (this.alreadyIntegrated) {
+			try {
+				const cleanupError = await runInRepositoryWorktreeLock(this.originalRoot, () =>
+					removeWorktreeGroupUnlocked(
+						{ originalRoot: this.originalRoot, worktreePath: this.worktreePath, tempDir: this.tempDir },
+						this.runner,
+					),
+				);
+				if (cleanupError) return this.retainedResult(true, true, cleanupError);
+				return { status: "integrated", integrated: true, hadChanges: true };
+			} catch (error) {
+				return this.retainedResult(true, true, errorMessage(error));
+			}
+		}
 		let hadChanges = false;
 		let integrated = false;
 		try {
 			const diff = await this.collectChanges();
 			hadChanges = diff.stdout.length > 0;
-			if (hadChanges) {
-				try {
-					await writeFile(this.patchPath, diff.stdout, { flag: "wx" });
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-						await rm(this.patchPath, { force: true }).catch(() => undefined);
-					}
-					throw error;
-				}
-			}
+			if (hadChanges) await this.writePatchAtomically(diff.stdout);
 			this.continuationCheckpoint = hadChanges
 				? await this.createCheckpoint()
 				: { baseHead: this.head, commit: this.head };
 			const cleanupError = await runInRepositoryWorktreeLock(this.originalRoot, async () => {
-				if (hadChanges) integrated = await this.applyPatchThreeWay();
+				if (hadChanges) {
+					integrated = await this.applyPatchThreeWay();
+					this.alreadyIntegrated = integrated;
+				}
 				return removeWorktreeGroupUnlocked(
 					{ originalRoot: this.originalRoot, worktreePath: this.worktreePath, tempDir: this.tempDir },
 					this.runner,
@@ -526,7 +591,7 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 			return this.retainedResult(
 				hadChanges,
 				integrated,
-				error instanceof Error ? error.message : String(error),
+				errorMessage(error),
 			);
 		}
 	}
@@ -573,7 +638,7 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 				await runGit(
 					this.runner,
 					this.originalRoot,
-					["apply", "--binary", "--whitespace=nowarn", this.patchPath],
+					["-c", "apply.ignoreWhitespace=no", "apply", "--binary", "--whitespace=nowarn", this.patchPath],
 					`Applying isolated patch to ${this.originalRoot}`,
 				);
 				return true;
@@ -582,17 +647,15 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 			await runGit(
 				this.runner,
 				this.originalRoot,
-				["add", "-A", "--", "."],
+				["-c", "core.safecrlf=false", "add", "-A", "--", "."],
 				`Staging checkout state for isolated merge in ${this.originalRoot}`,
-				undefined,
 				{ GIT_INDEX_FILE: indexCopy },
 			);
 			await runGit(
 				this.runner,
 				this.originalRoot,
-				["apply", "--binary", "--3way", "--whitespace=nowarn", this.patchPath],
+				["-c", "apply.ignoreWhitespace=no", "apply", "--binary", "--3way", "--whitespace=nowarn", this.patchPath],
 				`Three-way applying isolated patch to ${this.originalRoot}`,
-				undefined,
 				{ GIT_INDEX_FILE: indexCopy },
 			);
 			return true;
@@ -622,6 +685,7 @@ async function linkNodeModules(
 	try {
 		const ignored = await runner("git", gitArgs(["check-ignore", "-q", "--", "node_modules"]), {
 			cwd: originalRoot,
+			env: gitEnv(),
 			timeoutMs: GIT_COMMAND_TIMEOUT_MS,
 			maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
 		});
@@ -636,6 +700,7 @@ async function linkNodeModules(
 				gitArgs(["check-ignore", "-q", "--", "node_modules"]),
 				{
 					cwd: worktreePath,
+					env: gitEnv(),
 					timeoutMs: GIT_COMMAND_TIMEOUT_MS,
 					maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
 				},
@@ -676,16 +741,16 @@ async function createWorktreeBaseline(
 		} else {
 			await runGit(
 				runner, target.originalRoot, ["read-tree", target.head],
-				"Initializing caller baseline index", undefined, env,
+				"Initializing caller baseline index", env,
 			);
 		}
 		await runGit(
-			runner, target.originalRoot, ["add", "-A", "--", "."],
-			"Capturing caller working tree baseline", undefined, env,
+			runner, target.originalRoot, ["-c", "core.safecrlf=false", "add", "-A", "--", "."],
+			"Capturing caller working tree baseline", env,
 		);
 		const tree = await runGit(
 			runner, target.originalRoot, ["write-tree"],
-			"Writing caller baseline tree", undefined, env,
+			"Writing caller baseline tree", env,
 		);
 		const treeId = tree.stdout.toString("utf8").trim();
 		if (!treeId) throw new Error("Git returned no caller baseline tree id.");
@@ -705,7 +770,7 @@ async function createWorktreeBaseline(
 		if (!commitId) throw new Error("Git returned no caller baseline commit id.");
 		return commitId;
 	} finally {
-		await rm(indexCopy, { force: true });
+		await rm(indexCopy, { force: true }).catch(() => undefined);
 	}
 }
 
@@ -727,7 +792,6 @@ export async function createWorktreeIsolation(
 	writeTempOwnerMarker(tempDir);
 	const worktreePath = join(tempDir, "worktree");
 	const patchPath = join(tempDir, "changes.patch");
-	let added = false;
 	try {
 		const baseline = await runInRepositoryWorktreeLock(target.originalRoot, async () => {
 			const cacheKey = `${target.originalRoot}\0${target.head}`;
@@ -738,7 +802,6 @@ export async function createWorktreeIsolation(
 				["worktree", "add", "--detach", worktreePath, commit],
 				`Creating detached worktree from ${target.originalRoot}`,
 			);
-			added = true;
 			options.baselineCache?.set(cacheKey, commit);
 			return commit;
 		});
@@ -759,40 +822,15 @@ export async function createWorktreeIsolation(
 			runner,
 		);
 	} catch (error) {
-		const rollbackErrors: string[] = [];
-		await runInRepositoryWorktreeLock(target.originalRoot, async () => {
-			if (added || existsSync(worktreePath)) {
-				try {
-					await runGit(
-						runner,
-						target.originalRoot,
-						["worktree", "remove", "--force", worktreePath],
-						`Rolling back isolated worktree ${worktreePath}`,
-					);
-				} catch (rollbackError) {
-					rollbackErrors.push(rollbackError instanceof Error ? rollbackError.message : String(rollbackError));
-				}
-			}
-			try {
-				await runGit(
-					runner,
-					target.originalRoot,
-					["worktree", "prune"],
-					`Pruning Git worktree metadata after setup failure`,
-				);
-			} catch (rollbackError) {
-				rollbackErrors.push(rollbackError instanceof Error ? rollbackError.message : String(rollbackError));
-			}
-		});
-		try {
-			await rm(tempDir, { recursive: true, force: true });
-		} catch (rollbackError) {
-			rollbackErrors.push(`Removing ${tempDir} failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`);
-		}
+		// Remove the worktree, then delete tempDir, then prune Git metadata in order.
+		const rollbackError = await removeWorktreeGroup(
+			{ originalRoot: target.originalRoot, worktreePath, tempDir },
+			runner,
+		);
 		const retainedPaths = [worktreePath, patchPath, tempDir].filter((path) => existsSync(path));
-		const cause = error instanceof Error ? error.message : String(error);
+		const cause = errorMessage(error);
 		throw new WorktreeSetupError(
-			`Could not create isolated Git worktree: ${cause}${rollbackErrors.length > 0 ? ` Rollback errors: ${rollbackErrors.join("; ")}` : ""}${retainedPaths.length > 0 ? ` Retained artifacts: ${retainedPaths.join(", ")}` : ""}`,
+			`Could not create isolated Git worktree: ${cause}${rollbackError ? ` Rollback errors: ${rollbackError}` : ""}${retainedPaths.length > 0 ? ` Retained artifacts: ${retainedPaths.join(", ")}` : ""}`,
 		);
 	}
 }
@@ -815,6 +853,7 @@ export function worktreeSnapshot(worktree: WorktreeIsolation): WorktreeSnapshot 
 		head: worktree.head,
 		integrationBaseHead: worktree.integrationBaseHead,
 		state,
+		...(state === "retained" && worktree.integrated ? { integrated: true } : {}),
 		...(checkpoint && checkpoint.commit !== checkpoint.baseHead ? { checkpoint } : {}),
 	};
 }
@@ -857,6 +896,7 @@ export function normalizeWorktreeSnapshot(value: unknown): WorktreeSnapshot | nu
 		head: fields.head!,
 		integrationBaseHead: fields.integrationBaseHead!,
 		state: raw.state,
+		...(raw.state === "retained" && raw.integrated === true ? { integrated: true } : {}),
 		...(checkpoint ? { checkpoint } : {}),
 	};
 }
@@ -869,9 +909,16 @@ export async function restoreWorktreeIsolation(
 	snapshot: WorktreeSnapshot,
 	options: { runner?: CommandRunner } = {},
 ): Promise<WorktreeIsolation | undefined> {
+	const needsWorktree = snapshot.state === "active" || (snapshot.state === "retained" && !snapshot.integrated);
+	if (needsWorktree && !existsSync(snapshot.worktreePath)) {
+		return undefined;
+	}
 	if (
-		(snapshot.state === "active" || snapshot.state === "retained") &&
-		!existsSync(snapshot.worktreePath)
+		snapshot.state === "retained" &&
+		snapshot.integrated &&
+		!existsSync(snapshot.worktreePath) &&
+		!existsSync(snapshot.patchPath) &&
+		!existsSync(snapshot.tempDir)
 	) {
 		return undefined;
 	}
@@ -887,6 +934,7 @@ export async function restoreWorktreeIsolation(
 		snapshot.integrationBaseHead,
 		{
 			state: snapshot.state,
+			integrated: snapshot.integrated,
 			checkpoint: snapshot.checkpoint,
 		},
 	);

@@ -16,7 +16,7 @@ async function fixture(t: TestContext, check: (path: string, temporaryPath: stri
 	finally { t.mock.restoreAll(); syncBuiltinESMExports(); await rm(root, { recursive: true, force: true }); }
 }
 
-for (const code of ["EPERM", "EACCES"]) {
+for (const code of ["EPERM", "EACCES", "EBUSY"]) {
 	it("retries a transient Windows " + code + " without removing the previous checkpoint", { skip: process.platform !== "win32" }, async (t) => {
 		await fixture(t, async (path, temporaryPath) => {
 			const rename = fsPromises.rename;

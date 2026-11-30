@@ -50,7 +50,7 @@ export function registerAnnouncements(pi: ExtensionAPI, runtime: SubagentRuntime
 		} catch (error) {
 			// Recovery readers must fail closed for cleanup, but a failed notice
 			// must not prevent the rest of the session UI from being installed.
-			ctx.ui.notify(`pi-subagents: recovery inspection failed; continuing startup: ${error instanceof Error ? error.message : String(error)}`, "warning");
+			ctx.ui.notify(`pi-subagents: recovery inspection failed; continuing startup: ${errorMessage(error)}`, "warning");
 		}
 		await checkWorkerModel(ctx, runtime);
 		// Bootstrap also runs on session_start; wait so this notice sees restored

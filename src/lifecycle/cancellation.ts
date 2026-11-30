@@ -12,6 +12,7 @@ import { formatDuration, formatTaskSummary } from "../presentation/monitor.ts";
 import { formatUsage } from "../presentation/format.ts";
 import { CANCELLATION_STATS_ENTRY, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
 import { stopThreads } from "./stop.ts";
+import { isActiveThread } from "./thread-shared.ts";
 
 const cancellations = new WeakMap<SubagentRuntime, Promise<void>>();
 
@@ -54,14 +55,13 @@ export function cancelActiveWork(
 	if (existing) return existing;
 	runtime.suppressCompletions = true;
 	const deferredCount = notifyParent ? runtime.deferPendingCompletions() : 0;
-	runtime.discardCompletions();
+	runtime.discardCompletions(notifyParent);
 	const threads = [...runtime.threads.values()];
 	// Only a parent cancellation keeps finished work; an abandoned branch stops it.
 	const settlingThreads = notifyParent ? threads.filter(isSettlingThread) : [];
-	for (const thread of settlingThreads) runtime.deferRunDelivery(thread.id);
+	const newlyDeferredSettling = settlingThreads.filter((thread) => runtime.deferRunDelivery(thread.id));
 	const activeThreads = threads
-		.filter((thread) => !thread.retired && !(notifyParent && isSettlingThread(thread))
-			&& (thread.lifecycleOperation !== undefined || ["queued", "running", "interrupting"].includes(thread.state)));
+		.filter((thread) => !thread.retired && !(notifyParent && isSettlingThread(thread)) && isActiveThread(thread));
 	const threadIds = activeThreads.map((thread) => thread.id);
 	const runCount = `${threadIds.length} subagent run${threadIds.length === 1 ? "" : "s"}`;
 	const done = stopThreads(runtime, threadIds, reason).then(() => {
@@ -72,7 +72,7 @@ export function cancelActiveWork(
 			runtime.recordCancellation(threadIds, stats);
 		}
 	}).finally(() => {
-		runtime.discardCompletions();
+		runtime.discardCompletions(notifyParent);
 		runtime.suppressCompletions = false;
 		cancellations.delete(runtime);
 	});
@@ -80,7 +80,7 @@ export function cancelActiveWork(
 	if (notifyParent && runtime.sessionActive) {
 		const notices: string[] = [];
 		if (threadIds.length) notices.push(`Stopping ${runCount} · ${threadIds.map((id) => `#${id}`).join(", ")}`);
-		for (const thread of settlingThreads) {
+		for (const thread of newlyDeferredSettling) {
 			const progress = thread.isolation === "worktree" ? "applying worktree changes" : "finalizing its result";
 			notices.push(`#${thread.id} ${thread.agentName} finished and is ${progress}.`);
 		}

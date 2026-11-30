@@ -5,12 +5,10 @@ import { terminateProcessTree } from "../execution/process-tree.ts";
 
 interface CommandRunOptions {
 	cwd: string;
-	input?: Buffer;
-	signal?: AbortSignal;
 	timeoutMs?: number;
 	maxOutputBytes?: number;
-	/** Extra environment entries merged over the inherited environment. */
-	env?: Record<string, string>;
+	/** Extra environment overrides merged over process.env; undefined deletes an inherited key. */
+	env?: Record<string, string | undefined>;
 }
 
 export interface CommandResult {
@@ -30,22 +28,29 @@ export const GIT_COMMAND_TIMEOUT_MS = 120_000;
 const GIT_COMMAND_KILL_GRACE_MS = 2_000;
 export const GIT_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
 
+function resolveCommandEnv(overrides: Record<string, string | undefined> | undefined): NodeJS.ProcessEnv | undefined {
+	if (!overrides) return undefined;
+	const env: NodeJS.ProcessEnv = { ...process.env };
+	for (const [key, value] of Object.entries(overrides)) {
+		if (value === undefined) delete env[key];
+		else env[key] = value;
+	}
+	return env;
+}
+
 /** Default argument-safe runner. Output is bounded before binary patches enter
- * memory, and timeout/abort terminates the complete checkout-filter process tree. */
+ * memory, and timeout terminates the complete checkout-filter process tree. */
 export const runCommand: CommandRunner = (command, args, options) =>
 	new Promise<CommandResult>((resolveResult, reject) => {
-		if (options.signal?.aborted) {
-			reject(new Error(`Command aborted before start: ${command}`));
-			return;
-		}
 		const usePosixProcessGroup = process.platform !== "win32";
+		const env = resolveCommandEnv(options.env);
 		const child = spawn(command, [...args], {
 			cwd: options.cwd,
 			shell: false,
 			windowsHide: true,
 			stdio: ["pipe", "pipe", "pipe"],
 			detached: usePosixProcessGroup,
-			...(options.env ? { env: { ...process.env, ...options.env } } : {}),
+			...(env ? { env } : {}),
 		});
 		const stdout: Buffer[] = [];
 		const stderr: Buffer[] = [];
@@ -81,8 +86,6 @@ export const runCommand: CommandRunner = (command, args, options) =>
 			}
 			target.push(value);
 		};
-		const onAbort = (): void => fail(new Error(`Command aborted: ${command}`));
-		options.signal?.addEventListener("abort", onAbort, { once: true });
 		if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
 			timeout = setTimeout(
 				() => fail(new Error(`Command timed out after ${options.timeoutMs}ms: ${command}`)),
@@ -99,7 +102,6 @@ export const runCommand: CommandRunner = (command, args, options) =>
 			finished = true;
 			if (timeout) clearTimeout(timeout);
 			if (forceKillTimer) clearTimeout(forceKillTimer);
-			options.signal?.removeEventListener("abort", onAbort);
 			if (failure) {
 				reject(failure);
 				return;
@@ -111,5 +113,5 @@ export const runCommand: CommandRunner = (command, args, options) =>
 			});
 		});
 		child.stdin?.once("error", () => undefined);
-		child.stdin?.end(options.input);
+		child.stdin?.end();
 	});

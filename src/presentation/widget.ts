@@ -72,17 +72,16 @@ function renderBoard(rows: TaskRow[], theme: Theme, width: number, overview: str
 	const totalCost = rows.reduce((cost, row) => cost + rowCost(row), 0);
 	const lines = [overview];
 	const capacity = MAX_WIDGET_LINES - lines.length - Number(totalCost + lines.length > MAX_WIDGET_LINES);
-	const selected = new Set<TaskRow>();
+	const ordered: TaskRow[] = [];
 	let used = 0;
 	const candidates = rows.map((row, index) => ({ row, index })).sort((a, b) => a.row.priority - b.row.priority || a.index - b.index);
 	for (const { row } of candidates) {
 		const cost = rowCost(row);
 		if (used + cost > capacity) continue;
-		selected.add(row);
+		ordered.push(row);
 		used += cost;
 	}
 	let detailBudget = capacity - used;
-	const ordered = rows.filter((row) => selected.has(row)).sort((a, b) => a.priority - b.priority);
 	for (const row of ordered) {
 		lines.push(row.primary);
 		if (row.detail && (row.requiredDetail || detailBudget > 0)) {
@@ -90,7 +89,7 @@ function renderBoard(rows: TaskRow[], theme: Theme, width: number, overview: str
 			if (!row.requiredDetail) detailBudget--;
 		}
 	}
-	const hiddenTasks = rows.length - selected.size;
+	const hiddenTasks = rows.length - ordered.length;
 	if (hiddenTasks > 0) {
 		lines.push(theme.fg("dim", "… +" + hiddenTasks + " tasks"));
 	}
@@ -124,24 +123,43 @@ export function installActiveRunsWidget(ctx: Pick<ExtensionContext, "mode" | "ui
 	ctx.ui.setWidget(SUBAGENTS_WIDGET_ID, (tui, theme) => {
 		let timer: ReturnType<typeof setInterval> | undefined;
 		let disposed = false;
+		let cachedWidth: number | undefined;
+		let cachedLines: readonly string[] | undefined;
+		const invalidate = (): void => {
+			cachedWidth = undefined;
+			cachedLines = undefined;
+		};
 		const syncTimer = (): void => {
 			if (disposed) return;
 			if (hasTickingContent()) {
 				if (timer) return;
-				timer = setInterval(() => tui.requestRender(), 1_000);
+				timer = setInterval(() => {
+					invalidate();
+					tui.requestRender();
+				}, 1_000);
 				timer.unref?.();
 			} else {
 				if (timer) clearInterval(timer);
 				timer = undefined;
 			}
 		};
-		const unsubscribe = monitor.subscribe(() => { syncTimer(); tui.requestRender(); });
+		const unsubscribe = monitor.subscribe(() => {
+			invalidate();
+			syncTimer();
+			tui.requestRender();
+		});
 		syncTimer();
 		return {
-			render: (width: number) => formatSubagentWidgetLines(monitor.getRuns(), theme, width),
-			invalidate() {},
+			render: (width: number) => {
+				if (cachedLines !== undefined && cachedWidth === width) return cachedLines;
+				cachedWidth = width;
+				cachedLines = formatSubagentWidgetLines(monitor.getRuns(), theme, width);
+				return cachedLines;
+			},
+			invalidate,
 			dispose() {
 				disposed = true;
+				invalidate();
 				unsubscribe();
 				if (timer) clearInterval(timer);
 				timer = undefined;

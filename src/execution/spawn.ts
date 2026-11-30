@@ -13,7 +13,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import type { AgentConfig } from "../delegation/agents.ts";
-import { DEFAULT_THINKING_LEVEL, type ThinkingLevel } from "../configuration/config.ts";
+import { DEFAULT_THINKING_LEVEL, errorMessage as formatErrorMessage, type ThinkingLevel } from "../configuration/config.ts";
 import {
 	emptyUsage,
 	RunControl,
@@ -27,7 +27,7 @@ import {
 	runCliAgentAttempt,
 	sessionExists,
 } from "./cli-run.ts";
-import { writeTempOwnerMarker } from "../isolation/temp-hygiene.ts";
+import { listProjectDirs, writeTempOwnerMarker } from "../isolation/temp-hygiene.ts";
 
 export {
 	currentSubagentDepth,
@@ -83,8 +83,6 @@ export function getProjectRoot(configPath: string, cwd?: string): string {
 
 interface ResultArtifactRetentionOptions {
 	now?: number;
-	maxAgeMs?: number;
-	maxFilesPerProject?: number;
 }
 
 /** Remove stale and overflowing Markdown result artifacts from one project's
@@ -94,37 +92,41 @@ interface ResultArtifactRetentionOptions {
 function pruneResultArtifacts(
 	resultsDir: string,
 	options: ResultArtifactRetentionOptions = {},
-): void {
+): number {
 	const now = options.now ?? Date.now();
-	const maxAgeMs = Math.max(0, options.maxAgeMs ?? RESULT_ARTIFACT_MAX_AGE_MS);
-	const maxFiles = Math.max(0, Math.floor(options.maxFilesPerProject ?? RESULT_ARTIFACT_MAX_FILES_PER_PROJECT));
+	const maxAgeMs = RESULT_ARTIFACT_MAX_AGE_MS;
+	const maxFiles = RESULT_ARTIFACT_MAX_FILES_PER_PROJECT;
 	let entries: Dirent[];
 	try {
-		if (!lstatSync(resultsDir).isDirectory()) return;
+		if (!lstatSync(resultsDir).isDirectory()) return 0;
 		entries = readdirSync(resultsDir, { withFileTypes: true });
 	} catch {
-		return;
+		return 0;
 	}
 	const artifacts = entries
 		.filter((entry) => entry.isFile() && !entry.isSymbolicLink() && RESULT_ARTIFACT_NAME.test(entry.name))
 		.flatMap((entry) => {
 			const path = join(resultsDir, entry.name);
 			try {
-				return [{ path, mtimeMs: statSync(path).mtimeMs }];
+				const stats = statSync(path);
+				return [{ path, mtimeMs: stats.mtimeMs, size: stats.size }];
 			} catch {
 				return [];
 			}
 		})
 		.sort((left, right) => right.mtimeMs - left.mtimeMs);
 
+	let freedBytes = 0;
 	for (const [index, artifact] of artifacts.entries()) {
 		if (index < maxFiles && now - artifact.mtimeMs <= maxAgeMs) continue;
 		try {
 			rmSync(artifact.path, { force: true });
+			freedBytes += artifact.size;
 		} catch {
 			// Retention is best-effort; result delivery must still succeed.
 		}
 	}
+	return freedBytes;
 }
 
 /** Apply result retention to every project under the durable root. The write
@@ -133,17 +135,12 @@ function pruneResultArtifacts(
 export function sweepProjectResultArtifacts(
 	durableRoot: string,
 	options: ResultArtifactRetentionOptions = {},
-): void {
-	let projects: Dirent[];
-	try {
-		projects = readdirSync(durableRoot, { withFileTypes: true });
-	} catch {
-		return;
+): number {
+	let freedBytes = 0;
+	for (const projectDir of listProjectDirs(durableRoot)) {
+		freedBytes += pruneResultArtifacts(join(projectDir, "results"), options);
 	}
-	for (const project of projects) {
-		if (!project.isDirectory() || project.isSymbolicLink()) continue;
-		pruneResultArtifacts(join(durableRoot, project.name, "results"), options);
-	}
+	return freedBytes;
 }
 
 function resultArtifactProjectKey(cwd?: string): string {
@@ -302,43 +299,33 @@ function controlledDisposition(options: RunSingleOptions, base?: SingleResult): 
 	return result;
 }
 
-/** Spawn one native JSON CLI attempt and wait for stable settlement. */
-async function runSingleAgent(options: RunSingleOptions): Promise<SingleResult> {
-	const {
-		agent,
-		agentName,
-		thinkingLevel = SUBAGENT_THINKING_LEVEL,
-		idleTimeoutMs = SUBAGENT_DEFAULT_IDLE_TIMEOUT_MS,
-		control,
-	} = options;
-	const disposition = controlledDisposition(options);
-	if (disposition) return disposition;
-	const objective = control?.getObjective() ?? options.task;
-	const prompt = options.stdinText ?? `Task: ${objective}`;
-	const result = await runCliAgentAttempt({
-		defaultCwd: options.defaultCwd,
-		agent,
-		agentName,
+function abortedBeforeLaunchResult(options: RunSingleOptions): SingleResult {
+	const objective = options.control?.getObjective() ?? options.task;
+	return {
+		agent: options.agentName,
 		task: objective,
-		cwd: options.cwd,
-		thinkingLevel,
-		idleTimeoutMs,
-		sessionDir: options.sessionDir,
+		exitCode: 1,
+		messages: [],
+		stderr: "",
+		usage: emptyUsage(),
+		model: options.agent.model,
+		thinking: options.thinkingLevel,
 		sessionId: options.sessionId,
-		scratchRoot: options.scratchRoot,
-		prompt,
-		signal: options.signal,
-		onLive: options.onLive,
-		env: options.env,
-		control,
-		startupTimeoutMs: options.startupTimeoutMs,
-	});
-	result.task = control?.getObjective() ?? result.task;
-	return result;
+		sessionDir: options.sessionDir,
+		stopReason: "aborted",
+		errorMessage: options.control?.getStopMessage() ?? "Subagent was aborted",
+	};
 }
 
 /** Run one generation on the chosen worker, preserving its session for follow-ups. */
 export async function runWorker(options: RunSingleOptions): Promise<SingleResult> {
+	// Never create a fresh empty session directory or emit session ownership
+	// if cancellation landed before launch preparation began.
+	if (options.control?.isStopRequested() || options.signal?.aborted) {
+		const aborted = controlledDisposition(options) ?? abortedBeforeLaunchResult(options);
+		options.control?.markSettled();
+		return aborted;
+	}
 	const sessionId = options.sessionId ?? randomUUID();
 	const sessionDir = options.sessionDir ?? (await createSessionDir(options.sessionRoot));
 	const baseOptions: RunSingleOptions = {
@@ -347,6 +334,19 @@ export async function runWorker(options: RunSingleOptions): Promise<SingleResult
 			? { stdinText: buildResumePrompt(options.task, "a follow-up was requested") }
 			: {}),
 	};
+	const preLaunchStop = controlledDisposition(baseOptions);
+	if (preLaunchStop || options.signal?.aborted) {
+		if (!options.sessionDir) {
+			await rm(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+		}
+		const aborted = preLaunchStop ?? abortedBeforeLaunchResult(options);
+		if (!options.sessionDir) {
+			aborted.sessionId = undefined;
+			aborted.sessionDir = undefined;
+		}
+		options.control?.markSettled();
+		return aborted;
+	}
 	try {
 		if (!options.sessionDir) options.onLive?.({ kind: "session", sessionId, sessionDir });
 		options.onLive?.({ kind: "model", model: options.agent.model, thinking: options.thinkingLevel });
@@ -355,21 +355,39 @@ export async function runWorker(options: RunSingleOptions): Promise<SingleResult
 	}
 	let result: SingleResult;
 	try {
-		result = controlledDisposition(baseOptions) ?? await runSingleAgent({
-			...baseOptions,
-			agent: options.resolveAgentBeforeLaunch?.(options.agent) ?? options.agent,
+		const objective = options.control?.getObjective() ?? baseOptions.task;
+		const launchAgent = options.resolveAgentBeforeLaunch?.(options.agent) ?? options.agent;
+		result = await runCliAgentAttempt({
+			defaultCwd: baseOptions.defaultCwd,
+			agent: launchAgent,
+			agentName: baseOptions.agentName,
+			task: objective,
+			cwd: baseOptions.cwd,
+			thinkingLevel: baseOptions.thinkingLevel ?? SUBAGENT_THINKING_LEVEL,
+			idleTimeoutMs: baseOptions.idleTimeoutMs ?? SUBAGENT_DEFAULT_IDLE_TIMEOUT_MS,
+			sessionDir,
+			sessionId,
+			scratchRoot: baseOptions.scratchRoot,
+			prompt: baseOptions.stdinText ?? `Task: ${objective}`,
+			signal: baseOptions.signal,
+			onLive: baseOptions.onLive,
+			env: baseOptions.env,
+			control: baseOptions.control,
+			startupTimeoutMs: baseOptions.startupTimeoutMs,
 		});
 	} catch (error) {
-		const errorMessage = error instanceof Error ? error.message : String(error);
+		const message = formatErrorMessage(error);
 		result = {
 			agent: options.agentName, task: options.task, exitCode: 1,
-			messages: [], stderr: errorMessage, usage: emptyUsage(),
+			messages: [], stderr: message, usage: emptyUsage(),
 			model: options.agent.model, thinking: options.thinkingLevel,
-			stopReason: "error", errorMessage, dispatchFailed: true,
+			stopReason: "error", errorMessage: message, dispatchFailed: true,
 		};
 	}
 	result = controlledDisposition(baseOptions, result) ?? result;
-	if (!result.dispatchFailed || sessionExists(sessionDir, sessionId) || options.sessionDir) {
+	const hasPersistedSession = sessionExists(sessionDir, sessionId);
+	const keepSession = Boolean(options.sessionDir) || hasPersistedSession || (!result.dispatchFailed && result.stopReason !== "aborted");
+	if (keepSession) {
 		result.sessionId ??= sessionId;
 		result.sessionDir ??= sessionDir;
 	} else {

@@ -14,17 +14,23 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { replaceManifestFile, withManifestMutation } from "../isolation/manifest-mutation.ts";
+import { withExistingManifestMutation, withManifestMutation, writeJsonAtomically } from "../isolation/manifest-mutation.ts";
 import { existsSync, type Dirent, readdirSync, statSync } from "node:fs";
-import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { uptime } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { readFile, realpath, rm } from "node:fs/promises";
+import { basename, dirname, join, relative } from "node:path";
 import type { UsageStats } from "../execution/run-control.ts";
 import type { SubagentThread } from "./runtime.ts";
-import { getResultOutput, isFailedResult, getProjectRoot, getSubagentsRoot, type SingleResult } from "../execution/spawn.ts";
-import { isManagedSessionDir, isManagedWorktreeLayout, samePath } from "../isolation/managed-paths.ts";
+import { getResultOutput, getProjectRoot, getSubagentsRoot, type SingleResult } from "../execution/spawn.ts";
+import { isCanonicalAbsolute, isManagedSessionDir, isManagedWorktreeLayout, samePath } from "../isolation/managed-paths.ts";
 import { readRecoveryRecords, referencedRecoveryPaths } from "../isolation/recovery.ts";
-import { isProcessAlive, readTempOwnerMarker } from "../isolation/temp-hygiene.ts";
+import {
+	currentBootId,
+	isProcessAlive,
+	isSameBoot,
+	isTempOwnerAlive,
+	listProjectDirs,
+	readTempOwnerMarker,
+} from "../isolation/temp-hygiene.ts";
 import {
 	isPathInside,
 	normalizeWorktreeSnapshot,
@@ -51,18 +57,10 @@ export const PARKED_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1_000;
 /** Result excerpts are for status display after restore, not full transcripts. */
 const RESULT_SUMMARY_MAX_CHARS = 4_000;
 
-/** Boot-id comparisons allow this much slack. Uptime is reported at
- * second granularity and wall-clock adjustments (NTP steps, suspend accounting
- * that differs per platform) move the derived timestamp a little between
- * processes. A reboot moves it by the whole previous uptime, so the distinction
- * that matters here survives a tolerance this wide. */
-const BOOT_ID_TOLERANCE_MS = 60_000;
-
 interface ThreadResultSummary {
 	agent: string;
 	task: string;
 	exitCode: number;
-	failed: boolean;
 	stopReason?: string;
 	usage: UsageStats;
 	model?: string;
@@ -98,15 +96,9 @@ export interface ThreadRecord {
 	resultSummary?: ThreadResultSummary;
 }
 
-/** Approximate timestamp of the machine's current boot. */
-function currentBootId(now = Date.now()): number {
-	return Math.round(now - uptime() * 1_000);
-}
-
 /** Only verified process identities from this boot can authorize signaling. */
 export function isCurrentBoot(record: ThreadRecord, now = Date.now()): boolean {
-	if (record.bootId === undefined) return false;
-	return Math.abs(record.bootId - currentBootId(now)) <= BOOT_ID_TOLERANCE_MS;
+	return isSameBoot(record.bootId, now);
 }
 
 interface ThreadsManifest {
@@ -143,7 +135,6 @@ function normalizeResultSummary(value: unknown): ThreadResultSummary | undefined
 		agent: raw.agent,
 		task: typeof raw.task === "string" ? raw.task : raw.agent,
 		exitCode: typeof raw.exitCode === "number" ? raw.exitCode : 0,
-		failed: raw.failed === true,
 		...(typeof raw.stopReason === "string" && raw.stopReason ? { stopReason: raw.stopReason } : {}),
 		usage: normalizeUsage(raw.usage),
 		...(typeof raw.model === "string" && raw.model ? { model: raw.model } : {}),
@@ -176,7 +167,7 @@ function normalizeRecord(value: unknown): ThreadRecord | undefined {
 		agentName: raw.agentName,
 		task: raw.task,
 		cwd: raw.cwd,
-		...(typeof raw.parentCwd === "string" && isAbsolute(raw.parentCwd) && resolve(raw.parentCwd) === raw.parentCwd
+		...(typeof raw.parentCwd === "string" && isCanonicalAbsolute(raw.parentCwd)
 			? { parentCwd: raw.parentCwd } : {}),
 		executionCwd: raw.executionCwd,
 		...(typeof raw.thinkingLevel === "string" && raw.thinkingLevel ? { thinkingLevel: raw.thinkingLevel } : {}),
@@ -228,10 +219,8 @@ async function validateThreadRecord(
 	record: ThreadRecord,
 ): Promise<boolean> {
 	if (
-		!isAbsolute(record.cwd) ||
-		!isAbsolute(record.executionCwd) ||
-		record.cwd !== resolve(record.cwd) ||
-		record.executionCwd !== resolve(record.executionCwd) ||
+		!isCanonicalAbsolute(record.cwd) ||
+		!isCanonicalAbsolute(record.executionCwd) ||
 		!samePath(dirname(manifestPath), getProjectRoot(configPath, record.cwd))
 	) {
 		return false;
@@ -244,8 +233,8 @@ async function validateThreadRecord(
 	const worktree = record.worktree;
 	if (!worktree || !await isManagedWorktreeLayout(configPath, record.cwd, worktree)) return false;
 	if (
-		!isAbsolute(worktree.originalCwd) || worktree.originalCwd !== resolve(worktree.originalCwd) ||
-		!isAbsolute(worktree.originalRoot) || worktree.originalRoot !== resolve(worktree.originalRoot) ||
+		!isCanonicalAbsolute(worktree.originalCwd) ||
+		!isCanonicalAbsolute(worktree.originalRoot) ||
 		!isPathInside(worktree.originalRoot, worktree.originalCwd)
 	) return false;
 	const restoredCwd = join(worktree.worktreePath, relative(worktree.originalRoot, worktree.originalCwd));
@@ -294,27 +283,35 @@ async function validatedManifestRecords(
 
 /** Manifest paths of every project that has a durable root. */
 function projectManifestPaths(durableRoot: string): string[] {
-	try {
-		return readdirSync(durableRoot, { withFileTypes: true })
-			.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && !entry.name.endsWith(".lock"))
-			.map((entry) => join(durableRoot, entry.name, THREADS_MANIFEST_FILE_NAME));
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-		throw error;
-	}
+	return listProjectDirs(durableRoot, { throwOnError: true })
+		.map((projectDir) => join(projectDir, THREADS_MANIFEST_FILE_NAME));
+}
+
+async function readValidatedManifest(configPath: string, path: string): Promise<ThreadRecord[]> {
+	return withExistingManifestMutation(path, [], async () => {
+		const manifest = await readManifest(path);
+		const validated = await validatedManifestRecords(configPath, path, manifest.records);
+		if (validated.length !== manifest.sourceCount) await writeManifest(path, validated);
+		return validated;
+	});
 }
 
 /** Every parked record across all projects. Session restore filters to the
- * current checkout; state-root sweeps still need references from anywhere. */
-export async function readThreadRecords(configPath: string): Promise<ThreadRecord[]> {
+ * current checkout; state-root sweeps still need references from anywhere.
+ * When `tolerateCorrupt` is true (used only for startup restoration, never for
+ * deleting sweeps), a corrupt manifest in one project does not block restoring
+ * healthy projects. */
+export async function readThreadRecords(
+	configPath: string,
+	options: { tolerateCorrupt?: boolean } = {},
+): Promise<ThreadRecord[]> {
+	const paths = projectManifestPaths(getSubagentsRoot(configPath));
 	const manifests = await Promise.all(
-		projectManifestPaths(getSubagentsRoot(configPath))
-			.map((path) => withManifestMutation(path, async () => {
-				const manifest = await readManifest(path);
-				const validated = await validatedManifestRecords(configPath, path, manifest.records);
-				if (validated.length !== manifest.sourceCount) await writeManifest(path, validated);
-				return validated;
-			})),
+		paths.map((path) =>
+			options.tolerateCorrupt
+				? readValidatedManifest(configPath, path).catch(() => [] as ThreadRecord[])
+				: readValidatedManifest(configPath, path),
+		),
 	);
 	return manifests.flat();
 }
@@ -324,18 +321,11 @@ async function writeManifest(path: string, records: readonly ThreadRecord[]): Pr
 		await rm(path, { force: true });
 		return;
 	}
-	await mkdir(dirname(path), { recursive: true });
-	const temporaryPath = `${path}.${process.pid}.${Date.now()}.tmp`;
-	try {
-		const manifest: ThreadsManifest = {
-			version: THREADS_MANIFEST_VERSION,
-			records: [...records],
-		};
-		await writeFile(temporaryPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-		await replaceManifestFile(temporaryPath, path);
-	} finally {
-		await rm(temporaryPath, { force: true }).catch(() => undefined);
-	}
+	const manifest: ThreadsManifest = {
+		version: THREADS_MANIFEST_VERSION,
+		records: [...records],
+	};
+	await writeJsonAtomically(path, manifest);
 }
 
 export async function upsertThreadRecord(configPath: string, record: ThreadRecord): Promise<void> {
@@ -354,7 +344,7 @@ export async function upsertThreadRecord(configPath: string, record: ThreadRecor
 
 export async function removeThreadRecord(configPath: string, identity: string, cwd: string): Promise<void> {
 	const path = getThreadsManifestPath(configPath, cwd);
-	await withManifestMutation(path, async () => {
+	await withExistingManifestMutation(path, undefined, async () => {
 		const records = await readManifestRecords(path);
 		const next = records.filter((record) => record.durableId !== identity);
 		if (next.length === records.length) return;
@@ -367,13 +357,11 @@ function truncateSummary(text: string): string {
 	return `${text.slice(0, RESULT_SUMMARY_MAX_CHARS - 1)}…`;
 }
 
-function summarizeResult(result: SingleResult): ThreadResultSummary | undefined {
-	if (!result) return undefined;
+function summarizeResult(result: SingleResult): ThreadResultSummary {
 	return {
 		agent: result.agent,
 		task: result.task,
 		exitCode: result.exitCode,
-		failed: isFailedResult(result),
 		...(result.stopReason ? { stopReason: result.stopReason } : {}),
 		usage: result.usage,
 		...(result.model ? { model: result.model } : {}),
@@ -456,14 +444,16 @@ export async function discardRecordArtifacts(record: ThreadRecord): Promise<void
 }
 
 /** Drop records past their retention age along with their artifacts. Runs at
- * session start; the fixed age honors the no-config-knobs policy. */
+ * session start; the fixed age honors the no-config-knobs policy. Heavy Git
+ * and filesystem removals run after releasing the cross-process manifest lock. */
 export async function pruneThreadRecords(
 	configPath: string,
 	now = Date.now(),
 ): Promise<void> {
 	const durableRoot = getSubagentsRoot(configPath);
 	for (const path of projectManifestPaths(durableRoot)) {
-		await withManifestMutation(path, async () => {
+		const expired: ThreadRecord[] = [];
+		await withExistingManifestMutation(path, undefined, async () => {
 			const manifest = await readManifest(path);
 			const records = manifest.records;
 			if (manifest.sourceCount === 0) return;
@@ -480,10 +470,11 @@ export async function pruneThreadRecords(
 					continue;
 				}
 				changed = true;
-				await discardRecordArtifacts(record);
+				expired.push(record);
 			}
 			if (changed) await writeManifest(path, kept);
 		});
+		for (const record of expired) await discardRecordArtifacts(record);
 	}
 }
 
@@ -525,7 +516,7 @@ function isIdleSince(root: string, cutoffMs: number, now: number): boolean {
 	while (stack.length > 0) {
 		const dir = stack.pop()!;
 		const owner = readTempOwnerMarker(dir);
-		if (owner && isProcessAlive(owner.pid)) return false;
+		if (owner && isTempOwnerAlive(owner)) return false;
 		let entries: Dirent[];
 		try {
 			entries = readdirSync(dir, { withFileTypes: true });
@@ -533,6 +524,8 @@ function isIdleSince(root: string, cutoffMs: number, now: number): boolean {
 			continue;
 		}
 		for (const entry of entries) {
+			// Never follow symlinks/junctions (e.g. linked node_modules) into external trees.
+			if (entry.isSymbolicLink()) continue;
 			const path = join(dir, entry.name);
 			let mtime: number;
 			try {
@@ -546,7 +539,7 @@ function isIdleSince(root: string, cutoffMs: number, now: number): boolean {
 				if (mtime >= cutoffMs) return false;
 				sawTimestamp = true;
 			}
-			if (entry.isDirectory() && !entry.isSymbolicLink()) stack.push(path);
+			if (entry.isDirectory()) stack.push(path);
 		}
 	}
 	return sawTimestamp;
@@ -563,20 +556,12 @@ export async function pruneStaleProjectRoots(
 	const now = options.now ?? Date.now();
 	const referenced = options.referenced ?? await readReferencedDurablePaths(configPath);
 	const root = getSubagentsRoot(configPath);
-	let projects: Dirent[];
-	try {
-		projects = readdirSync(root, { withFileTypes: true });
-	} catch {
-		return [];
-	}
 	const removed: string[] = [];
-	for (const project of projects) {
-		if (!project.isDirectory() || project.isSymbolicLink() || project.name.endsWith(".lock")) continue;
-		const projectDir = join(root, project.name);
+	for (const projectDir of listProjectDirs(root)) {
 		if (containsReferencedPath(projectDir, referenced)) continue;
 		if (!isIdleSince(projectDir, now - PROJECT_ROOT_MAX_AGE_MS, now)) continue;
 		await rm(projectDir, { recursive: true, force: true }).catch(() => undefined);
-		if (!existsSync(projectDir)) removed.push(project.name);
+		if (!existsSync(projectDir)) removed.push(basename(projectDir));
 	}
 	return removed;
 }

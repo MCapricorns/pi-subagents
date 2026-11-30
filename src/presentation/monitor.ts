@@ -431,9 +431,11 @@ export class MonitorStore {
 	beginTurn(): void {
 		// Clear finished runs from a previous turn, but keep active and parked
 		// threads so concurrent work is not wiped between parent turns.
-		this.runs = this.runs.filter(
+		const next = this.runs.filter(
 			(r) => isRunActiveStatus(r.status) || r.status === "parked",
 		);
+		if (next.length === this.runs.length) return;
+		this.runs = next;
 		this.notify();
 	}
 
@@ -572,9 +574,11 @@ export class MonitorStore {
 	): void {
 		const run = this.find(id);
 		if (!run) return;
+		const nextWorktreeId = worktreeId ?? run.worktreeId;
+		if (run.isolation === isolation && run.integrationStatus === integrationStatus && run.worktreeId === nextWorktreeId) return;
 		run.isolation = isolation;
 		run.integrationStatus = integrationStatus;
-		if (worktreeId) run.worktreeId = worktreeId;
+		run.worktreeId = nextWorktreeId;
 		this.notify();
 	}
 
@@ -592,6 +596,7 @@ export class MonitorStore {
 	 * into the next session). Does not reset the id counter so in-flight
 	 * finishRun calls from the old session remain safe no-ops. */
 	clear(): void {
+		if (this.runs.length === 0) return;
 		this.runs = [];
 		this.notify();
 	}

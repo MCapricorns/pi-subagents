@@ -27,8 +27,8 @@ function installHiddenConsole() {
 			const hasArgsSlot = Array.isArray(args[1]) || (args[1] == null && args.length > 2);
 			const index = name !== "execSync" && hasArgsSlot ? 2 : 1;
 			const options = args[index];
-			// Leave invalid options to Node's normal argument validation.
-			if (options == null || typeof options === "object") {
+			// Leave invalid options (such as null, arrays, or primitives) to Node's normal argument validation.
+			if (options === undefined || (typeof options === "object" && options !== null && !Array.isArray(options))) {
 				args[index] = { ...options, windowsHide: true, detached: false };
 			}
 			return original.apply(this, args);

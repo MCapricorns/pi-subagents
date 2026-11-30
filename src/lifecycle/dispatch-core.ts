@@ -12,7 +12,7 @@ import { createBackgroundDispatcher } from "./thread-lifecycle.ts";
 import { getResultError, type SingleResult, type SubagentDetails, type SubagentLiveEvent } from "../execution/spawn.ts";
 import { formatTaskSummary, formatToolActivity, monitor } from "../presentation/monitor.ts";
 import type { StartBackgroundInternal, DispatchEnvironment } from "./thread-shared.ts";
-import { persistThreadCheckpoint } from "./thread-shared.ts";
+import { persistThreadCheckpoint, safeNotify } from "./thread-shared.ts";
 import type { SubagentRuntime } from "./runtime.ts";
 import { runAutomaticCleanup } from "../isolation/cleanup.ts";
 
@@ -55,7 +55,8 @@ export function createDispatchCore(runtime: SubagentRuntime): DispatchCore {
 		const icon = status === "done" ? "✓" : "✗";
 		const result = runtime.threads.get(runId)?.lastResult;
 		const error = status === "failed" ? result ? getResultError(result) : "No failure reason was recorded." : undefined;
-		environmentRef.current?.ctx.ui.notify(
+		safeNotify(
+			environmentRef.current?.ctx.ui,
 			`${icon} #${run.id} ${monitor.summarize(run)}${error ? ` · ${formatTaskSummary(error, 300, false)}` : ""}`,
 			status === "done" ? "info" : "error",
 		);

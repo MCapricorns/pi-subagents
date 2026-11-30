@@ -50,7 +50,7 @@ pi install npm:@ferris1225/pi-subagents
 2. Run `/subagents-setup` and choose models for **Researcher** and **Worker**.
 3. Give main your task. It dispatches subagents on its own.
 
-Requires **Pi ≥ 1.5.2** and **Node.js ≥ 22.19.0**.
+Requires **Pi ≥ 1.7.0** and **Node.js ≥ 22.19.0**.
 
 ## Setup menu
 
@@ -75,8 +75,8 @@ Subagents · models & thinking
 - A pinned model that is no longer available shows `[unavailable]` and pauses
   that role until you pick another. Main is never used as a silent fallback.
 
-Settings live in `~/.pi/agent/pi-subagents.json` (`PI_CODING_AGENT_DIR`
-overrides the directory):
+Settings live in `~/.pi/agent/pi-subagents.json` (`--agent-dir` or
+`PI_CODING_AGENT_DIR` overrides the directory):
 
 ```json
 {
@@ -154,9 +154,10 @@ subagent({
 ## Isolation and control
 
 - Workers run in a detached Git worktree by default, snapshotting tracked and
-  untracked non-ignored files (including uncommitted work). Researchers use
-  your directory. Without a committed HEAD, isolation falls back to shared and
-  says so. Force either with `isolation: "worktree" | "shared"`.
+  untracked non-ignored files (including uncommitted work). Researchers are
+  read-only and always use your directory (`shared`). Without a committed HEAD,
+  automatic worker isolation falls back to `shared` and says so. Force a
+  worker's mode with `isolation: "worktree" | "shared"`.
 - Integration applies only each worker's delta, one at a time per repository.
   Failures keep recovery artifacts. Worktrees isolate Git state, not permissions.
 - **Escape** stops unfinished workers and shows their time, usage, and worktree
@@ -183,8 +184,8 @@ npm ci
 npm run check   # tsc + knip unused-code checks, then the test suite
 ```
 
-`npm ci` installs a pre-commit hook that runs the same check on staged files
-(`npm run check:staged` for custom hooks). Native integration tests use a local
+`npm ci` installs a pre-commit hook that runs the unused-code checks
+(`tsc` + `knip`) on staged files (`npm run check:staged` for custom hooks). Native integration tests use a local
 fixture provider, so they make no paid model calls. Pushes to `main` run CI on
 Windows, macOS, and Linux; a new version on `main` is published to npm with a
 GitHub Release.

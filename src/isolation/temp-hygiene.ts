@@ -22,9 +22,40 @@
  */
 
 import { type Dirent, lstatSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { uptime } from "node:os";
 import { join } from "node:path";
 
 export const TEMP_OWNER_FILE_NAME = "owner.json";
+
+/** Boot-id comparisons allow this much slack. Uptime is reported at
+ * second granularity and wall-clock adjustments (NTP steps, suspend accounting
+ * that differs per platform) move the derived timestamp a little between
+ * processes. A reboot moves it by the whole previous uptime. */
+const BOOT_ID_TOLERANCE_MS = 60_000;
+
+/** Approximate timestamp of the machine's current boot. */
+export function currentBootId(now = Date.now()): number {
+	return Math.round(now - uptime() * 1_000);
+}
+
+/** True when a recorded boot timestamp matches the current OS boot. */
+export function isSameBoot(recordedBootId: number | undefined, now = Date.now()): boolean {
+	return recordedBootId !== undefined && Math.abs(recordedBootId - currentBootId(now)) <= BOOT_ID_TOLERANCE_MS;
+}
+
+/** List direct non-symlink, non-lock project directories under a durable root. */
+export function listProjectDirs(durableRoot: string, options: { throwOnError?: boolean } = {}): string[] {
+	let entries: Dirent[];
+	try {
+		entries = readdirSync(durableRoot, { withFileTypes: true });
+	} catch (error) {
+		if (!options.throwOnError || (error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
+	}
+	return entries
+		.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && !entry.name.endsWith(".lock"))
+		.map((entry) => join(durableRoot, entry.name));
+}
 
 /** Transient directories created under `<project>/tmp`: the child prompt
  * copies (`pi-subagents-*`). The singular `pi-subagent-` prefixes below belong
@@ -46,6 +77,7 @@ const UNMARKED_TEMP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
 interface TempOwner {
 	pid: number;
 	createdAt: number;
+	bootId?: number;
 }
 
 export function isProcessAlive(pid: number): boolean {
@@ -59,12 +91,20 @@ export function isProcessAlive(pid: number): boolean {
 	}
 }
 
+/** True when the owner marker still refers to a live process from the same boot.
+ * Legacy markers without a bootId fall back to PID liveness. */
+export function isTempOwnerAlive(owner: TempOwner): boolean {
+	if (owner.bootId !== undefined && !isSameBoot(owner.bootId)) return false;
+	return isProcessAlive(owner.pid);
+}
+
 /** Best-effort marker write; a missing marker only delays cleanup. */
-export function writeTempOwnerMarker(dir: string, now = Date.now()): void {
+export function writeTempOwnerMarker(dir: string): void {
 	try {
+		const now = Date.now();
 		writeFileSync(
 			join(dir, TEMP_OWNER_FILE_NAME),
-			`${JSON.stringify({ pid: process.pid, createdAt: now } satisfies TempOwner)}\n`,
+			`${JSON.stringify({ pid: process.pid, createdAt: now, bootId: currentBootId(now) } satisfies TempOwner)}\n`,
 			"utf8",
 		);
 	} catch {
@@ -76,7 +116,11 @@ export function readTempOwnerMarker(dir: string): TempOwner | undefined {
 	try {
 		const parsed = JSON.parse(readFileSync(join(dir, TEMP_OWNER_FILE_NAME), "utf8")) as Partial<TempOwner>;
 		if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return undefined;
-		return { pid: parsed.pid, createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0 };
+		return {
+			pid: parsed.pid,
+			createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0,
+			...(typeof parsed.bootId === "number" && Number.isFinite(parsed.bootId) ? { bootId: parsed.bootId } : {}),
+		};
 	} catch {
 		return undefined;
 	}
@@ -84,14 +128,12 @@ export function readTempOwnerMarker(dir: string): TempOwner | undefined {
 
 interface SweepOptions {
 	now?: number;
-	/** Injectable pid liveness probe for tests. */
-	isAlive?: (pid: number) => boolean;
-	/** Override the unmarked-directory age cap for tests. */
-	unmarkedMaxAgeMs?: number;
-	/** Directory-name prefixes this sweep owns; defaults to the transient set. */
-	prefixes?: readonly string[];
 	/** Directories a durable record still claims. Kept whatever their owner. */
 	keep?: (path: string) => boolean;
+	/** Optional callback invoked right before a directory is removed, returning a metric passed to onRemoved on success. */
+	measureBeforeRemove?: (path: string) => number;
+	/** Invoked with the pre-removal metric when a directory is actually removed. */
+	onRemoved?: (measured: number) => void;
 }
 
 function removeDir(path: string): boolean {
@@ -112,24 +154,20 @@ function directoryAgeMs(entry: Dirent, dir: string, now: number): number | undef
 	}
 }
 
-/** Remove dead-owner and old-unmarked directories under `rootDir`.
- * Returns how many directories were removed. */
+/** Remove dead-owner and old-unmarked directories under `rootDir`. */
 function sweepOrphanTempDirs(
 	rootDir: string,
+	prefixes: readonly string[],
 	options: SweepOptions = {},
-): number {
+): void {
 	const now = options.now ?? Date.now();
-	const isAlive = options.isAlive ?? isProcessAlive;
-	const unmarkedMaxAgeMs = options.unmarkedMaxAgeMs ?? UNMARKED_TEMP_MAX_AGE_MS;
-	const prefixes = options.prefixes ?? TEMP_DIR_PREFIXES;
 	let entries: Dirent[];
 	try {
-		if (!lstatSync(rootDir).isDirectory()) return 0;
+		if (!lstatSync(rootDir).isDirectory()) return;
 		entries = readdirSync(rootDir, { withFileTypes: true });
 	} catch {
-		return 0;
+		return;
 	}
-	let removed = 0;
 	for (const entry of entries) {
 		if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
 		if (!prefixes.some((prefix) => entry.name.startsWith(prefix))) continue;
@@ -138,16 +176,19 @@ function sweepOrphanTempDirs(
 		const owner = readTempOwnerMarker(path);
 		if (owner) {
 			// An unmarked fresh sibling race is impossible here: the marker is
-			// written immediately after mkdtemp. A marked dir dies only with its
-			// owning process.
-			if (isAlive(owner.pid)) continue;
-			if (removeDir(path)) removed++;
+			// written immediately after mkdtemp. A marked dir dies with its owning
+			// process (or across a reboot once bootId changes).
+			if (isTempOwnerAlive(owner)) continue;
+			const measured = options.measureBeforeRemove?.(path) ?? 0;
+			if (removeDir(path)) options.onRemoved?.(measured);
 			continue;
 		}
 		const ageMs = directoryAgeMs(entry, rootDir, now);
-		if (ageMs !== undefined && ageMs > unmarkedMaxAgeMs && removeDir(path)) removed++;
+		if (ageMs !== undefined && ageMs > UNMARKED_TEMP_MAX_AGE_MS) {
+			const measured = options.measureBeforeRemove?.(path) ?? 0;
+			if (removeDir(path)) options.onRemoved?.(measured);
+		}
 	}
-	return removed;
 }
 
 /** Sweep every project's transient tmp directory under the durable extension
@@ -155,19 +196,10 @@ function sweepOrphanTempDirs(
 export function sweepProjectTempDirs(
 	durableRoot: string,
 	options: SweepOptions = {},
-): number {
-	let projects: Dirent[];
-	try {
-		projects = readdirSync(durableRoot, { withFileTypes: true });
-	} catch {
-		return 0;
+): void {
+	for (const projectDir of listProjectDirs(durableRoot)) {
+		sweepOrphanTempDirs(join(projectDir, "tmp"), TEMP_DIR_PREFIXES, options);
 	}
-	let removed = 0;
-	for (const project of projects) {
-		if (!project.isDirectory() || project.isSymbolicLink()) continue;
-		removed += sweepOrphanTempDirs(join(durableRoot, project.name, "tmp"), options);
-	}
-	return removed;
 }
 
 /** Sweep every project's retained sessions and isolated worktrees whose owning
@@ -183,23 +215,11 @@ export function sweepProjectTempDirs(
 export function sweepProjectDurableDirs(
 	durableRoot: string,
 	options: SweepOptions = {},
-): number {
-	let projects: Dirent[];
-	try {
-		projects = readdirSync(durableRoot, { withFileTypes: true });
-	} catch {
-		return 0;
-	}
-	let removed = 0;
-	for (const project of projects) {
-		if (!project.isDirectory() || project.isSymbolicLink()) continue;
+): void {
+	for (const projectDir of listProjectDirs(durableRoot)) {
 		for (const subdir of DURABLE_SUBDIRS) {
-			removed += sweepOrphanTempDirs(join(durableRoot, project.name, subdir), {
-				...options,
-				prefixes: options.prefixes ?? DURABLE_DIR_PREFIXES,
-			});
+			sweepOrphanTempDirs(join(projectDir, subdir), DURABLE_DIR_PREFIXES, options);
 		}
 	}
-	return removed;
 }
 

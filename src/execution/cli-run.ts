@@ -15,17 +15,29 @@ import { terminateProcessTree } from "./process-tree.ts";
 import { asPlainTextPrompt, emptyUsage, type RunControl, type AttemptControl, type RunResult, type SteeringReceipt, type SubagentLiveEvent } from "./run-control.ts";
 
 const DEPTH_ENV_VAR = "PI_SUBAGENT_DEPTH";
+const PROGRAM_RESUME_TOKEN_ENV = "OSC7577_TOKEN";
 /** Every tool of an MCP server shares this prefix, whatever its exposure. */
 const MCP_TOOL_PREFIX = "mcp__";
 const SUBAGENT_KILL_GRACE_MS = 5_000;
+/** Brief grace after child exit to drain buffered stdio before breaking inherited pipes. */
+const EXIT_CLOSE_GRACE_MS = 500;
 const CLI_STARTUP_TIMEOUT_MS = 60_000;
 const MAX_REFERENCED_FILES = 20;
+const MAX_FAILED_TOOLS = 50;
+const MAX_STDOUT_LINE_CHARS = 16 * 1024 * 1024;
 export const CHILD_STDERR_MAX_CHARS = 32_000;
 const HIDDEN_CONSOLE_PATH = fileURLToPath(new URL("./hidden-console.cjs", import.meta.url));
 
 /** Preload before Node starts Pi; descendants inherit the same console policy. */
 function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	const childEnv: NodeJS.ProcessEnv = { ...env, [DEPTH_ENV_VAR]: String(currentSubagentDepth(env) + 1) };
+	// Match Pi 1.7's OSC 7577 policy: never pass the terminal resume token to children.
+	delete childEnv[PROGRAM_RESUME_TOKEN_ENV];
+	if (process.platform === "win32") {
+		for (const key of Object.keys(childEnv)) {
+			if (key.toUpperCase() === PROGRAM_RESUME_TOKEN_ENV) delete childEnv[key];
+		}
+	}
 	if (process.platform === "win32") {
 		const preload = `--require ${JSON.stringify(HIDDEN_CONSOLE_PATH.replaceAll("\\", "/"))}`;
 		childEnv.NODE_OPTIONS = [env.NODE_OPTIONS, preload].filter(Boolean).join(" ");
@@ -78,12 +90,20 @@ async function prepareSessionCwd(file: string, sessionId: string, cwd: string): 
 /** Resolve how to invoke the same pi build as the current process. */
 function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	const currentScript = process.argv[1];
-	const isBunVirtualScript = currentScript?.startsWith("/$bunfs/root/");
+	const isBunVirtualScript = currentScript !== undefined && (
+		currentScript.startsWith("/$bunfs/root/") ||
+		/(?:^|[\\/])(?:~BUN|%7EBUN)(?:[\\/]|$)/iu.test(currentScript)
+	);
+	const execName = basename(process.execPath).toLowerCase();
+	const isGenericRuntime = /^(node|bun)(\.exe)?$/.test(execName);
+	// Standalone compiled Pi binaries (Bun single-file or Node SEA) invoke
+	// process.execPath directly instead of forwarding process.argv[1].
+	if (!isGenericRuntime && (!currentScript || isBunVirtualScript || resolve(currentScript) === resolve(process.execPath))) {
+		return { command: process.execPath, args };
+	}
 	if (currentScript && !isBunVirtualScript && existsSync(currentScript)) {
 		return { command: process.execPath, args: [currentScript, ...args] };
 	}
-	const execName = basename(process.execPath).toLowerCase();
-	const isGenericRuntime = /^(node|bun)(\.exe)?$/.test(execName);
 	if (!isGenericRuntime) return { command: process.execPath, args };
 	return { command: "pi", args };
 }
@@ -248,7 +268,8 @@ export default function (pi) {
    if (readOnly && (active.has(name) || tool.exposure === "codemode" || tool.exposure === "deferred")) next.push(name);
   }
   if (next.length !== active.size || next.some(name => !active.has(name))) pi.setActiveTools(next);
-  return [...approved].every(name => registered.has(name));
+  // Only MCP tools register lazily; do not spin 10s waiting for non-MCP tools absent in this child.
+  return [...approved].every(name => !name.startsWith("mcp__") || registered.has(name));
  };
  pi.on("before_agent_start", async () => {
   // Match Pi's bounded first-prompt wait for direct MCP tools. These tools
@@ -296,6 +317,7 @@ export default function (pi) {
 		let lastActivityAt = Date.now();
 		let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
 		let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
+		let exitDrainTimer: ReturnType<typeof setTimeout> | undefined;
 		let idleTimer: ReturnType<typeof setInterval> | undefined;
 		let startupTimer: ReturnType<typeof setTimeout> | undefined;
 		let nextRequestId = 0;
@@ -307,12 +329,26 @@ export default function (pi) {
 		const emit = (event: SubagentLiveEvent): void => {
 			try { onLive?.(event); } catch { /* Observers do not own the child lifecycle. */ }
 		};
+		const clearTimers = (): void => {
+			if (startupTimer) { clearTimeout(startupTimer); startupTimer = undefined; }
+			if (idleTimer) { clearInterval(idleTimer); idleTimer = undefined; }
+			if (forceKillTimer) { clearTimeout(forceKillTimer); forceKillTimer = undefined; }
+			if (shutdownTimer) { clearTimeout(shutdownTimer); shutdownTimer = undefined; }
+			if (exitDrainTimer) { clearTimeout(exitDrainTimer); exitDrainTimer = undefined; }
+		};
 		const terminate = (): void => {
 			if (closed || forceKillTimer) return;
 			terminateProcessTree(proc, false, processGroup);
 			forceKillTimer = setTimeout(() => {
-				if (!closed) terminateProcessTree(proc, true, processGroup);
+				if (closed) return;
+				terminateProcessTree(proc, true, processGroup);
+				if (proc.exitCode != null || proc.signalCode != null) {
+					proc.stdout?.destroy();
+					proc.stderr?.destroy();
+					finishClose(proc.exitCode, proc.signalCode);
+				}
 			}, SUBAGENT_KILL_GRACE_MS);
+			forceKillTimer.unref?.();
 		};
 		const attempt: AttemptControl = {
 			steer(message) {
@@ -333,8 +369,10 @@ export default function (pi) {
 				});
 			},
 			async stop(reason = "Subagent was aborted") {
-				if (!closed) {
+				if (!closed && !stopping) {
 					stopping = true;
+					if (startupTimer) { clearTimeout(startupTimer); startupTimer = undefined; }
+					if (idleTimer) { clearInterval(idleTimer); idleTimer = undefined; }
 					result.exitCode = 1;
 					result.stopReason = "aborted";
 					result.errorMessage = reason;
@@ -348,14 +386,17 @@ export default function (pi) {
 		if (token !== undefined) control?.attach(token, attempt);
 		if (proc.pid !== undefined) control?.noteChildPid(proc.pid);
 		control?.markStarting();
-		const addUsage = (usage: Partial<Usage> | undefined): void => {
-			if (!usage) return;
+		const addUsage = (usage: Partial<Usage> | undefined, updateContext: boolean): boolean => {
+			if (!usage) return false;
 			result.usage.input += usage.input ?? 0;
 			result.usage.output += usage.output ?? 0;
 			result.usage.cacheRead += usage.cacheRead ?? 0;
 			result.usage.cacheWrite += usage.cacheWrite ?? 0;
 			result.usage.cost += usage.cost?.total ?? 0;
-			result.usage.contextTokens = usage.totalTokens ?? result.usage.contextTokens;
+			if (updateContext && typeof usage.totalTokens === "number" && usage.totalTokens > 0) {
+				result.usage.contextTokens = usage.totalTokens;
+			}
+			return true;
 		};
 		const processLine = (line: string): void => {
 			let record: any;
@@ -370,7 +411,7 @@ export default function (pi) {
 				return;
 			}
 			if (record?.type === "response") {
-				if (record.id === "initial-prompt" && (!record.success || record.data?.disposition === "handled")) {
+				if (record.id === "initial-prompt" && (!record.success || record.data?.disposition === "handled") && !stopping && !closed && !settled) {
 					result.dispatchFailed = true;
 					result.errorMessage = record.error || "Subagent prompt was handled without starting a run.";
 					terminate();
@@ -395,7 +436,7 @@ export default function (pi) {
 			if (!event || typeof event !== "object") return;
 			if (event.type === "agent_start" || event.type === "turn_start") {
 				result.activityObserved = true;
-				if (startupTimer) clearTimeout(startupTimer);
+				if (startupTimer) { clearTimeout(startupTimer); startupTimer = undefined; }
 				if (!stopping) {
 					if (token !== undefined) control?.updateAttemptPhase(token, "running");
 					emit({ kind: "status", status: "running" });
@@ -409,7 +450,9 @@ export default function (pi) {
 				emit({ kind: "tool_start", toolName: event.toolName, args: event.args });
 			} else if (event.type === "tool_execution_end") {
 				emit({ kind: "tool_end", toolName: event.toolName, isError: event.isError });
-				if (event.isError) (result.failedTools ??= []).push({ toolName: event.toolName, error: extractToolErrorText(event.result?.content) });
+				if (event.isError && (result.failedTools?.length ?? 0) < MAX_FAILED_TOOLS) {
+					(result.failedTools ??= []).push({ toolName: event.toolName, error: extractToolErrorText(event.result?.content) });
+				}
 			} else if (event.type === "message_end" && event.message) {
 				result.activityObserved = true;
 				const message = event.message;
@@ -419,20 +462,24 @@ export default function (pi) {
 					if (content.some((part) => part.text.trim())) lastAnswer = latest;
 					result.messages = lastAnswer && lastAnswer !== latest ? [lastAnswer, latest] : [latest];
 					result.usage.turns++;
-					addUsage(message.usage);
+					addUsage(message.usage, true);
 					if (message.provider && message.model) result.model = message.provider + "/" + message.model;
 					if (!stopping && !idleTimedOut && !result.dispatchFailed) {
 						result.stopReason = message.stopReason;
 						result.errorMessage = message.errorMessage;
 					}
-				} else if (message.role === "toolResult") addUsage(message.usage);
-				emit({ kind: "usage", usage: { ...result.usage }, model: result.model });
+					emit({ kind: "usage", usage: { ...result.usage }, model: result.model });
+				} else if (message.role === "toolResult" && addUsage(message.usage, false)) {
+					emit({ kind: "usage", usage: { ...result.usage }, model: result.model });
+				}
 			} else if (event.type === "compaction_end") {
-				addUsage(event.result?.usage);
-				emit({ kind: "usage", usage: { ...result.usage }, model: result.model });
+				if (addUsage(event.result?.usage, false)) {
+					emit({ kind: "usage", usage: { ...result.usage }, model: result.model });
+				}
 			} else if (event.type === "agent_settled") {
 				settled = true;
-				if (startupTimer) clearTimeout(startupTimer);
+				if (startupTimer) { clearTimeout(startupTimer); startupTimer = undefined; }
+				if (idleTimer) { clearInterval(idleTimer); idleTimer = undefined; }
 				if (event.aborted && !stopping) {
 					result.stopReason = "aborted";
 					result.errorMessage ??= "Subagent was aborted";
@@ -444,32 +491,33 @@ export default function (pi) {
 				proc.stdin.end();
 				// Pi disposes its runtime (extensions, MCP servers) after stdin EOF.
 				// Ending a slow disposal is our own shutdown, not a child failure.
-				if (!closed) shutdownTimer ??= setTimeout(() => {
-					postSettlementKill = true;
-					terminate();
-				}, SUBAGENT_KILL_GRACE_MS);
+				if (!closed) {
+					shutdownTimer ??= setTimeout(() => {
+						postSettlementKill = true;
+						terminate();
+					}, SUBAGENT_KILL_GRACE_MS);
+					shutdownTimer.unref?.();
+				}
 			}
 		};
 		const stdoutDecoder = new StringDecoder("utf8");
 		const stderrDecoder = new StringDecoder("utf8");
 		let stdoutBuffer = "";
+		let stdoutLineOverflow = false;
 		const onAbort = (): void => { void attempt.stop("Subagent was aborted"); };
-		proc.once("error", (error) => {
-			result.dispatchFailed = true;
-			result.errorMessage ??= "Failed to start the sub-agent process: " + error.message;
-		});
-		proc.once("close", (code, exitSignal) => {
+		const finishClose = (code: number | null, exitSignal: NodeJS.Signals | null): void => {
+			if (closed) return;
 			closed = true;
+			clearTimers();
 			for (const pending of pendingSteers.values()) pending.reject(new Error("Subagent exited before acknowledging the message."));
 			pendingSteers.clear();
-			if (startupTimer) clearTimeout(startupTimer);
-			if (idleTimer) clearInterval(idleTimer);
-			if (forceKillTimer) clearTimeout(forceKillTimer);
-			if (shutdownTimer) clearTimeout(shutdownTimer);
 			signal?.removeEventListener("abort", onAbort);
-			stdoutBuffer += stdoutDecoder.end();
+			if (!stdoutLineOverflow) {
+				stdoutBuffer += stdoutDecoder.end();
+				if (stdoutBuffer.trim()) processLine(stdoutBuffer);
+			}
+			stdoutBuffer = "";
 			result.stderr = appendBoundedStderr(result.stderr, stderrDecoder.end());
-			if (stdoutBuffer.trim()) processLine(stdoutBuffer);
 			// A settlement event does not excuse an abnormal process exit, unless
 			// the exit is our own kill of a slow post-settlement shutdown.
 			if (!stopping && settled && postSettlementKill) {
@@ -482,7 +530,7 @@ export default function (pi) {
 				if (!idleTimedOut) result.dispatchFailed = true;
 			}
 			if (!stopping && result.stopReason === "length") result.errorMessage = "Subagent answer was truncated at the model output limit.";
-			if (!stopping && settled && result.messages.length === 0) {
+			if (!stopping && settled && result.stopReason !== "aborted" && result.messages.length === 0) {
 				result.stopReason = "error";
 				result.errorMessage ??= "Subagent settled without an assistant answer.";
 				result.dispatchFailed = true;
@@ -490,19 +538,51 @@ export default function (pi) {
 			if (referencedFiles.size > 0) result.referencedFiles = [...referencedFiles];
 			result.exitCode = result.dispatchFailed || result.stopReason === "error" || result.stopReason === "aborted" || result.stopReason === "length" ? 1 : 0;
 			resolveClosed();
+		};
+		proc.once("error", (error) => {
+			result.dispatchFailed = true;
+			result.errorMessage ??= "Failed to start the sub-agent process: " + error.message;
 		});
+		// A detached descendant that inherited stdout/stderr can keep pipes open
+		// indefinitely after the child exits. Drain briefly, then close the pipes.
+		proc.once("exit", (code, exitSignal) => {
+			if (closed || exitDrainTimer) return;
+			exitDrainTimer = setTimeout(() => {
+				if (closed) return;
+				proc.stdout?.destroy();
+				proc.stderr?.destroy();
+				finishClose(code, exitSignal);
+			}, EXIT_CLOSE_GRACE_MS);
+			exitDrainTimer.unref?.();
+		});
+		proc.once("close", finishClose);
 		// EMFILE/ENFILE may return a child without stdio. Register lifecycle
 		// handlers first so its queued error and close still settle this attempt.
 		proc.stdout?.on("data", (chunk: Buffer) => {
 			lastActivityAt = Date.now();
-			const text = stdoutDecoder.write(chunk);
-			let start = 0;
-			for (let lf = text.indexOf("\n"); lf !== -1; lf = text.indexOf("\n", start)) {
-				processLine(stdoutBuffer + text.slice(start, lf));
+			try {
+				const text = stdoutDecoder.write(chunk);
+				let start = 0;
+				for (let lf = text.indexOf("\n"); lf !== -1; lf = text.indexOf("\n", start)) {
+					if (!stdoutLineOverflow) processLine(stdoutBuffer + text.slice(start, lf));
+					stdoutBuffer = "";
+					stdoutLineOverflow = false;
+					start = lf + 1;
+				}
+				const remainder = text.slice(start);
+				if (!stdoutLineOverflow) {
+					if (stdoutBuffer.length + remainder.length > MAX_STDOUT_LINE_CHARS) {
+						stdoutBuffer = "";
+						stdoutLineOverflow = true;
+						result.stderr = appendBoundedStderr(result.stderr, "Dropped oversized subagent stdout line exceeding 16 MiB.\n");
+					} else {
+						stdoutBuffer += remainder;
+					}
+				}
+			} catch {
 				stdoutBuffer = "";
-				start = lf + 1;
+				stdoutLineOverflow = true;
 			}
-			stdoutBuffer += text.slice(start);
 		});
 		proc.stderr?.on("data", (chunk: Buffer) => { result.stderr = appendBoundedStderr(result.stderr, stderrDecoder.write(chunk)); });
 		proc.stdin?.on("error", (error) => {
@@ -512,6 +592,7 @@ export default function (pi) {
 			terminate();
 		});
 		startupTimer = setTimeout(() => {
+			if (stopping || closed || settled) return;
 			result.dispatchFailed = true;
 			result.errorMessage = "Subagent startup timeout before agent activity.";
 			terminate();

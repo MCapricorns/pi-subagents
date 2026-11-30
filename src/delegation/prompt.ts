@@ -12,11 +12,11 @@ export const DELEGATION_SECTION = "subagents";
 /** Bounded live and recent phase ownership, omitted when no owner remains. */
 export const DELEGATION_LEASE_SECTION = "subagent_leases";
 
-import { resolve } from "node:path";
 import type { AgentConfig } from "./agents.ts";
 import { formatCatalogEntry } from "./agents.ts";
 import { ORCHESTRATION_SECTION } from "./orchestration.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
+import { comparablePath } from "../isolation/managed-paths.ts";
 import { dispatchCapacity } from "../lifecycle/thread-shared.ts";
 
 export interface PhaseLeaseSource {
@@ -57,11 +57,6 @@ function normalizedTask(task: string): string {
 	return task.replace(/\s+/gu, " ").trim();
 }
 
-function normalizedCwd(cwd: string): string {
-	const resolved = resolve(cwd);
-	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
 function isSettledLease(source: PhaseLeaseSource): boolean {
 	return (source.state === "completed" || source.state === "failed") && !source.retired && source.lifecycleOperation === undefined;
 }
@@ -74,10 +69,10 @@ export function findDuplicateDispatch(
 	cwd: string,
 ): DuplicateDispatch | undefined {
 	const taskKey = normalizedTask(task);
-	const cwdKey = normalizedCwd(cwd);
+	const cwdKey = comparablePath(cwd);
 	let settled: PhaseLeaseSource | undefined;
 	for (const source of sources) {
-		if (normalizedCwd(source.cwd) !== cwdKey || normalizedTask(source.task) !== taskKey) continue;
+		if (comparablePath(source.cwd) !== cwdKey || normalizedTask(source.task) !== taskKey) continue;
 		if (isActivePhaseLease(source)) return { source, kind: "active" };
 		if (!settled && isSettledLease(source)) settled = source;
 	}
@@ -105,13 +100,19 @@ export function duplicateDispatchRemedy(owner: PhaseLeaseSource): string {
 	}
 }
 
+function displayLeaseState(source: Pick<PhaseLeaseSource, "state" | "lifecycleOperation">): string {
+	return source.lifecycleOperation === "settle" ? "settling"
+		: source.lifecycleOperation === "stop" ? "stopping"
+			: source.state === "parked" ? "interrupted" : source.state;
+}
+
 /** A follow-up can check ownership before copying history. Fresh admission
  * checks it again when synchronously reserving the new run. */
 export function duplicatePhaseConflict(sources: Iterable<PhaseLeaseSource>, task: string, cwd: string): string | undefined {
 	const duplicate = findDuplicateDispatch(sources, task, cwd);
 	if (!duplicate) return undefined;
 	const owner = duplicate.source;
-	return `Run #${owner.id} (${owner.agentName}) already owns this logical phase (${owner.state}). ${duplicateDispatchRemedy(owner)}`;
+	return `Run #${owner.id} (${owner.agentName}) already owns this logical phase (${displayLeaseState(owner)}). ${duplicateDispatchRemedy(owner)}`;
 }
 
 function summarizeLeaseTask(task: string): string {
@@ -123,10 +124,7 @@ function summarizeLeaseTask(task: string): string {
 }
 
 function leaseLine(source: PhaseLeaseSource): string {
-	const state = source.lifecycleOperation === "settle" ? "settling"
-		: source.lifecycleOperation === "stop" ? "stopping"
-			: source.state === "parked" ? "interrupted" : source.state;
-	return `- #${source.id} ${source.agentName} (${state}): ${summarizeLeaseTask(source.task)}`;
+	return `- #${source.id} ${source.agentName} (${displayLeaseState(source)}): ${summarizeLeaseTask(source.task)}`;
 }
 
 /** Prompt-section view of active leases, bounded so a wide batch cannot grow

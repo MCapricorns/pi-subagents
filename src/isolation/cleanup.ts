@@ -14,8 +14,16 @@ import { join } from "node:path";
 import { getSubagentsRoot, sweepProjectResultArtifacts } from "../execution/spawn.ts";
 import { pruneStaleProjectRoots, readReferencedDurablePaths, readThreadRecords } from "../lifecycle/durable.ts";
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
-import { isProcessAlive, readTempOwnerMarker, sweepProjectDurableDirs, sweepProjectTempDirs } from "./temp-hygiene.ts";
+import {
+	isTempOwnerAlive,
+	listProjectDirs,
+	readTempOwnerMarker,
+	sweepProjectDurableDirs,
+	sweepProjectTempDirs,
+} from "./temp-hygiene.ts";
 import { isPathInside } from "./worktree.ts";
+
+const PROJECT_SUBDIRS = ["tmp", "sessions", "worktrees", "results"] as const;
 
 /** Bytes a directory tree occupies, without following symlinks. */
 function directoryBytes(path: string): number {
@@ -54,6 +62,7 @@ interface CleanupUsage {
 
 function countDirectories(path: string, prefixes: readonly string[]): number {
 	try {
+		if (!lstatSync(path).isDirectory()) return 0;
 		return readdirSync(path, { withFileTypes: true })
 			.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
 			.filter((entry) => prefixes.some((prefix) => entry.name.startsWith(prefix))).length;
@@ -65,23 +74,13 @@ function countDirectories(path: string, prefixes: readonly string[]): number {
 /** Report what the durable root currently holds, so cleanup decisions are
  * evidence-based instead of a guess about which run left what. */
 export function measureDurableUsage(root: string): CleanupUsage {
-	let projects: Dirent[] = [];
-	try {
-		projects = readdirSync(root, { withFileTypes: true });
-	} catch {
-		return { projects: [], totalBytes: 0 };
-	}
-	const measured = projects
-		.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && !entry.name.endsWith(".lock"))
-		.map((entry) => {
-			const path = join(root, entry.name);
-			return {
-				path,
-				bytes: directoryBytes(path),
-				sessions: countDirectories(join(path, "sessions"), ["pi-subagent-session-"]),
-				worktrees: countDirectories(join(path, "worktrees"), ["pi-subagent-worktree-"]),
-			};
-		})
+	const measured = listProjectDirs(root)
+		.map((path) => ({
+			path,
+			bytes: directoryBytes(path),
+			sessions: countDirectories(join(path, "sessions"), ["pi-subagent-session-"]),
+			worktrees: countDirectories(join(path, "worktrees"), ["pi-subagent-worktree-"]),
+		}))
 		.sort((left, right) => right.bytes - left.bytes);
 	return {
 		projects: measured,
@@ -96,27 +95,46 @@ interface CleanupResult {
 	freedBytes: number;
 	/** Project roots removed because nothing was using them. */
 	removedProjects: string[];
-	/** True when parked recovery records still claim artifacts that were kept. */
+	/** Count of parked recovery records that still claim kept artifacts. */
 	parkedRecords: number;
 }
 
 /** Reclaim unclaimed artifacts. Parked recovery work, live owners' directories
- * and every path a manifest still references always survive. */
-export async function runStorageCleanup(configPath: string, options: { now?: number; root?: string } = {}): Promise<CleanupResult> {
-	const root = options.root ?? getSubagentsRoot(configPath);
+ * and every path a manifest still references always survive. When `runtime` is
+ * supplied, settled sessions from the current process that are past retention
+ * age or budget are reclaimed too. */
+export async function runStorageCleanup(
+	configPath: string,
+	options: { now?: number; runtime?: Pick<SubagentRuntime, "threads"> } = {},
+): Promise<CleanupResult> {
+	const now = options.now ?? Date.now();
+	const root = getSubagentsRoot(configPath);
 	const before = measureDurableUsage(root);
 	const records = await readThreadRecords(configPath);
 	const claimed = await readReferencedDurablePaths(configPath, records);
-	const protectedPaths = [...claimed];
+	const protectedPaths = options.runtime ? protectedSessionPaths(options.runtime, claimed) : [...claimed];
 	const keep = (path: string) => protectedPaths.some((claim) => isPathInside(path, claim) || isPathInside(claim, path));
 
-	sweepProjectTempDirs(root);
-	sweepProjectDurableDirs(root, { keep, isAlive: isProcessAlive });
-	sweepProjectResultArtifacts(root, { now: options.now });
-	const removedProjects = await pruneStaleProjectRoots(configPath, { referenced: claimed, now: options.now }).catch(() => [] as string[]);
+	sweepProjectTempDirs(root, { now });
+	sweepProjectDurableDirs(root, { keep, now });
+	sweepProjectResultArtifacts(root, { now });
+	if (options.runtime) {
+		for (const project of before.projects) {
+			reclaimSettledSessions(project.path, keep, now, SETTLED_SESSION_MAX_AGE_MS, PROJECT_BUDGET_BYTES);
+		}
+	}
+	const removedProjects = await pruneStaleProjectRoots(configPath, { referenced: claimed, now }).catch(() => [] as string[]);
 
-	// Remove empty roots only if no new artifacts appeared during cleanup.
+	// Remove empty container subdirectories and project roots only if nothing remains.
 	for (const project of before.projects) {
+		for (const subdir of PROJECT_SUBDIRS) {
+			try {
+				const dir = join(project.path, subdir);
+				if (lstatSync(dir).isDirectory()) rmdirSync(dir);
+			} catch {
+				/* non-empty or missing */
+			}
+		}
 		try {
 			rmdirSync(project.path);
 		} catch {
@@ -179,7 +197,7 @@ interface AutomaticCleanupOptions {
  * protects the session even when this runtime has no thread or manifest for it. */
 function hasForeignLiveOwner(path: string): boolean {
 	const owner = readTempOwnerMarker(path);
-	return owner !== undefined && owner.pid !== process.pid && isProcessAlive(owner.pid);
+	return owner !== undefined && owner.pid !== process.pid && isTempOwnerAlive(owner);
 }
 
 interface SettledSession {
@@ -216,24 +234,33 @@ function settledSessions(projectRoot: string): SettledSession[] {
 }
 
 /** Reclaim expired sessions, then the oldest eligible sessions under budget
- * pressure. A single inventory serves both retention rules. */
+ * pressure. Avoids measuring full project bytes (including worktrees) unless
+ * non-expired sessions remain eligible for budget eviction. */
 function reclaimSettledSessions(
-	project: CleanupUsage["projects"][number],
+	projectPath: string,
 	keep: (path: string) => boolean,
 	now: number,
 	maxAgeMs: number,
 	budgetBytes: number,
 ): number {
 	const ageLimit = Math.max(maxAgeMs, RECENT_SESSION_FLOOR_MS);
+	const candidates = settledSessions(projectPath)
+		.filter((session) => now - session.mtimeMs >= RECENT_SESSION_FLOOR_MS && !keep(session.path))
+		.sort((left, right) => left.mtimeMs - right.mtimeMs);
+	if (candidates.length === 0) return 0;
 	let freed = 0;
-	for (const session of settledSessions(project.path).sort((left, right) => left.mtimeMs - right.mtimeMs)) {
+	let projectBytes: number | undefined;
+	for (const session of candidates) {
 		const age = now - session.mtimeMs;
-		if (age < RECENT_SESSION_FLOOR_MS || (age < ageLimit && project.bytes - freed <= budgetBytes)) break;
-		if (keep(session.path)) continue;
+		if (age < ageLimit) {
+			projectBytes ??= directoryBytes(projectPath);
+			if (projectBytes <= budgetBytes) break;
+		}
 		try {
 			const bytes = directoryBytes(session.path);
 			rmSync(session.path, { recursive: true, force: true });
 			freed += bytes;
+			if (projectBytes !== undefined) projectBytes = Math.max(0, projectBytes - bytes);
 		} catch {
 			/* a locked directory waits for the next pass */
 		}
@@ -275,16 +302,23 @@ export async function runAutomaticCleanup(
 	}
 	const protectedPaths = protectedSessionPaths(runtime, claimed);
 	const keep = (path: string) => protectedPaths.some((kept) => isPathInside(path, kept) || isPathInside(kept, path));
-	const before = measureDurableUsage(root).totalBytes;
 
-	sweepProjectTempDirs(root);
-	sweepProjectDurableDirs(root, { keep, isAlive: isProcessAlive });
-	sweepProjectResultArtifacts(root, { now });
-	const afterSweep = measureDurableUsage(root);
-	let freedBytes = before - afterSweep.totalBytes;
-	for (const project of afterSweep.projects) {
-		freedBytes += reclaimSettledSessions(project, keep, now,
-			options.maxSessionAgeMs ?? SETTLED_SESSION_MAX_AGE_MS, options.budgetBytes ?? PROJECT_BUDGET_BYTES);
+	let freedBytes = 0;
+	const trackRemoval = {
+		measureBeforeRemove: directoryBytes,
+		onRemoved: (bytes: number) => { freedBytes += bytes; },
+	};
+	sweepProjectTempDirs(root, { now, ...trackRemoval });
+	sweepProjectDurableDirs(root, { keep, now, ...trackRemoval });
+	freedBytes += sweepProjectResultArtifacts(root, { now });
+	for (const projectPath of listProjectDirs(root)) {
+		freedBytes += reclaimSettledSessions(
+			projectPath,
+			keep,
+			now,
+			options.maxSessionAgeMs ?? SETTLED_SESSION_MAX_AGE_MS,
+			options.budgetBytes ?? PROJECT_BUDGET_BYTES,
+		);
 	}
 	return { freedBytes: Math.max(0, freedBytes), skipped: false };
 }

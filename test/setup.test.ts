@@ -203,6 +203,21 @@ describe("model list", () => {
 		});
 		assert.equal(choice, "24");
 	});
+
+	it("does not match internal sentinel values or confirm during chunked bracketed paste", async () => {
+		const choice = await open([
+			{ value: "__current_main_model__", label: "Follow main (now test/a)", saved: true },
+			{ value: "test/current-model", label: "test/current-model" },
+		], (c) => {
+			press(c, "\x1b[200~current", "\r", "-model\x1b[201~");
+			const screen = c.render(80).join("\n");
+			assert.match(screen, /1\/1 ·/u);
+			assert.match(screen, /› test\/current-model/u);
+			assert.doesNotMatch(screen, /Follow main/u);
+			press(c, KEY.enter);
+		});
+		assert.equal(choice, "test/current-model");
+	});
 });
 
 describe("first install", () => {

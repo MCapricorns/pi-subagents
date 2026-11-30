@@ -17,13 +17,11 @@ import { stringEnum } from "../configuration/schema.ts";
 import { formatExpandedBrief, formatUsage } from "../presentation/format.ts";
 import {
 	formatTaskSummary,
-	monitor,
 	statusIcon,
 } from "../presentation/monitor.ts";
 import { duplicateDispatchRemedy, findDuplicateDispatch, formatPhaseLeaseReceipt } from "./prompt.ts";
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
-import { cancelActiveWork } from "../lifecycle/cancellation.ts";
-import { awaitRunResults, WaitSchema } from "../lifecycle/await-results.ts";
+import { awaitRunResultsAndFinalize, WaitSchema } from "../lifecycle/await-results.ts";
 import { createDispatchCore, type DispatchCore } from "../lifecycle/dispatch-core.ts";
 import { concurrencyAdmissionConflict } from "../lifecycle/thread-shared.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
@@ -39,7 +37,7 @@ import type { IsolationMode } from "../isolation/worktree.ts";
 const NON_BLANK_TASK_OPTIONS = { minLength: 1, pattern: "\\S" } as const;
 
 const ISOLATION_DESCRIPTION =
-	"Usually omit: implementation uses an automatic Git worktree when a committed HEAD is available; read-only research uses the current directory. Override worktree to require isolation, or shared to write directly in the caller's checkout. Not a sandbox.";
+	"Usually omit: worker uses an automatic Git worktree when a committed HEAD is available; researcher is read-only and always uses the current directory. Override worktree to require isolation (worker only), or shared to write directly in the caller's checkout. Not a sandbox.";
 
 const IsolationSchema = Type.Optional(
 	stringEnum(["shared", "worktree"] as const, { description: ISOLATION_DESCRIPTION }),
@@ -213,7 +211,6 @@ export function registerSubagentTool(
 				}
 			}
 
-			monitor.beginTurn();
 			core.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
 			const baselineCache = prepared.length > 1 ? new Map<string, string>() : undefined;
 			// Reserve the whole batch in this turn before any other tool admission runs.
@@ -239,10 +236,8 @@ export function registerSubagentTool(
 			const details = makeDetails(mode)(results);
 			if (!wait) return { content: [{ type: "text", text: formatPhaseLeaseReceipt(ids, runtime.threads) + failureNotes }], details };
 
-			const blocks = await awaitRunResults(runtime, ids, signal, DEFAULT_MAX_RESULT_LINES, ctx.cwd, onUpdate
+			const blocks = await awaitRunResultsAndFinalize(runtime, ids, signal, DEFAULT_MAX_RESULT_LINES, ctx.cwd, ctx, onUpdate
 				? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined);
-			if (signal?.aborted) await cancelActiveWork(runtime, "Parent run was cancelled.", { context: ctx });
-			else runtime.completeAwaitDelivery(ids);
 			const settled = results.map((result) => result.runId === undefined ? result : runtime.settledRuns.get(result.runId) ?? result);
 			return {
 				content: [{ type: "text", text: blocks + failureNotes }],

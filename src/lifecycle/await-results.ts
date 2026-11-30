@@ -1,9 +1,11 @@
 /** Shared in-turn completion delivery for dispatches and completed-run follow-ups. */
 
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isFailedResult, type SingleResult } from "../execution/spawn.ts";
 import { formatCompletionBlock } from "../presentation/format.ts";
 import { monitor, statusLabel } from "../presentation/monitor.ts";
+import { cancelActiveWork } from "./cancellation.ts";
 import type { SubagentRuntime } from "./runtime.ts";
 import { projectResultsRoot } from "./thread-shared.ts";
 
@@ -13,7 +15,7 @@ export const WaitSchema = Type.Optional(Type.Boolean({
 
 /** In-turn wait for a new run or completed-run follow-up. Registration resolves it without a model-chosen
  * timer; parent abort ends the wait and cancels its owned work. */
-export async function awaitRunResults(
+async function awaitRunResults(
 	runtime: SubagentRuntime,
 	runIds: number[],
 	signal: AbortSignal | undefined,
@@ -117,4 +119,20 @@ export async function awaitRunResults(
 	} finally {
 		progressUnsub?.();
 	}
+}
+
+/** Await in-turn results and finalize either parent cancellation or single-delivery accounting. */
+export async function awaitRunResultsAndFinalize(
+	runtime: SubagentRuntime,
+	runIds: number[],
+	signal: AbortSignal | undefined,
+	maxResultLines: number,
+	fallbackCwd: string,
+	ctx: Pick<ExtensionContext, "mode" | "ui">,
+	onProgress?: (text: string) => void,
+): Promise<string> {
+	const blocks = await awaitRunResults(runtime, runIds, signal, maxResultLines, fallbackCwd, onProgress);
+	if (signal?.aborted) await cancelActiveWork(runtime, "Parent run was cancelled.", { context: ctx });
+	else runtime.completeAwaitDelivery(runIds);
+	return blocks;
 }

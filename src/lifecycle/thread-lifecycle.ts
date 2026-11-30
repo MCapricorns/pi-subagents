@@ -10,8 +10,7 @@
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { resolveAgentTools } from "../delegation/agents.ts";
-import type { CompletionMessageItem } from "./completion.ts";
-import { DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_RESULT_LINES, loadConfig } from "../configuration/config.ts";
+import { DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_RESULT_LINES, errorMessage, loadConfig } from "../configuration/config.ts";
 import { dispatchFailedResult, failedStartResult, formatCompletionBlock, queuedResult } from "../presentation/format.ts";
 import { formatTaskSummary, monitor } from "../presentation/monitor.ts";
 import { duplicatePhaseConflict } from "../delegation/prompt.ts";
@@ -19,6 +18,7 @@ import { persistRecoveryRecords, recoveryRecordFromFinalization } from "../isola
 import { type SubagentRuntime, type SubagentThread, type ThreadState } from "./runtime.ts";
 import {
 	getProjectRoot,
+	getResultError,
 	RunControl,
 	isFailedResult,
 	isModelLevelFailure,
@@ -31,6 +31,7 @@ import {
 	persistThreadCheckpoint,
 	projectResultsRoot,
 	resolveDispatchModelRoute,
+	safeNotify,
 	withWorktreeSystemPrompt,
 	type DispatchEnvironment,
 	type StartBackgroundInternal,
@@ -172,6 +173,67 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 		if (isolation === "shared") installCurrentLifecycle();
 
 		const onLive = makeLiveHandler(runId, generation);
+		/** Shared terminal settlement for both normal results and queue crashes. */
+		const settleTerminalResult = async (result: SingleResult, crashed: boolean): Promise<void> => {
+			// Claim terminal settlement synchronously before the first slow await.
+			// Shutdown therefore either wins while the child is still active, or is rejected
+			// once settlement owns the generation. Destructive stop may supersede
+			// this reservation; publication is revalidated after Git finalization.
+			const settlementVersion = ++thread.lifecycleVersion;
+			thread.lifecycleOperation = "settle";
+			const ownsSettlement = (): boolean =>
+				runtime.threads.get(runId) === thread &&
+				thread.generation === generation &&
+				thread.lifecycleVersion === settlementVersion &&
+				thread.lifecycleOperation === "settle" &&
+				!thread.retired;
+			try {
+				// Keep ownership until isolated Git finalization finishes.
+				await thread.finalizeIsolation(generation, result);
+				if (!ownsSettlement()) return;
+
+				const failed = crashed || isFailedResult(result);
+				thread.state = failed ? "failed" : "completed";
+				if (failed) {
+					if (isolation === "worktree" && !worktree) monitor.setIsolation(runId, "shared");
+					const cause = getResultError(result);
+					if (cause) monitor.setActivity(runId, cause);
+				}
+				// Stamp the terminal monitor state before projecting it. This gives every
+				// path a fixed endedAt even when the row is removed immediately.
+				monitor.setStatus(runId, failed ? "failed" : "done");
+				thread.elapsedMs = monitor.getElapsedMs(runId) ?? thread.elapsedMs;
+				// Persist before the sessionActive check: a shutdown that won the
+				// lifecycle race must still leave the settled record on disk.
+				persistThreadCheckpoint(runtime, thread, failed ? "failed" : "completed");
+				if (!runtime.sessionActive || !ownsSettlement()) return;
+
+				const modelLevel = !crashed && failed && isModelLevelFailure(result);
+				const dispatchFailed = crashed || result.dispatchFailed === true;
+				const ownedController = thread.queueController;
+				if (runtime.runControllers.get(runId) === ownedController) runtime.runControllers.delete(runId);
+				thread.queueController = undefined;
+				finishRun(runId, failed ? "failed" : "done", modelLevel || dispatchFailed ? { silent: true } : undefined);
+				runtime.registerRunResult(runId, result);
+				if (modelLevel) {
+					const detail = notifyDetail(result.errorMessage, "model unavailable or broken");
+					safeNotify(runCtx.ui, `✗ ${result.agent} dispatch failed: ${detail} — task handed to the main window`, "error");
+				} else if (dispatchFailed) {
+					safeNotify(runCtx.ui, `✗ ${result.agent} dispatch failed: ${notifyDetail(result.errorMessage, "dispatch crashed")}`, "error");
+				}
+				runtime.publishRunCompletion(runId, () => ({
+					agent: result.agent,
+					block: formatCompletionBlock(result, DEFAULT_MAX_RESULT_LINES, {
+						resultRoot: projectResultsRoot(runtime.configPath, result.projectCwd ?? originalCwd),
+					}),
+					usage: result.usage,
+					model: result.model,
+				}), failed);
+			} finally {
+				if (ownsSettlement()) thread.lifecycleOperation = undefined;
+			}
+		};
+
 		const runGeneration = async (backgroundSignal: AbortSignal, releaseSlot: () => void): Promise<void> => {
 			if (runtime.threads.get(runId)?.generation !== generation) return;
 			if (isolation === "worktree" && !worktree) {
@@ -190,7 +252,7 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 					delete pending.integrationStatus;
 					pending.isolationNote = `Using the caller's directory: ${error.reason}; automatic worktree isolation is unavailable.`;
 					monitor.setIsolation(runId, "shared");
-					runCtx.ui.notify(`#${runId}: ${pending.isolationNote}`, "info");
+					safeNotify(runCtx.ui, `#${runId}: ${pending.isolationNote}`, "info");
 					installCurrentLifecycle();
 				}
 				if (prepared) {
@@ -239,14 +301,14 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 					},
 				);
 			} catch (error) {
-				const errorMessage = error instanceof Error ? error.message : String(error);
+				const message = errorMessage(error);
 				result = {
 					...pending,
 					task: control.getObjective(),
 					exitCode: 1,
-					stderr: errorMessage,
+					stderr: message,
 					stopReason: backgroundSignal.aborted ? "aborted" : "error",
-					errorMessage,
+					errorMessage: message,
 					dispatchFailed: true,
 				};
 			} finally {
@@ -275,62 +337,12 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 			// settles. Never replace the stable top-level session with an
 			// aborted partial.
 			if (backgroundSignal.aborted || !runtime.sessionActive) return;
-			// A crash during integration still restores the retained context.
-			if (result.sessionId && result.sessionDir) persistThreadCheckpoint(runtime, thread, "parked");
-
-			// Claim terminal settlement synchronously before the first slow await.
-			// Shutdown therefore either wins while the child is still active, or is rejected
-			// once settlement owns the generation. Destructive stop may supersede
-			// this reservation; publication is revalidated after Git finalization.
-			const settlementVersion = ++thread.lifecycleVersion;
-			thread.lifecycleOperation = "settle";
-			const ownsSettlement = (): boolean =>
-				runtime.threads.get(runId) === thread &&
-				thread.generation === generation &&
-				thread.lifecycleVersion === settlementVersion &&
-				thread.lifecycleOperation === "settle" &&
-				!thread.retired;
-			try {
-				// Keep ownership until isolated Git finalization finishes.
-				await thread.finalizeIsolation(generation, result);
-				if (!ownsSettlement()) return;
-
-				const failed = isFailedResult(result);
-				thread.state = failed ? "failed" : "completed";
-				// Stamp the terminal monitor state before projecting it. This gives every
-				// path a fixed endedAt even when the row is removed immediately.
-				monitor.setStatus(runId, failed ? "failed" : "done");
-				thread.elapsedMs = monitor.getElapsedMs(runId) ?? thread.elapsedMs;
-				// Persist before the sessionActive check: a shutdown that won the
-				// lifecycle race must still leave the settled record on disk.
-				persistThreadCheckpoint(runtime, thread, failed ? "failed" : "completed");
-				if (!runtime.sessionActive || !ownsSettlement()) return;
-
-				const modelLevel = failed && isModelLevelFailure(result);
-				const dispatchFailed = result.dispatchFailed === true;
-				const ownedController = thread.queueController;
-				if (runtime.runControllers.get(runId) === ownedController) runtime.runControllers.delete(runId);
-				thread.queueController = undefined;
-				finishRun(runId, failed ? "failed" : "done", modelLevel || dispatchFailed ? { silent: true } : undefined);
-				runtime.registerRunResult(runId, result);
-				const completion: CompletionMessageItem = {
-					agent: result.agent,
-					block: formatCompletionBlock(result, DEFAULT_MAX_RESULT_LINES, {
-						resultRoot: projectResultsRoot(runtime.configPath, result.projectCwd ?? originalCwd),
-					}),
-					usage: result.usage,
-					model: result.model,
-				};
-				if (modelLevel) {
-					const detail = notifyDetail(result.errorMessage, "model unavailable or broken");
-					runCtx.ui.notify(`✗ ${result.agent} dispatch failed: ${detail} — task handed to the main window`, "error");
-				} else if (dispatchFailed) {
-					runCtx.ui.notify(`✗ ${result.agent} dispatch failed: ${notifyDetail(result.errorMessage, "dispatch crashed")}`, "error");
-				}
-				runtime.publishRunCompletion(runId, completion, failed);
-			} finally {
-				if (ownsSettlement()) thread.lifecycleOperation = undefined;
+			// Only isolated runs have slow post-child Git integration where a crash
+			// needs a fresh pre-integration checkpoint on disk.
+			if (thread.isolation === "worktree" && thread.worktree && result.sessionId && result.sessionDir) {
+				persistThreadCheckpoint(runtime, thread, "parked");
 			}
+			await settleTerminalResult(result, false);
 		};
 		// No await separates the sessionActive check above from this enqueue, and
 		// only shutdown stops the queue after clearing sessionActive, so the
@@ -344,60 +356,30 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 				// slow worktree finalization is running, in which case that owner
 				// publishes once.
 				if (thread.lifecycleOperation === "stop") return;
-				const settlementVersion = ++thread.lifecycleVersion;
-				thread.lifecycleOperation = "settle";
-				const ownsSettlement = (): boolean =>
-					runtime.threads.get(runId) === thread &&
-					thread.generation === generation &&
-					thread.lifecycleVersion === settlementVersion &&
-					thread.lifecycleOperation === "settle" &&
-					!thread.retired;
-				try {
-					const errorMessage = error instanceof Error ? error.message : String(error);
-					const latest = thread.lastResult;
-					const crashed: SingleResult = latest
-						? {
-							...latest,
-							runId,
-							projectCwd: originalCwd,
-							isolation,
-							exitCode: 1,
-							stopReason: "error",
-							errorMessage: `Subagent dispatch failed: ${errorMessage}`,
-							dispatchFailed: true,
-						}
-						: {
-							...dispatchFailedResult(route.agent, control.getObjective(), error, thinkingLevel),
-							runId,
-							projectCwd: originalCwd,
-							isolation,
-						};
-					thread.lastResult = crashed;
-					runtime.retainSession(crashed);
-					await thread.finalizeIsolation(generation, crashed);
-					if (!ownsSettlement()) return;
-					thread.state = "failed";
-					monitor.setStatus(runId, "failed");
-					thread.elapsedMs = monitor.getElapsedMs(runId) ?? thread.elapsedMs;
-					persistThreadCheckpoint(runtime, thread, "failed");
-					finishRun(runId, "failed", { silent: true });
-					runtime.registerRunResult(runId, crashed);
-					runtime.runControllers.delete(runId);
-					thread.queueController = undefined;
-					if (!runtime.sessionActive || !ownsSettlement()) return;
-					try {
-						runCtx.ui.notify(`✗ ${crashed.agent} dispatch failed: ${notifyDetail(crashed.errorMessage, "dispatch crashed")}`, "error");
-						runtime.publishRunCompletion(runId, {
-							agent: crashed.agent,
-							block: formatCompletionBlock(crashed, DEFAULT_MAX_RESULT_LINES, { resultRoot: projectResultsRoot(runtime.configPath, crashed.projectCwd ?? originalCwd) }),
-							usage: crashed.usage,
-							model: crashed.model,
-						}, true);
-					} catch {
-						/* a second delivery failure must not throw through the queue */
+				const latest = thread.lastResult;
+				const crashed: SingleResult = latest
+					? {
+						...latest,
+						runId,
+						projectCwd: originalCwd,
+						isolation,
+						exitCode: 1,
+						stopReason: "error",
+						errorMessage: `Subagent dispatch failed: ${errorMessage(error)}`,
+						dispatchFailed: true,
 					}
-				} finally {
-					if (ownsSettlement()) thread.lifecycleOperation = undefined;
+					: {
+						...dispatchFailedResult(route.agent, control.getObjective(), error, thinkingLevel),
+						runId,
+						projectCwd: originalCwd,
+						isolation,
+					};
+				thread.lastResult = crashed;
+				runtime.retainSession(crashed);
+				try {
+					await settleTerminalResult(crashed, true);
+				} catch {
+					/* a second delivery failure must not throw through the queue */
 				}
 			},
 		);
@@ -416,9 +398,10 @@ export function installThreadLifecycle(thread: SubagentThread, deps: ThreadLifec
 	thread.durableId ??= randomUUID();
 	const runId = thread.id;
 
-	thread.notifyIsolationFailure = (finalization) => {
+	const notifyIsolationFailure = (finalization: WorktreeFinalization): void => {
 		const paths = [finalization.worktreePath, finalization.patchPath].filter(Boolean).join(" · ");
-		deps.runCtx?.ui.notify(
+		safeNotify(
+			deps.runCtx?.ui,
 			`✗ ${thread.agentName} worktree ${finalization.integrated ? "cleanup" : "integration"} failed${paths ? ` · retained ${paths}` : ""}: ${notifyDetail(finalization.error, "unknown Git integration error")}`,
 			"error",
 		);
@@ -445,14 +428,10 @@ export function installThreadLifecycle(thread: SubagentThread, deps: ThreadLifec
 			generationFinalization = generationWorktree.finalize().then(async (finalization) => {
 				monitor.setIsolation(runId, "worktree", finalization.status, worktreeGroupId(generationWorktree));
 				if (finalization.status === "retained") {
-					try {
-						thread.notifyIsolationFailure?.(finalization);
-					} catch {
-						/* notification failures do not hide retained artifacts */
-					}
+					notifyIsolationFailure(finalization);
 					// Save recovery before any caller removes the parked checkpoint.
 					await persistRecoveryRecords(runtime.configPath, [
-						recoveryRecordFromFinalization(runId, finalization, thread.durableId!),
+						recoveryRecordFromFinalization(runId, finalization, thread.durableId!, Date.now(), generationWorktree.originalRoot),
 					]).catch(() => undefined);
 				}
 				return finalization;

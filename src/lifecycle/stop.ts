@@ -3,12 +3,14 @@
 import { existsSync } from "node:fs";
 import { emptyUsage } from "../execution/run-control.ts";
 import type { SingleResult } from "../execution/spawn.ts";
-import { persistRecoveryRecords, recoveryRecordFromFinalization } from "../isolation/recovery.ts";
+import { persistRecoveryRecords, recoveryRecordFromFinalization, removeRecoveryRecord } from "../isolation/recovery.ts";
 import type { WorktreeFinalization } from "../isolation/worktree.ts";
 import { monitor } from "../presentation/monitor.ts";
 import { removeThreadRecord } from "./durable.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
-import { quiesced } from "./thread-shared.ts";
+import { isActiveThread, quiesced } from "./thread-shared.ts";
+
+const PENDING_STOP_RECOVERY_ERROR = "subagent_stop timed out waiting for worktree integration; it continues in the background";
 
 export async function stopThreads(runtime: SubagentRuntime, targets: readonly number[], reason?: string) {
 	const completionResults: SingleResult[] = [];
@@ -32,13 +34,14 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		if (!thread || thread.retired) continue;
 		const previousState = thread.state;
 		const wasQueued = previousState === "queued";
-		const wasActive = thread.lifecycleOperation !== undefined || ["queued", "running", "interrupting"].includes(previousState);
+		const wasActive = isActiveThread(thread);
 		// The child already settled; only integration and delivery remained.
 		const wasSettling = thread.lifecycleOperation === "settle" && !thread.retired;
 		const stopVersion = ++thread.lifecycleVersion;
 		thread.lifecycleOperation = "stop";
 		thread.retired = true;
 		thread.state = "stopped";
+		runtime.releaseRunDelivery(runId);
 		const completion = thread.generationCompletion;
 		let releaseQuiescence!: () => void;
 		const stopCompletion = new Promise<void>((resolve) => { releaseQuiescence = resolve; });
@@ -111,6 +114,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		// this stop actually interrupted unfinished work.
 		let stoppedResult: SingleResult | undefined;
 		let finalizationCompletion: Promise<WorktreeFinalization | undefined> = Promise.resolve(undefined);
+		let wrotePendingRecovery = false;
 		if (
 			wasQueued ||
 			previousState === "parked" ||
@@ -159,7 +163,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 				// Integration is still settling in the background. Point a
 				// durable recovery record at the artifacts so the isolated work
 				// stays findable even if the background tail later fails; a
-				// successful tail removes them and the record self-prunes.
+				// successful tail removes them and deletes this placeholder record.
 				if (thread.isolation === "worktree" && worktree) {
 					stoppedResult.integrationStatus = "pending";
 					stoppedResult.integrationWorktreePath = worktree.worktreePath;
@@ -170,9 +174,10 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 							hadChanges: false,
 							...(existsSync(worktree.worktreePath) ? { worktreePath: worktree.worktreePath } : {}),
 							...(existsSync(worktree.patchPath) ? { patchPath: worktree.patchPath } : {}),
-							error: "subagent_stop timed out waiting for worktree integration; it continues in the background",
-						}, thread.durableId!),
+							error: PENDING_STOP_RECOVERY_ERROR,
+						}, thread.durableId!, Date.now(), worktree.originalRoot),
 					]).catch(() => undefined);
+					wrotePendingRecovery = true;
 					pendingIntegration.push(`#${runId}`);
 				}
 			} else if (finalization.status === "retained") {
@@ -191,7 +196,17 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		if (thread.durableId) await removeThreadRecord(runtime.configPath, thread.durableId, thread.cwd).catch(() => undefined);
 		// Returning from a bounded stop retires context, but cannot release a
 		// writer or phase lease while a child or Git tail can still change files.
-		void Promise.allSettled([interruption.stopping, completion, finalizationCompletion]).then(() => {
+		void Promise.allSettled([interruption.stopping, completion, finalizationCompletion]).then(async ([, , finalizationOutcome]) => {
+			if (
+				wrotePendingRecovery &&
+				thread.durableId &&
+				finalizationOutcome.status === "fulfilled" &&
+				finalizationOutcome.value !== undefined
+			) {
+				// Remove only our timeout placeholder; if finalization actually retained
+				// artifacts, thread-lifecycle already wrote the real recovery record.
+				await removeRecoveryRecord(runtime.configPath, thread.durableId, PENDING_STOP_RECOVERY_ERROR).catch(() => undefined);
+			}
 			if (!ready) runtime.retireThreadSession(thread);
 			if (thread.lifecycleVersion === stopVersion && thread.lifecycleOperation === "stop") {
 				thread.lifecycleOperation = undefined;

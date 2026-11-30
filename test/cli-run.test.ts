@@ -208,19 +208,21 @@ console.log("fixture survived both spawn failures");
 	});
 
 	it("preloads descendant console handling without replacing the inherited environment", async () => {
-		const env = { ...process.env, NODE_OPTIONS: "--no-warnings", PI_SUBAGENT_DEPTH: "2", FIXTURE_VALUE: "kept" };
+		const env = { ...process.env, NODE_OPTIONS: "--no-warnings", PI_SUBAGENT_DEPTH: "2", FIXTURE_VALUE: "kept", OSC7577_TOKEN: "secret-resume-token" };
 		await withChild(`assistant("stop", JSON.stringify({
- nodeOptions: process.env.NODE_OPTIONS, depth: process.env.PI_SUBAGENT_DEPTH, value: process.env.FIXTURE_VALUE
+ nodeOptions: process.env.NODE_OPTIONS, depth: process.env.PI_SUBAGENT_DEPTH, value: process.env.FIXTURE_VALUE, resumeToken: process.env.OSC7577_TOKEN
 })); send({type:"agent_settled"});`, (result) => {
 			assert.equal(result.exitCode, 0, result.stderr);
 			const inherited = JSON.parse(getResultOutput(result));
 			assert.equal(inherited.depth, "3");
 			assert.equal(inherited.value, "kept");
+			assert.equal(inherited.resumeToken, undefined);
 			if (process.platform === "win32") assert.match(inherited.nodeOptions, /^--no-warnings --require .*hidden-console\.cjs/u);
 			else assert.equal(inherited.nodeOptions, "--no-warnings");
 		}, false, undefined, env);
 		assert.equal(env.NODE_OPTIONS, "--no-warnings");
 		assert.equal(env.PI_SUBAGENT_DEPTH, "2");
+		assert.equal(env.OSC7577_TOKEN, "secret-resume-token");
 	});
 
 	for (const disposition of ["queued", "handled"]) {
@@ -440,5 +442,54 @@ send({ type: "agent_settled" });`, (result) => {
 			assert.equal(result.errorMessage, undefined);
 			assert.equal(getResultOutput(result), "Recovered successfully");
 		});
+	});
+
+	it("preserves aborted disposition before first assistant message and ignores non-assistant contextTokens", async () => {
+		await withChild(`
+send({ type: "message_end", message: { role: "toolResult", usage: { input: 5, output: 2, totalTokens: 99999 } } });
+send({ type: "compaction_end", result: { usage: { input: 3, output: 1, totalTokens: 88888 } } });
+send({ type: "agent_settled", aborted: true });`, (result) => {
+			assert.equal(result.stopReason, "aborted");
+			assert.equal(result.dispatchFailed, undefined);
+			assert.equal(result.usage.contextTokens, 0);
+			assert.equal(result.usage.input, 8);
+		});
+	});
+
+	it("settles when a detached grandchild inherits stdout and stderr pipes", { timeout: 10_000 }, async () => {
+		await withChild(`
+import("node:child_process").then(({ spawn }) => {
+  const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 3000)"], {
+    detached: true, stdio: ["ignore", 1, 2], windowsHide: true,
+  });
+  holder.unref();
+  assistant("stop", "Answer before exit");
+  send({ type: "agent_settled" });
+  process.stdout.write("", () => process.exit(0));
+});`, (result) => {
+			assert.equal(isFailedResult(result), false, result.errorMessage || result.stderr);
+			assert.equal(getResultOutput(result), "Answer before exit");
+		});
+	});
+});
+
+describe("RunControl stop synchronization", () => {
+	it("marks stopRequested synchronously, blocks same-tick steer, and keeps the first stop reason", async () => {
+		const control = new RunControl("Sync stop");
+		const token = control.beginAttempt();
+		let stopCalls = 0;
+		control.attach(token, {
+			stop: async () => { stopCalls++; await new Promise((resolve) => setTimeout(resolve, 10)); },
+			steer: async () => ({ disposition: "queued", acknowledgedAt: Date.now() }),
+		});
+		control.updateAttemptPhase(token, "running");
+		const first = control.stop("First reason");
+		assert.equal(control.isStopRequested(), true);
+		assert.equal(control.getStopMessage(), "First reason");
+		await assert.rejects(control.steer("Late steer"), /not accepting steering/u);
+		const second = control.stop("Second reason");
+		await Promise.all([first, second]);
+		assert.equal(stopCalls, 1);
+		assert.equal(control.getStopMessage(), "First reason");
 	});
 });

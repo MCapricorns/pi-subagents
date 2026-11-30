@@ -89,6 +89,9 @@ describe("cancellation during settlement", () => {
 			assert.equal(h.thread.retired, undefined, "a finished run is not cancelled");
 			assert.equal(h.sent.some(({ message }) => message.customType === "subagent-cancelled"), false);
 			assert.deepEqual(h.notices, [`#${h.thread.id} worker finished and is applying worktree changes.`]);
+			// A follow-up agent_settled cancellation while the sibling is still settling must not duplicate the notice.
+			await cancelActiveWork(h.runtime, "Parent run was cancelled.", { context: h.context });
+			assert.deepEqual(h.notices, [`#${h.thread.id} worker finished and is applying worktree changes.`]);
 			h.release();
 			await h.thread.generationCompletion;
 			h.runtime.completionBatcher.flush();

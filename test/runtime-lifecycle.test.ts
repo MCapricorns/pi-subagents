@@ -160,6 +160,26 @@ describe("completion delivery ownership", () => {
 		assert.match(sent[0]?.message.content, /researcher completed/);
 		assert.match(sent[1]?.message.content, /worker completed/);
 	});
+
+	it("preserves chronological order when deferring compaction-held and debounced completions", () => {
+		const sent: Array<{ message: any; options: any }> = [];
+		const handlers = new Map<string, () => void>();
+		const pi = {
+			getActiveTools: () => [],
+			getAllTools: () => [],
+			on: (event: string, cb: () => void) => handlers.set(event, cb),
+			sendMessage: (message: unknown, options: unknown) => sent.push({ message, options }),
+		} as unknown as ExtensionAPI;
+		const runtime = createRuntime(pi, join(tmpdir(), "pi-subagents-order-config.json"));
+		handlers.get("session_before_compact")?.();
+		runtime.sendCompletionGroup([completion("earlier")]);
+		runtime.completionBatcher.push(completion("later"));
+		assert.equal(runtime.deferPendingCompletions(), 2);
+		assert.equal(sent.length, 1);
+		assert.deepEqual(sent[0]?.options, { deliverAs: "nextTurn", triggerTurn: false });
+		const content = sent[0]!.message.content as string;
+		assert.ok(content.indexOf("earlier completed") < content.indexOf("later completed"));
+	});
 });
 
 describe("durable worktree restoration", () => {
@@ -205,13 +225,17 @@ describe("durable worktree restoration", () => {
 
 		try {
 			await upsertThreadRecord(configPath, record);
-			const runtime = createRuntime(fakePi([]), configPath);
+			const sent: Array<{ message: any; options: any }> = [];
+			const runtime = createRuntime(fakePi(sent), configPath);
 			const restored = await restoreDurableThreads(runtime, cwd);
 			assert.deepEqual(restored, []);
 			const thread = runtime.threads.get(41);
 			assert.ok(thread);
 			assert.equal(thread.state, "failed");
 			assert.equal(monitor.findRun(41)?.status, "failed");
+			assert.match(monitor.findRun(41)?.activity ?? "", /worktree.*could not be restored/i);
+			assert.equal(sent.length, 1);
+			assert.deepEqual(sent[0]?.options, { deliverAs: "nextTurn", triggerTurn: false });
 			assert.match(thread.lastResult?.errorMessage ?? "", /worktree.*could not be restored/i);
 			assert.equal(runtime.settledRuns.get(41), thread.lastResult);
 			await runtime.shutdown();

@@ -93,7 +93,7 @@ it("resets old settings and installs live orchestration without changing the sta
 
 	await writeFile(configPath, "{unfinished edit");
 	assert.equal(await before(event, ctx), undefined, "a broken worker config must not prevent main from responding");
-	assert.match(sections[ORCHESTRATION_SECTION]!, /Worker dispatch is paused/u);
+	assert.match(sections[ORCHESTRATION_SECTION]!, /Subagent dispatch is paused.*Only the user can/u);
 	await assert.rejects(tools.get("subagent").execute("broken-config", { agent: "worker", task: "Write a file", wait: true }, new AbortController().signal, undefined, ctx), /invalid or unsupported/u);
 	assert.equal(monitor.getRuns().length, 0);
 });

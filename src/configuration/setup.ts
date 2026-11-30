@@ -8,7 +8,7 @@ import {
 } from "./config.ts";
 import {
 	CURRENT_MAIN_MODEL, availableModelsInScope, buildModelPickerItems, currentModelRef,
-	findModelByRef, resolveThinkingLevel, supportedThinkingLevels,
+	resolveRoleModel, supportedThinkingLevels,
 } from "./models.ts";
 import { promptSelectOne } from "./ui.ts";
 
@@ -22,10 +22,11 @@ const DONE_LABEL = "Done";
 
 type MenuAction = { kind: "model" | "thinking"; role: AgentName } | { kind: "reset" } | { kind: "done" };
 
-/** Each role's effective model: its pinned model, or main when it follows main. */
-function roleModel(ctx: ExtensionContext, models: readonly Model<Api>[], config: SubagentsConfig, role: AgentName) {
-	const ref = config[role].model;
-	return ref ? findModelByRef(models, ref) : ctx.model;
+function initializationAction(result: "created" | "reset" | "replaced-unreadable" | "repaired"): string {
+	return result === "reset" ? "overwrote the old config with independent role settings at "
+		: result === "replaced-unreadable" ? "replaced the unreadable config with default role settings at "
+		: result === "repaired" ? "repaired invalid role settings at "
+		: "initialized role settings at ";
 }
 
 function menuEntries(ctx: ExtensionContext, models: readonly Model<Api>[], config: SubagentsConfig): Array<{ label: string; action: MenuAction }> {
@@ -33,9 +34,9 @@ function menuEntries(ctx: ExtensionContext, models: readonly Model<Api>[], confi
 	const entries: Array<{ label: string; action: MenuAction }> = [];
 	for (const role of BUILTIN_AGENT_NAMES) {
 		const { model: ref, thinking } = config[role];
-		const model = roleModel(ctx, models, config, role);
-		const unavailable = !!ref && !model;
-		const effective = unavailable ? thinking : resolveThinkingLevel(model, thinking);
+		const resolved = resolveRoleModel(config, role, ctx, models);
+		const unavailable = Boolean(resolved.unavailableSelectedRef);
+		const effective = resolved.thinkingLevel;
 		const title = ROLE_TITLES[role];
 		entries.push(
 			{
@@ -60,7 +61,10 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 	}
 	try {
 		// Setup is the explicit recovery path for a file startup kept untouched.
-		await ensureDefaultConfig(ctx, configPath, { repair: true });
+		const initialized = await initializeConfig(configPath, { repair: true });
+		if (initialized) {
+			ctx.ui.notify("pi-subagents: " + initializationAction(initialized) + configPath + ".", "info");
+		}
 		while (true) {
 			const config = await loadConfig(configPath);
 			const models = availableModelsInScope(ctx);
@@ -77,9 +81,10 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 			const { role } = action;
 			const title = ROLE_TITLES[role];
 			const settings = config[role];
+			const resolved = resolveRoleModel(config, role, ctx, models);
 			if (action.kind === "model") {
-				const unavailable = !!settings.model && !findModelByRef(models, settings.model);
-				const hint = unavailable ? `Saved model ${settings.model} is unavailable; choose another to resume ${title}.`
+				const hint = resolved.unavailableSelectedRef
+					? `Saved model ${resolved.unavailableSelectedRef} is unavailable; choose another to resume ${title}.`
 					: "Follow main uses whatever model the main window runs.";
 				const picked = await promptSelectOne(ctx, title + " model", hint,
 					buildModelPickerItems({ models, configuredRef: settings.model, mainRef: currentModelRef(ctx) }));
@@ -90,7 +95,7 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 				});
 				continue;
 			}
-			const levels = supportedThinkingLevels(roleModel(ctx, models, config, role));
+			const levels = supportedThinkingLevels(resolved.model);
 			if (!levels.length) {
 				ctx.ui.notify(`Choose an available ${title} model first; its thinking levels are not known yet.`, "info");
 				continue;
@@ -109,19 +114,14 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 export async function ensureDefaultConfig(
 	ctx: ExtensionContext,
 	configPath: string = getConfigPath(),
-	options: { repair?: boolean } = {},
 ): Promise<void> {
 	try {
-		const result = await initializeConfig(configPath, options);
+		const result = await initializeConfig(configPath);
 		if (!result) return;
-		const action = result === "reset" ? "overwrote the old config with independent role settings at "
-			: result === "replaced-unreadable" ? "replaced the unreadable config with default role settings at "
-			: result === "repaired" ? "repaired invalid role settings at "
-					: "initialized role settings at ";
 		ctx.ui.notify(
-			"pi-subagents: " + action + configPath
+			"pi-subagents: " + initializationAction(result) + configPath
 			+ ". Run /subagents-setup to choose a model and thinking level for Researcher and Worker."
-			+ (result === "repaired" ? "" : " Both default to Follow main with medium thinking."),
+			+ " Both default to Follow main with medium thinking.",
 			"info",
 		);
 	} catch (error) {

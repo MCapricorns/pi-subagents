@@ -19,6 +19,7 @@
  * runaway recursion and keeps child context windows clean.
  */
 
+import { stripVTControlCharacters } from "node:util";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { errorMessage, getConfigPath, loadConfig } from "./src/configuration/config.ts";
@@ -34,6 +35,7 @@ import { createRuntime } from "./src/lifecycle/runtime.ts";
 import { bootstrapDurableState } from "./src/lifecycle/thread-restore.ts";
 import { registerLookupTools } from "./src/lifecycle/tools.ts";
 import { registerAnnouncements } from "./src/presentation/announcements.ts";
+import { monitor } from "./src/presentation/monitor.ts";
 import { clearActiveRunsWidget } from "./src/presentation/widget.ts";
 import { formatBytes, measureDurableUsage, runStorageCleanup } from "./src/isolation/cleanup.ts";
 
@@ -57,11 +59,17 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.registerMessageRenderer("subagent-result", (message, _options, theme) =>
 		new Text(
-			`${theme.fg("toolTitle", theme.bold("subagent result"))}\n${message.content}`,
+			`${theme.fg("toolTitle", theme.bold("subagent result"))}\n${stripVTControlCharacters(String(message.content ?? ""))}`,
 			0,
 			0,
 		),
 	);
+
+	// Sweep finished/failed widget rows when the user starts a new turn, rather
+	// than on tool calls (where rejected or sibling dispatches must keep failures visible).
+	pi.on("input", () => {
+		monitor.beginTurn();
+	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		clearActiveRunsWidget(ctx);
@@ -96,18 +104,26 @@ export default function (pi: ExtensionAPI): void {
 				ctx.ui.notify(`pi-subagents storage: ${formatBytes(usage.totalBytes)} in ${usage.projects.length} project(s)${detail.length ? " · " + detail.join(" · ") : ""}.`, "info");
 				return;
 			}
-			const result = await runStorageCleanup(configPath);
-			ctx.ui.notify(
-				`pi-subagents cleanup: freed ${formatBytes(result.freedBytes)} (${formatBytes(result.before.totalBytes)} → ${formatBytes(result.after.totalBytes)})`
-				+ `${result.removedProjects.length ? `; removed ${result.removedProjects.length} idle project root${result.removedProjects.length === 1 ? "" : "s"}` : ""}`
-				+ `; kept ${result.parkedRecords} parked recovery record${result.parkedRecords === 1 ? "" : "s"} and every referenced artifact.`,
-				"info",
-			);
+			try {
+				const result = await runStorageCleanup(configPath, { runtime });
+				ctx.ui.notify(
+					`pi-subagents cleanup: freed ${formatBytes(result.freedBytes)} (${formatBytes(result.before.totalBytes)} → ${formatBytes(result.after.totalBytes)})`
+					+ `${result.removedProjects.length ? `; removed ${result.removedProjects.length} idle project root${result.removedProjects.length === 1 ? "" : "s"}` : ""}`
+					+ `; kept ${result.parkedRecords} parked recovery record${result.parkedRecords === 1 ? "" : "s"} and every referenced artifact.`,
+					"info",
+				);
+			} catch (error) {
+				ctx.ui.notify(`pi-subagents cleanup aborted without deleting artifacts: ${errorMessage(error)}`, "error");
+			}
 		},
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		await bootstrapDurableState(runtime, ctx.cwd);
+		// Wait only for pruning + local thread restore so startup UI/widget setup
+		// is never blocked behind cross-project disk sweeps; drain the sweep on shutdown.
+		const sweep = bootstrapDurableState(runtime, ctx.cwd);
+		runtime.shutdownHooks.push(() => sweep);
+		await runtime.durableRestore;
 	});
 	registerAnnouncements(pi, runtime);
 
@@ -121,8 +137,8 @@ export default function (pi: ExtensionAPI): void {
 		try {
 			orchestration = buildOrchestrationSection(await loadConfig(configPath), ctx);
 		} catch (error) {
-			orchestration = "Worker dispatch is paused because settings could not be loaded: " + errorMessage(error)
-				+ " Repair the settings or run /subagents-setup. Do not substitute main-model workers.";
+			orchestration = "Subagent dispatch is paused because settings could not be loaded: " + errorMessage(error)
+				+ " Only the user can repair the settings or run /subagents-setup. Do not substitute main-model subagents.";
 		}
 		installDelegationSections(event.systemPromptOptions.sections, agents, sources, orchestration);
 	});

@@ -101,6 +101,7 @@ export class RunControl {
 	private attempt?: { token: number; control: AttemptControl };
 	private nextToken = 1;
 	private serial: Promise<void> = Promise.resolve();
+	private stopInFlight?: Promise<void>;
 	private stopRequested = false;
 	private stopMessage = "Subagent was aborted";
 	private childPids = new Set<number>();
@@ -178,19 +179,27 @@ export class RunControl {
 		return this.attempt.control.steer(message);
 	}
 
-	async stop(reason = "Subagent was aborted"): Promise<void> {
-		return this.serialize(async () => {
+	stop(reason = "Subagent was aborted"): Promise<void> {
+		// Record stop synchronously so pre-spawn checks and same-tick steer() see it immediately.
+		if (!this.stopRequested) {
 			this.stopRequested = true;
 			this.stopMessage = reason;
+		}
+		if (this.stopInFlight) return this.stopInFlight;
+		const stopPromise = this.serialize(async () => {
 			const attempt = this.attempt?.control;
-			if (attempt) await attempt.stop(reason);
+			if (attempt) await attempt.stop(this.stopMessage);
 			// The attempt resolves only after its process tree closed, so these pids
 			// now name nothing of ours. A parked record can outlive this process by
 			// days; persisting dead pids would let a later restore kill whatever
 			// process the OS reassigned them to.
 			this.childPids.clear();
 			this.setPhase("stopped");
+		}).finally(() => {
+			if (this.stopInFlight === stopPromise) this.stopInFlight = undefined;
 		});
+		this.stopInFlight = stopPromise;
+		return stopPromise;
 	}
 
 	private setPhase(phase: RunControlPhase): void {

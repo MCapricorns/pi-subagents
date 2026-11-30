@@ -1,12 +1,12 @@
 /** Durable handoff for worktree integration/cleanup failures across sessions. */
 
-import { replaceManifestFile, withManifestMutation } from "./manifest-mutation.ts";
+import { withExistingManifestMutation, withManifestMutation, writeJsonAtomically } from "./manifest-mutation.ts";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { getProjectRoot, getSubagentsRoot } from "../execution/spawn.ts";
-import { managedRecoveryGroup, samePath } from "./managed-paths.ts";
+import { isCanonicalAbsolute, managedRecoveryGroup, samePath } from "./managed-paths.ts";
 import { removeWorktreeGroup, type WorktreeFinalization } from "./worktree.ts";
 
 const RECOVERY_MANIFEST_FILE_NAME = "pi-subagents-recovery.json";
@@ -17,6 +17,8 @@ export interface RecoveryRecord {
 	runId: number;
 	createdAt: number;
 	integrated: boolean;
+	/** Source repository root for proper Git worktree remove/prune on retry. */
+	originalRoot?: string;
 	worktreePath?: string;
 	patchPath?: string;
 	error?: string;
@@ -42,6 +44,7 @@ function normalizeRecord(value: unknown): RecoveryRecord | undefined {
 		runId: raw.runId,
 		createdAt: raw.createdAt,
 		integrated: raw.integrated === true,
+		...(typeof raw.originalRoot === "string" && isCanonicalAbsolute(raw.originalRoot) ? { originalRoot: raw.originalRoot } : {}),
 		...(typeof raw.worktreePath === "string" && raw.worktreePath ? { worktreePath: raw.worktreePath } : {}),
 		...(typeof raw.patchPath === "string" && raw.patchPath ? { patchPath: raw.patchPath } : {}),
 		...(typeof raw.error === "string" && raw.error ? { error: raw.error } : {}),
@@ -86,7 +89,7 @@ export async function referencedRecoveryPaths(
 
 export async function readRecoveryRecords(configPath: string): Promise<RecoveryRecord[]> {
 	const path = getRecoveryManifestPath(configPath);
-	return withManifestMutation(path, async () => {
+	return withExistingManifestMutation(path, [], async () => {
 		const manifest = await readManifest(path);
 		const records = await validatedRecords(configPath, manifest.records);
 		if (records.length !== manifest.sourceCount) await writeManifest(path, records);
@@ -103,18 +106,11 @@ async function writeManifest(path: string, records: readonly RecoveryRecord[]): 
 		await rm(path, { force: true });
 		return;
 	}
-	await mkdir(dirname(path), { recursive: true });
-	const temporaryPath = `${path}.${process.pid}.${Date.now()}.tmp`;
-	try {
-		const manifest: RecoveryManifest = {
-			version: RECOVERY_MANIFEST_VERSION,
-			records: [...records],
-		};
-		await writeFile(temporaryPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-		await replaceManifestFile(temporaryPath, path);
-	} finally {
-		await rm(temporaryPath, { force: true }).catch(() => undefined);
-	}
+	const manifest: RecoveryManifest = {
+		version: RECOVERY_MANIFEST_VERSION,
+		records: [...records],
+	};
+	await writeJsonAtomically(path, manifest);
 }
 
 /** Merge retained artifacts into the durable manifest. */
@@ -137,17 +133,37 @@ export async function persistRecoveryRecords(
 	});
 }
 
+/** Drop matching recovery records for a durable run once its background finalization resolves. */
+export async function removeRecoveryRecord(
+	configPath: string,
+	durableId: string,
+	matchingError?: string,
+): Promise<void> {
+	const path = getRecoveryManifestPath(configPath);
+	await withExistingManifestMutation(path, undefined, async () => {
+		const existing = await readManifest(path);
+		const next = existing.records.filter((record) =>
+			record.durableId !== durableId ||
+			(matchingError !== undefined && record.error !== matchingError),
+		);
+		if (next.length === existing.records.length) return;
+		await writeManifest(path, next);
+	});
+}
+
 export function recoveryRecordFromFinalization(
 	runId: number,
 	finalization: WorktreeFinalization,
 	durableId: string,
 	now = Date.now(),
+	originalRoot?: string,
 ): RecoveryRecord {
 	return {
 		durableId,
 		runId,
 		createdAt: now,
 		integrated: finalization.integrated,
+		...(originalRoot ? { originalRoot } : {}),
 		...(finalization.worktreePath ? { worktreePath: finalization.worktreePath } : {}),
 		...(finalization.patchPath ? { patchPath: finalization.patchPath } : {}),
 		...(finalization.error ? { error: finalization.error } : {}),
@@ -184,10 +200,14 @@ export async function announceRecoveryRecords(
 		const groupDir = await managedRecoveryGroup(configPath, record);
 		if (!groupDir || !recoveryBelongsToSession(configPath, ctx.cwd, groupDir)) continue;
 		local.add(recoveryKey(record));
-		if (!record.integrated || !record.worktreePath) continue;
-		if (!existsSync(record.worktreePath) && !(record.patchPath ? existsSync(record.patchPath) : false)) continue;
+		if (!record.integrated || (!record.worktreePath && !record.patchPath)) continue;
+		if (
+			!(record.worktreePath ? existsSync(record.worktreePath) : false) &&
+			!(record.patchPath ? existsSync(record.patchPath) : false)
+		) continue;
 		await removeWorktreeGroup({
-			worktreePath: record.worktreePath,
+			originalRoot: record.originalRoot,
+			worktreePath: record.worktreePath ?? join(groupDir, "worktree"),
 			tempDir: groupDir,
 		});
 	}

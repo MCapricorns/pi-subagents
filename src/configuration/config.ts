@@ -1,9 +1,9 @@
 /** Independent role settings. Legacy configuration is replaced with defaults; a broken current file is kept until setup repairs it. */
 
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { replaceManifestFile, withManifestMutation } from "../isolation/manifest-mutation.ts";
+import { withManifestMutation, writeJsonAtomically } from "../isolation/manifest-mutation.ts";
 
 const CONFIG_VERSION = 2;
 export const BUILTIN_AGENT_NAMES = ["researcher", "worker"] as const;
@@ -59,7 +59,7 @@ export function normalizeConfig(raw: unknown): SubagentsConfig {
 	return config;
 }
 
-async function readStoredConfig(configPath: string): Promise<{ exists: boolean; raw?: unknown; parseError?: Error }> {
+async function readStoredConfig(configPath: string): Promise<{ exists: boolean; raw?: unknown; parseError?: boolean }> {
 	let text: string;
 	try {
 		text = await readFile(configPath, "utf8");
@@ -70,21 +70,14 @@ async function readStoredConfig(configPath: string): Promise<{ exists: boolean; 
 	const clean = text.startsWith("\uFEFF") ? text.slice(1) : text;
 	try {
 		return { exists: true, raw: JSON.parse(clean) };
-	} catch (error) {
-		return { exists: true, parseError: error instanceof Error ? error : new Error(String(error)) };
+	} catch {
+		return { exists: true, parseError: true };
 	}
 }
 
 /** Replace settings atomically. Callers own the mutation queue. */
 async function writeConfig(config: SubagentsConfig, configPath: string): Promise<void> {
-	await mkdir(dirname(configPath), { recursive: true });
-	const temporaryPath = configPath + "." + process.pid + "." + Date.now() + ".tmp";
-	try {
-		await writeFile(temporaryPath, JSON.stringify(config, null, 2) + "\n", "utf8");
-		await replaceManifestFile(temporaryPath, configPath);
-	} finally {
-		await rm(temporaryPath, { force: true }).catch(() => undefined);
-	}
+	await writeJsonAtomically(configPath, config);
 }
 
 type ConfigInitialization = "created" | "reset" | "replaced-unreadable" | "repaired";

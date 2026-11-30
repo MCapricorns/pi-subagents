@@ -1,6 +1,5 @@
 /** Canonical filesystem guards for paths recovered from durable manifests. */
 
-import { existsSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { getProjectRoot, getSubagentsRoot } from "../execution/spawn.ts";
@@ -9,25 +8,28 @@ const SESSION_DIR_NAME = /^pi-subagent-session-(?:fork-)?.+$/i;
 const WORKTREE_DIR_NAME = /^pi-subagent-worktree-.+$/i;
 const PROJECT_DIR_NAME = /^.+-[0-9a-f]{12}$/i;
 
-function comparable(path: string): string {
+export function comparablePath(path: string): string {
 	const normalized = resolve(path);
 	return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
-function isCanonicalAbsolute(path: string): boolean {
+export function isCanonicalAbsolute(path: string): boolean {
 	return isAbsolute(path) && path === resolve(path);
 }
 
 export function samePath(left: string, right: string): boolean {
-	return comparable(left) === comparable(right);
+	return comparablePath(left) === comparablePath(right);
 }
 
-async function isPlainPath(path: string, kind: "directory" | "file"): Promise<boolean> {
+/** Inspect a path with lstat (without following symlinks) so dangling links
+ * cannot pass as missing and permission errors propagate fail-closed. */
+async function probePlainPath(path: string, kind: "directory" | "file"): Promise<"missing" | "valid" | "invalid"> {
 	try {
 		const entry = await lstat(path);
-		return !entry.isSymbolicLink() && (kind === "directory" ? entry.isDirectory() : entry.isFile());
+		if (entry.isSymbolicLink()) return "invalid";
+		return (kind === "directory" ? entry.isDirectory() : entry.isFile()) ? "valid" : "invalid";
 	} catch (error) {
-		if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+		if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return "missing";
 		throw error;
 	}
 }
@@ -42,6 +44,17 @@ async function isDirectRealChild(root: string, candidate: string): Promise<boole
 	}
 }
 
+async function isOptionalPlainDirectChild(
+	root: string,
+	candidate: string,
+	kind: "directory" | "file",
+): Promise<boolean> {
+	const status = await probePlainPath(candidate, kind);
+	if (status === "missing") return true;
+	if (status === "invalid") return false;
+	return isDirectRealChild(root, candidate);
+}
+
 async function isManagedDirectory(
 	root: string,
 	candidate: string,
@@ -50,22 +63,19 @@ async function isManagedDirectory(
 	if (!isCanonicalAbsolute(candidate) || !samePath(dirname(candidate), root) || !namePattern.test(basename(candidate))) {
 		return false;
 	}
-	if (!existsSync(candidate)) return true;
-	return await isPlainPath(candidate, "directory") && await isDirectRealChild(root, candidate);
+	return isOptionalPlainDirectChild(root, candidate, "directory");
 }
 
 async function isManagedContainer(root: string, candidate: string, name: string): Promise<boolean> {
 	if (!samePath(candidate, join(root, name))) return false;
-	if (!existsSync(candidate)) return true;
-	return await isPlainPath(candidate, "directory") && await isDirectRealChild(root, candidate);
+	return isOptionalPlainDirectChild(root, candidate, "directory");
 }
 
 async function hasCanonicalProjectRoot(configPath: string, cwd: string, projectRoot: string): Promise<boolean> {
 	const subagentsRoot = getSubagentsRoot(configPath);
 	if (!samePath(projectRoot, getProjectRoot(configPath, cwd))) return false;
 	if (!isAbsolute(projectRoot) || !samePath(dirname(projectRoot), subagentsRoot)) return false;
-	if (!existsSync(projectRoot)) return true;
-	return await isPlainPath(projectRoot, "directory") && await isDirectRealChild(subagentsRoot, projectRoot);
+	return isOptionalPlainDirectChild(subagentsRoot, projectRoot, "directory");
 }
 
 export async function isManagedSessionDir(
@@ -100,14 +110,8 @@ export async function isManagedWorktreeLayout(
 	if (!isCanonicalAbsolute(worktree.worktreePath) || !samePath(worktree.worktreePath, join(worktree.tempDir, "worktree"))) return false;
 	if (!isCanonicalAbsolute(worktree.patchPath) || !samePath(worktree.patchPath, join(worktree.tempDir, "changes.patch"))) return false;
 	if (!isCanonicalAbsolute(worktree.cwd)) return false;
-	if (existsSync(worktree.worktreePath)) {
-		if (!await isPlainPath(worktree.worktreePath, "directory")) return false;
-		if (!await isDirectRealChild(worktree.tempDir, worktree.worktreePath)) return false;
-	}
-	if (existsSync(worktree.patchPath)) {
-		if (!await isPlainPath(worktree.patchPath, "file")) return false;
-		if (!await isDirectRealChild(worktree.tempDir, worktree.patchPath)) return false;
-	}
+	if (!await isOptionalPlainDirectChild(worktree.tempDir, worktree.worktreePath, "directory")) return false;
+	if (!await isOptionalPlainDirectChild(worktree.tempDir, worktree.patchPath, "file")) return false;
 	return true;
 }
 
@@ -135,13 +139,7 @@ export async function managedRecoveryGroup(
 	if (!await isManagedDirectory(subagentsRoot, projectRoot, PROJECT_DIR_NAME)) return undefined;
 	if (!await isManagedContainer(projectRoot, worktreesRoot, "worktrees")) return undefined;
 	if (!await isManagedDirectory(worktreesRoot, group, WORKTREE_DIR_NAME)) return undefined;
-	if (paths.worktreePath && existsSync(paths.worktreePath)) {
-		if (!await isPlainPath(paths.worktreePath, "directory")) return undefined;
-		if (!await isDirectRealChild(group, paths.worktreePath)) return undefined;
-	}
-	if (paths.patchPath && existsSync(paths.patchPath)) {
-		if (!await isPlainPath(paths.patchPath, "file")) return undefined;
-		if (!await isDirectRealChild(group, paths.patchPath)) return undefined;
-	}
+	if (paths.worktreePath && !await isOptionalPlainDirectChild(group, paths.worktreePath, "directory")) return undefined;
+	if (paths.patchPath && !await isOptionalPlainDirectChild(group, paths.patchPath, "file")) return undefined;
 	return group;
 }

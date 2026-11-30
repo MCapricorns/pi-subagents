@@ -11,6 +11,18 @@
   Reset now restores both roles at once.
 - Redesign the README with a new tagline, npm download and CI badges, and a
   shorter guide.
+- Update Pi SDK peer and dev dependencies to `1.7.0` (`>=1.7.0`) and strip
+  `OSC7577_TOKEN` from spawned child environments.
+- Harden subagent lifecycle, execution, and Git worktree isolation: deliver
+  restoration failures on the next user turn instead of triggering a turn during
+  `session_start`, await active stop finalizations on shutdown, settle child
+  exits even when detached descendants inherit stdio pipes, make
+  `RunControl.stop()` synchronous, isolate Git diff/apply/add commands from user
+  config and inherited `GIT_*` environment variables, allow retrying finalized
+  worktrees without `EEXIST` or double-apply, avoid redundant worktree scans
+  during automatic cleanup, let `/subagents-cleanup` reclaim expired settled
+  sessions, cache active-run widget renders, and fix model-picker search,
+  bracketed paste, and Windows hook installation.
 
 ## 7.0.8
 
