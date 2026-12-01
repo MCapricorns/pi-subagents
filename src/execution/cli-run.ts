@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import type { Message, Usage } from "@earendil-works/pi-ai";
@@ -175,16 +175,11 @@ function recordReferencedFiles(files: Set<string>, value: unknown, depth = 0): v
  * The file is deleted when the attempt ends, and dead-PID leftovers are swept
  * on the next startup. */
 async function writePromptToTempFile(
-	scratchRoot: string,
-	agentName: string,
+	filePath: string,
 	prompt: string,
-	attemptToken: string,
-): Promise<string> {
-	await mkdir(scratchRoot, { recursive: true, mode: 0o700 });
-	const safeName = agentName.replace(/[^\w.-]+/g, "_");
-	const filePath = join(scratchRoot, `prompt-${process.pid}-${attemptToken}-${safeName}.md`);
+): Promise<void> {
+	await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
 	await writeFile(filePath, prompt, "utf8");
-	return filePath;
 }
 
 
@@ -264,13 +259,20 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 		model: agent.model, thinking: options.thinkingLevel,
 		sessionId: options.sessionId, sessionDir: options.sessionDir,
 	};
+	const abortedResult = (): RunResult => ({
+		...result,
+		exitCode: 1,
+		stopReason: "aborted",
+		errorMessage: control?.getStopMessage() ?? "Subagent was aborted",
+	});
 	const attemptToken = randomUUID().replaceAll("-", "").slice(0, 12);
 	let promptFilePath: string | undefined;
 	let toolActivationPath: string | undefined;
 	let scratchLock: DirectoryOccupancyLock | undefined;
+	const setupTasks: Array<Promise<unknown>> = [];
 	try {
 		if (signal?.aborted || control?.isStopRequested()) {
-			return { ...result, exitCode: 1, stopReason: "aborted", errorMessage: control?.getStopMessage() ?? "Subagent was aborted" };
+			return abortedResult();
 		}
 		const activateResearcherTools = agent.name === "researcher" && !!agent.tools?.length;
 		const launchTools = activateResearcherTools && !agent.tools!.includes(RESEARCHER_GIT_TOOL_NAME)
@@ -279,12 +281,15 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 		const launchAgent = launchTools === agent.tools ? agent : { ...agent, tools: launchTools };
 		if (agent.systemPrompt.trim() || activateResearcherTools) {
 			scratchLock = acquireDirectoryOccupancyLock(options.scratchRoot, `.active-${process.pid}-attempt-${attemptToken}.lock`);
-			promptFilePath = await writePromptToTempFile(options.scratchRoot, agent.name, agent.systemPrompt, attemptToken);
+			const safeName = agent.name.replace(/[^\w.-]+/g, "_");
+			promptFilePath = join(options.scratchRoot, `prompt-${process.pid}-${attemptToken}-${safeName}.md`);
+			setupTasks.push(writePromptToTempFile(promptFilePath, agent.systemPrompt));
 		}
 		if (activateResearcherTools) {
-			await mkdir(options.scratchRoot, { recursive: true, mode: 0o700 });
-			toolActivationPath = join(options.scratchRoot, `activate-${process.pid}-${attemptToken}.mjs`);
-			await writeFile(toolActivationPath, `
+			const nextActivationPath = join(options.scratchRoot, `activate-${process.pid}-${attemptToken}.mjs`);
+			toolActivationPath = nextActivationPath;
+			setupTasks.push(
+				mkdir(options.scratchRoot, { recursive: true, mode: 0o700 }).then(() => writeFile(nextActivationPath, `
 export default function (pi) {
  const approved = new Set(${JSON.stringify(launchTools)});
  const builtins = new Set(${JSON.stringify(BUILTIN_READ_ONLY_TOOL_NAMES)});
@@ -312,11 +317,15 @@ export default function (pi) {
  // while the previous model request or its tool calls are in flight.
  pi.on("turn_end", () => { activate(); });
 }
-`, "utf8");
+`, "utf8")),
+			);
 		}
 		// Pi matches session headers against process.cwd(). Both must use the same
 		// physical directory, including macOS /var aliases and Windows junctions.
-		const executionCwd = await realpath(options.cwd ?? options.defaultCwd);
+		const [executionCwd] = await Promise.all([
+			realpath(options.cwd ?? options.defaultCwd),
+			...setupTasks,
+		]);
 		const sessionFile = options.sessionDir && options.sessionId
 			? findSessionFile(options.sessionDir, options.sessionId) : undefined;
 		if (sessionFile) await prepareSessionCwd(sessionFile, options.sessionId!, executionCwd);
@@ -332,7 +341,7 @@ export default function (pi) {
 		// A stop can land during the file preparation above, before any attempt
 		// is attached; it must not still launch a child that is killed at once.
 		if (signal?.aborted || control?.isStopRequested()) {
-			return { ...result, exitCode: 1, stopReason: "aborted", errorMessage: control?.getStopMessage() ?? "Subagent was aborted" };
+			return abortedResult();
 		}
 		const proc = spawn(invocation.command, invocation.args, {
 			cwd: executionCwd, shell: false, stdio: ["pipe", "pipe", "pipe"],
@@ -648,8 +657,11 @@ export default function (pi) {
 			if (token !== undefined) control?.detach(token);
 		}
 	} finally {
-		if (promptFilePath) await rm(promptFilePath, { force: true }).catch(() => undefined);
-		if (toolActivationPath) await rm(toolActivationPath, { force: true }).catch(() => undefined);
+		if (setupTasks.length > 0) await Promise.allSettled(setupTasks);
+		await Promise.all([
+			promptFilePath ? rm(promptFilePath, { force: true }).catch(() => undefined) : undefined,
+			toolActivationPath ? rm(toolActivationPath, { force: true }).catch(() => undefined) : undefined,
+		]);
 		scratchLock?.release();
 	}
 }

@@ -47,12 +47,12 @@ describe("worker configuration", () => {
 	});
 
 	for (const legacy of [JSON.stringify({ agentModels: { worker: "test/old", sentinel: "test/review" }, agentThinkingLevels: { worker: "max" } }), JSON.stringify({ version: 1, model: "test/old", thinking: "high" })]) {
-		it("overwrites unsupported settings and initializes defaults without keeping legacy files: " + legacy.slice(0, 35), async (t) => {
+		it("migrates legacy settings and initializes defaults without keeping legacy files: " + legacy.slice(0, 35), async (t) => {
 			const { root, path } = await fixture(t);
 			await writeFile(path, legacy);
 			const recovery = join(root, "recovery.json");
 			await writeFile(recovery, "keep recovery evidence");
-			await assert.rejects(loadConfig(path), /invalid or unsupported/u, "dispatch never turns a bad config into main-model spending");
+			await assert.rejects(loadConfig(path), /Expected version 2/u, "dispatch never turns a bad config into main-model spending");
 			assert.equal(await readFile(path, "utf8"), legacy, "dispatch reads do not own initialization");
 			assert.equal(await initializeConfig(path), "reset");
 			assert.deepEqual(JSON.parse(await readFile(path, "utf8")), DEFAULT_CONFIG);
@@ -61,13 +61,28 @@ describe("worker configuration", () => {
 		});
 	}
 
+	it("preserves unknown version and non-legacy missing-version settings until setup repairs them", async (t) => {
+		for (const content of [
+			JSON.stringify({ version: 3, researcher: { thinking: "medium" }, worker: { model: "test/future", thinking: "high" } }),
+			JSON.stringify({ researcher: { thinking: "medium" }, worker: { model: "test/pinned", thinking: "low" } }),
+		]) {
+			const { path } = await fixture(t);
+			await writeFile(path, content);
+			assert.equal(await initializeConfig(path), undefined);
+			assert.equal(await readFile(path, "utf8"), content);
+			await assert.rejects(loadConfig(path), /Unsupported or invalid settings in .*pi-subagents\.json/u);
+			assert.equal(await initializeConfig(path, { repair: true }), "replaced-unreadable");
+			assert.deepEqual(await loadConfig(path), DEFAULT_CONFIG);
+		}
+	});
+
 	it("preserves unparseable JSON instead of overwriting half-edited settings", async (t) => {
 		const { path } = await fixture(t);
 		const broken = "{broken";
 		await writeFile(path, broken);
 		assert.equal(await initializeConfig(path), undefined);
 		assert.equal(await readFile(path, "utf8"), broken);
-		await assert.rejects(loadConfig(path), /invalid or unsupported/u);
+		await assert.rejects(loadConfig(path), /Invalid JSON in .*pi-subagents\.json/u);
 	});
 
 	it("accepts a leading UTF-8 BOM without overwriting valid settings", async (t) => {
@@ -103,23 +118,30 @@ describe("worker configuration", () => {
 		const researcher = { model: "test/search", thinking: "high" };
 		const raw = JSON.stringify({ version: 2, researcher, worker: null });
 		await writeFile(path, raw);
-		await assert.rejects(loadConfig(path), /invalid or unsupported/u);
+		await assert.rejects(loadConfig(path), /Invalid "worker" section in .*pi-subagents\.json/u);
 		assert.equal(await initializeConfig(path), undefined);
 		assert.equal(await readFile(path, "utf8"), raw);
 		assert.equal(await initializeConfig(path, { repair: true }), "repaired");
 		assert.deepEqual(await loadConfig(path), { ...DEFAULT_CONFIG, researcher });
 	});
 
-	it("rejects and preserves invalid current-version model references without silently choosing main", async (t) => {
+	it("rejects and preserves invalid current-version model references and thinking levels without silently choosing defaults", async (t) => {
 		const { path } = await fixture(t);
 		for (const model of ["typo", "provider/", "", null]) {
 			const raw = JSON.stringify({ ...DEFAULT_CONFIG, worker: { model, thinking: "medium" } });
 			await writeFile(path, raw);
-			await assert.rejects(loadConfig(path), /Invalid worker model reference/u);
+			await assert.rejects(loadConfig(path), /Invalid worker\.model .* in .*pi-subagents\.json/u);
 			assert.equal(await initializeConfig(path), undefined);
 			assert.equal(await readFile(path, "utf8"), raw);
-			await assert.rejects(loadConfig(path), /Invalid worker model reference/u);
+			await assert.rejects(loadConfig(path), /Invalid worker\.model /u);
 		}
+		const badThinking = JSON.stringify({ version: 2, researcher: { model: "test/search", thinking: "medium" }, worker: { model: "test/worker", thinking: "High" } });
+		await writeFile(path, badThinking);
+		await assert.rejects(loadConfig(path), /Invalid worker\.thinking "High" in .*pi-subagents\.json: must be one of off, minimal, low, medium, high, xhigh, max/u);
+		assert.equal(await initializeConfig(path), undefined);
+		assert.equal(await readFile(path, "utf8"), badThinking);
+		assert.equal(await initializeConfig(path, { repair: true }), "repaired");
+		assert.deepEqual(await loadConfig(path), { version: 2, researcher: { model: "test/search", thinking: "medium" }, worker: { model: "test/worker", thinking: "medium" } });
 	});
 
 	it("repairs a broken file only when setup asks, keeping every valid field", async (t) => {

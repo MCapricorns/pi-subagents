@@ -113,7 +113,7 @@ describe("automatic isolation and current roles", () => {
 			writeFileSync(h.runtime.configPath, "{unfinished edit");
 		});
 		assert.equal(result.exitCode, 1);
-		assert.match(result.errorMessage ?? "", /Subagent settings are invalid or unsupported/u);
+		assert.match(result.errorMessage ?? "", /Invalid JSON in /u);
 		assert.equal(existsSync(join(h.project, "output.txt")), false);
 	});
 

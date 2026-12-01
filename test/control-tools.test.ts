@@ -92,18 +92,18 @@ describe("subagent_status", () => {
 			assert.equal(status.executionMode, "parallel");
 			assert.equal(status.annotations?.readOnlyHint, true);
 			assert.equal(status.annotations?.destructiveHint, false);
-			assert.match((status as any).promptSnippet ?? "", /outside codemode/u);
-			assert.match((status as any).description ?? "", /never via tools\.subagent_status inside codemode/u);
+			assert.doesNotMatch((status as any).promptSnippet ?? "", /outside codemode/u);
+			assert.doesNotMatch((status as any).description ?? "", /codemode/u);
 			const message = tools.get("subagent_message")!;
-			assert.match((message as any).promptSnippet ?? "", /outside codemode/u);
-			assert.match((message as any).description ?? "", /never via tools\.subagent_message inside codemode/u);
+			assert.doesNotMatch((message as any).promptSnippet ?? "", /outside codemode/u);
+			assert.doesNotMatch((message as any).description ?? "", /codemode/u);
 			const stop = tools.get("subagent_stop")!;
 			assert.equal(stop.exposure, "model-only");
 			assert.equal(stop.executionMode, "sequential");
 			assert.equal(stop.annotations?.destructiveHint, true);
 			assert.equal(stop.annotations?.readOnlyHint, false);
-			assert.match((stop as any).promptSnippet ?? "", /outside codemode/u);
-			assert.match((stop as any).description ?? "", /never via tools\.subagent_stop inside codemode/u);
+			assert.doesNotMatch((stop as any).promptSnippet ?? "", /outside codemode/u);
+			assert.doesNotMatch((stop as any).description ?? "", /codemode/u);
 		} finally { await shutdown(runtime); }
 	});
 
@@ -154,7 +154,7 @@ describe("subagent_status", () => {
 		runtime.threads.set(8, thread);
 		runtime.registerRunResult(8, thread.lastResult);
 		const resultRoot = join(root, "results");
-		formatCompletionBlock(thread.lastResult, 2, { resultRoot });
+		formatCompletionBlock(thread.lastResult, { resultRoot });
 		try {
 			for (let index = 0; index < 2; index++) {
 				const response = await execute(tools.get("subagent_status")!, { id: 8 });
@@ -185,8 +185,10 @@ describe("subagent_status", () => {
 		try {
 			const status = tools.get("subagent_status")!;
 			assert.doesNotMatch(resultText(await execute(status)), /4 passed/);
-			const selected = resultText(await execute(status, { id: 9 }));
-			assert.match(selected, /4 passed/);
+			const detailResponse = await execute(status, { id: 9 });
+			const selected = resultText(detailResponse);
+			assert.match(selected, /result: /u);
+			assert.match(await readFile(detailResponse.details.runs[0].resultFile, "utf8"), /4 passed/);
 			assert.equal(sent.length, 0);
 		} finally { await shutdown(runtime); }
 	});
@@ -267,7 +269,7 @@ describe("subagent_status", () => {
 		try {
 			assert.ok(tools.has("subagent_status"), "the status interface must be registered");
 			const response = await execute(tools.get("subagent_status")!);
-			assert.deepEqual(response.details.runs.map((run: any) => run.state), ["queued", "settling", "interrupted", "interrupting"]);
+			assert.deepEqual(response.details.runs.map((run: any) => run.state), ["queued", "settling", "interrupted", "stopping"]);
 			assert.match(resultText(response), /^#21 worker · queued · \S+ — starting$/mu);
 		} finally { await shutdown(runtime); }
 	});
@@ -518,8 +520,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			const followUp = runtime.threads.get(response.details.id)!;
 			assert.equal(followUp.task, "Follow-up to run #64:\nNow add the regression test");
 			assert.equal(followUp.lastResult?.task, followUp.task);
-			assert.match(resultText(response), /Now add the regression test[\s\S]*Found a race in src\/cache\.ts/u);
-			assert.match(resultText(response), /Files referenced in earlier tool calls:\n- src\/cache\.ts/u);
+			assert.match(resultText(response), /result: /u);
+			const saved = await readFile(followUp.lastResult!.resultFile!, "utf8");
+			assert.match(saved, /Now add the regression test[\s\S]*Found a race in src\/cache\.ts/u);
+			assert.match(saved, /Files referenced in earlier tool calls:\n- src\/cache\.ts/u);
 			const sessions = join(getProjectRoot(runtime.configPath, root), "sessions");
 			const beforeRetry = await readdir(sessions);
 			const retry = await execute(tool, { ...request, context: "session" });
@@ -531,6 +535,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			process.argv[1] = previousScript;
 			await runtime.shutdown();
 			monitor.clear();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 			await rm(root, { recursive: true, force: true });
 		}
 	});
@@ -595,8 +600,10 @@ describe("subagent_stop", () => {
 			assert.equal(monitor.findRun(31), undefined);
 			assert.equal(stops, 1);
 			assert.equal(runtime.settledRuns.get(31)?.stopReason, "aborted");
-			assert.match(JSON.stringify(sent), /Partial edits are in src\/index.ts/);
 			assert.equal(sent.length, 1);
+			const delivered = sent[0] as { content: string; details?: { resultFiles?: string[] } };
+			assert.match(delivered.content, /✗ #31 worker.*failed: Stopped by subagent_stop\..*result: /u);
+			assert.match(await readFile(delivered.details!.resultFiles![0]!, "utf8"), /Partial edits are in src\/index\.ts/);
 			assert.doesNotMatch(resultText(response), /Integration is still settling/);
 			const repeated = await execute(tools.get("subagent_stop")!, { id: "31" });
 			assert.match(resultText(repeated), /already stopped/u);
@@ -620,9 +627,10 @@ describe("subagent_stop", () => {
 		try {
 			await execute(tools.get("subagent_stop")!, { all: true });
 			assert.equal(sent.length, 1);
-			const content = (sent[0] as { content: string }).content;
-			assert.match(content, /Totals: 2 runs · test\/alpha: .* · test\/beta: /u);
-			assert.doesNotMatch(content, /unknown model/u);
+			const message = sent[0] as { content: string; details?: { totals?: string } };
+			assert.doesNotMatch(message.content, /Totals:/u);
+			assert.match(message.details?.totals ?? "", /test\/alpha: .* · test\/beta: /u);
+			assert.doesNotMatch(message.details?.totals ?? "", /unknown model/u);
 		} finally { await shutdown(runtime); await rm(root, { recursive: true, force: true }); }
 	});
 
@@ -687,14 +695,15 @@ describe("subagent_stop", () => {
 		runtime.threads.set(12, thread12);
 		try {
 			const miss = await execute(tools.get("subagent_stop")!, { id: "1" });
-			assert.match(resultText(miss), /No subagent thread matches "1"/u);
+			assert.match(resultText(miss), /No subagent run matches "1"/u);
 			assert.equal(thread12.state, "running");
 			assert.equal(thread12.retired, undefined);
 			assert.equal(stops12, 0);
 			assert.equal(sent.length, 0);
 
 			const hit = await execute(tools.get("subagent_stop")!, { id: " #12 " });
-			assert.match(resultText(hit), /Stopped 1 thread: #12/u);
+			assert.match(resultText(hit), /Stopped 1 run: #12/u);
+			assert.doesNotMatch(resultText(hit), /worktree changes are integrated on settlement/u);
 			assert.equal(thread12.state, "stopped");
 			assert.equal(thread12.retired, true);
 			assert.equal(stops12, 1);

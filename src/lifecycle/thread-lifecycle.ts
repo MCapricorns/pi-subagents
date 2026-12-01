@@ -10,11 +10,12 @@
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { resolveAgentTools } from "../delegation/agents.ts";
-import { DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_RESULT_LINES, errorMessage, loadConfig } from "../configuration/config.ts";
+import { DEFAULT_IDLE_TIMEOUT_SEC, errorMessage, loadConfig } from "../configuration/config.ts";
 import { dispatchFailedResult, failedStartResult, queuedResult } from "../presentation/format.ts";
 import { formatTaskSummary, monitor } from "../presentation/monitor.ts";
 import { duplicatePhaseConflict } from "../delegation/prompt.ts";
 import { clearThreadLease, findUnresolvedWriteOwner, findWriteScopeOwners, waitForWriteOwners, writeOwnersToWait } from "./lease-guard.ts";
+import { comparablePath } from "../isolation/managed-paths.ts";
 import { persistRecoveryRecords, recoveryRecordFromFinalization } from "../isolation/recovery.ts";
 import { acquireDirectoryOccupancyLock } from "../isolation/temp-hygiene.ts";
 import { type SubagentRuntime, type SubagentThread, type ThreadState } from "./runtime.ts";
@@ -70,7 +71,7 @@ interface BackgroundDispatcherOptions {
 	) => void;
 	makeLiveHandler: (
 		runId: number,
-		generation?: number,
+		generation: number,
 	) => (event: SubagentLiveEvent) => void;
 }
 
@@ -231,16 +232,20 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 				runtime.registerRunResult(runId, result);
 				if (modelLevel) {
 					const detail = notifyDetail(result.errorMessage, "model unavailable or broken");
-					safeNotify(runCtx.ui, `✗ ${result.agent} dispatch failed: ${detail} — task handed to the main window`, "error");
+					safeNotify(runCtx.ui, `✗ #${runId} ${result.agent} stopped: its model failed (${detail})`, "error");
 				} else if (dispatchFailed) {
-					safeNotify(runCtx.ui, `✗ ${result.agent} dispatch failed: ${notifyDetail(result.errorMessage, "dispatch crashed")}`, "error");
+					safeNotify(runCtx.ui, `✗ #${runId} ${result.agent} could not start: ${notifyDetail(result.errorMessage, "dispatch crashed")}`, "error");
 				}
-				runtime.publishRunCompletion(runId, () => ({
-					agent: result.agent,
-					block: formatRuntimeCompletionBlock(runtime, result, DEFAULT_MAX_RESULT_LINES, originalCwd),
-					usage: result.usage,
-					model: result.model,
-				}), failed);
+				runtime.publishRunCompletion(runId, () => {
+					const block = formatRuntimeCompletionBlock(runtime, result, originalCwd);
+					return {
+						agent: result.agent,
+						block,
+						resultFile: result.resultFile,
+						usage: result.usage,
+						model: result.model,
+					};
+				}, failed);
 			} finally {
 				if (ownsSettlement()) {
 					thread.lifecycleOperation = undefined;
@@ -250,24 +255,26 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 			}
 		};
 
+		const waitOwners = async (owners: ReadonlyArray<{ id: number; path: string }>, backgroundSignal: AbortSignal): Promise<void> => {
+			try {
+				await waitForWriteOwners(runtime, owners.map((owner) => owner.id), backgroundSignal);
+				if (backgroundSignal.aborted || runtime.threads.get(runId)?.generation !== generation) return;
+				const unresolved = findUnresolvedWriteOwner(runtime, owners);
+				if (unresolved) throw new Error(unresolved);
+			} finally {
+				thread.waitingFor = undefined;
+				if (!backgroundSignal.aborted && runtime.threads.get(runId)?.generation === generation) {
+					monitor.setActivity(runId, "");
+				}
+			}
+		};
+
 		let enqueueReturned = false;
 		let waitedForOwners = initialOwners.length > 0;
 		// Wait for overlapping write owners before claiming an execution slot so
 		// blocked writers never starve unrelated researchers or disjoint workers.
 		const waitBeforeSlot = initialOwners.length > 0
-			? async (backgroundSignal: AbortSignal): Promise<void> => {
-				try {
-					await waitForWriteOwners(runtime, initialOwners.map((owner) => owner.id), backgroundSignal);
-					if (backgroundSignal.aborted || runtime.threads.get(runId)?.generation !== generation) return;
-					const unresolved = findUnresolvedWriteOwner(runtime, initialOwners);
-					if (unresolved) throw new Error(unresolved);
-				} finally {
-					thread.waitingFor = undefined;
-					if (!backgroundSignal.aborted && runtime.threads.get(runId)?.generation === generation) {
-						monitor.setActivity(runId, "");
-					}
-				}
-			}
+			? (backgroundSignal: AbortSignal): Promise<void> => waitOwners(initialOwners, backgroundSignal)
 			: undefined;
 
 		const runGeneration = async (backgroundSignal: AbortSignal, releaseSlot: () => void): Promise<void> => {
@@ -292,21 +299,12 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 				waitedForOwners = true;
 				thread.waitingFor = formatWriteWait(owners);
 				monitor.setActivity(runId, `waiting for ${thread.waitingFor}`);
-				try {
-					await waitForWriteOwners(runtime, owners.map((owner) => owner.id), backgroundSignal);
-				} finally {
-					thread.waitingFor = undefined;
-					if (runtime.threads.get(runId)?.generation === generation && !backgroundSignal.aborted) {
-						monitor.setActivity(runId, "");
-					}
-				}
-				if (runtime.threads.get(runId)?.generation !== generation || backgroundSignal.aborted) return false;
-				const unresolved = findUnresolvedWriteOwner(runtime, owners);
-				if (unresolved) throw new Error(unresolved);
-				return true;
+				await waitOwners(owners, backgroundSignal);
+				return runtime.threads.get(runId)?.generation === generation && !backgroundSignal.aborted;
 			};
 			try {
 			if (runtime.threads.get(runId)?.generation !== generation) return;
+			if (monitor.findRun(runId)?.activity?.startsWith("waiting for a free slot")) monitor.setActivity(runId, "");
 			if (!(await awaitWriteOwners(isolation === "worktree"))) return;
 			if (isolation === "worktree" && !worktree) {
 				let prepared: WorktreeIsolation | undefined;
@@ -322,9 +320,13 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 					thread.isolation = "shared";
 					pending.isolation = "shared";
 					delete pending.integrationStatus;
-					pending.isolationNote = `Using the caller's directory: ${error.reason}; automatic worktree isolation is unavailable.`;
+					pending.isolationNote = `edits your files directly (no Git worktree: ${error.reason})`;
 					monitor.setIsolation(runId, "shared");
-					safeNotify(runCtx.ui, `#${runId}: ${pending.isolationNote}`, "info");
+					const cwdKey = comparablePath(originalCwd);
+					if (!runtime.notifiedSharedFallbackDirs.has(cwdKey)) {
+						runtime.notifiedSharedFallbackDirs.add(cwdKey);
+						safeNotify(runCtx.ui, `#${runId}: ${pending.isolationNote}`, "info");
+					}
 					installCurrentLifecycle();
 					// Writers skipped above as independent worktrees now share this checkout.
 					if (!(await awaitWriteOwners(false))) return;
@@ -444,7 +446,7 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 						isolation,
 						exitCode: 1,
 						stopReason: "error",
-						errorMessage: `Subagent dispatch failed: ${errorMessage(error)}`,
+						errorMessage: errorMessage(error),
 						dispatchFailed: true,
 					}
 					: {
@@ -461,7 +463,14 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 					/* a second delivery failure must not throw through the queue */
 				}
 			},
-			waitBeforeSlot ? { waitBeforeSlot } : undefined,
+			{
+				...(waitBeforeSlot ? { waitBeforeSlot } : {}),
+				onSlotWait: (activeCount) => {
+					if (runtime.threads.get(runId)?.generation === generation && !thread.retired) {
+						monitor.setActivity(runId, `waiting for a free slot (${activeCount} running)`);
+					}
+				},
+			},
 		);
 		enqueueReturned = true;
 		thread.queueController = queueController;

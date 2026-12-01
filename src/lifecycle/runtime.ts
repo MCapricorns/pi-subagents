@@ -9,18 +9,19 @@
  */
 
 import type { ExtensionAPI, ToolInfo } from "@earendil-works/pi-coding-agent";
-import { rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { BackgroundTaskQueue } from "../execution/background.ts";
 import {
 	createCompletionBatcher,
 	formatActiveRunsFooter,
 	formatCompletionMessage,
+	perModelTotals,
 	type CompletionBatcher,
 	type CompletionMessageItem,
 } from "./completion.ts";
 import { type ThinkingLevel } from "../configuration/config.ts";
 import { removeThreadRecord, threadRecordFromThread, upsertThreadRecord, type ThreadRecord } from "./durable.ts";
-import { isRunActiveStatus, monitor } from "../presentation/monitor.ts";
+import { isRunActiveStatus, monitor, statusLabel } from "../presentation/monitor.ts";
 import type { RunControl, SteeringReceipt } from "../execution/run-control.ts";
 import { getSubagentsRoot, isFailedResult, removeSessionArtifact, resolveSessionArtifactPath, type SingleResult } from "../execution/spawn.ts";
 import { comparablePath, isFlatSessionsContainer } from "../isolation/managed-paths.ts";
@@ -117,7 +118,7 @@ export interface SubagentRuntime {
 	claimRunDelivery: (runId: number, route: "background" | "await") => void;
 	/** Publish a terminal completion through its claimed route. Immediate failures
 	 * flush older successful batches first. Accepts a lazy builder so suppressed
-	 * or awaited runs skip formatting and overflow artifact writes. */
+	 * or awaited runs skip formatting and result artifact writes. */
 	publishRunCompletion: (
 		runId: number,
 		item: CompletionMessageItem | (() => CompletionMessageItem),
@@ -142,9 +143,11 @@ export interface SubagentRuntime {
 	/** Track active per-run occupancy locks so shutdown releases every handle cleanly. */
 	registerRunLock: (runId: number, lock: DirectoryOccupancyLock) => void;
 	releaseRunLock: (runId: number) => void;
-	/** Every overflow result artifact written during this parent session. */
+	/** Every result artifact written during this parent session. */
 	resultFiles: Set<string>;
 	retainResultFile: (path: string) => void;
+	/** Directories already notified about automatic shared fallback in this session. */
+	notifiedSharedFallbackDirs: Set<string>;
 	retireThreadSession: (thread: SubagentThread) => void;
 	/** Flip sessionActive off and release all session-scoped resources. */
 	shutdown: () => Promise<void>;
@@ -164,12 +167,21 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 	const retainedFlatSessions = new Map<string, { sessionDir: string; sessionId: string }>();
 	const activeRunLocks = new Map<number, DirectoryOccupancyLock>();
 	const flatSessionKey = (sessionDir: string, sessionId: string): string => `${comparablePath(sessionDir)}|${sessionId}`;
+	const resultDetails = (items: readonly CompletionMessageItem[]) => {
+		const totals = perModelTotals(items);
+		const resultFiles = items.flatMap((item) => item.resultFile ? [item.resultFile] : []);
+		return totals || resultFiles.length > 0
+			? { ...(totals ? { totals } : {}), ...(resultFiles.length > 0 ? { resultFiles } : {}) }
+			: undefined;
+	};
 	const sendNextTurn = (items: CompletionMessageItem[]): void => {
 		if (!runtime.sessionActive || items.length === 0) return;
+		const details = resultDetails(items);
 		pi.sendMessage({
 			customType: "subagent-result",
 			content: formatCompletionMessage(items),
 			display: true,
+			...(details ? { details } : {}),
 		}, { deliverAs: "nextTurn", triggerTurn: false });
 	};
 	const runtime: SubagentRuntime = {
@@ -240,16 +252,21 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			const active = monitor
 				.getRuns()
 				.filter((run) => isRunActiveStatus(run.status))
-				.map((run) => ({
-					id: run.id,
-					agent: run.agent,
-					label: run.label,
-					...(run.status === "queued" ? { starting: true } : {}),
-				}));
+				.map((run) => {
+					const label = statusLabel(run);
+					return {
+						id: run.id,
+						agent: run.agent,
+						label: run.label,
+						...(label === "queued" ? { queued: true } : label === "starting" ? { starting: true } : {}),
+					};
+				});
+			const details = resultDetails(items);
 			const message = {
 				customType: "subagent-result",
 				content: formatCompletionMessage(items) + formatActiveRunsFooter(active),
 				display: true,
+				...(details ? { details } : {}),
 			};
 			// Steer delivers after the current assistant turn's tool calls and before
 			// the next model call. A follow-up would wait for the whole parent run to
@@ -315,6 +332,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 		retainResultFile: (path) => {
 			if (path) runtime.resultFiles.add(path);
 		},
+		notifiedSharedFallbackDirs: new Set<string>(),
 		retireThreadSession: (thread) => {
 			thread.retired = true;
 			if (!thread.sessionDir) return;
@@ -366,14 +384,10 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			for (const thread of shutdownThreads) {
 				if (thread.lifecycleOperation === "settle") continue;
 				thread.lifecycleVersion++;
-				if (thread.retired) {
-					thread.lifecycleOperation = "stop";
-					continue;
-				}
 				// Unlike subagent_stop, shutdown interrupts to the last checkpoint and
 				// preserves session/worktree artifacts for manual recovery.
 				thread.lifecycleOperation = "stop";
-				if (liveStates.has(thread.state)) thread.state = "stopped";
+				if (!thread.retired && liveStates.has(thread.state)) thread.state = "stopped";
 			}
 			runtime.completionBatcher.dispose();
 			// The parent session is gone; no window remains for buffered delivery.
@@ -441,13 +455,10 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			const referencedFlatKeys = new Set<string>();
 			for (const record of records) {
 				if (record.worktree?.tempDir) referenced.add(record.worktree.tempDir);
-				if (!record.sessionDir) continue;
-				if (isFlatSessionsContainer(record.sessionDir)) {
-					if (record.sessionId) referencedFlatKeys.add(flatSessionKey(record.sessionDir, record.sessionId));
-					const artifact = resolveSessionArtifactPath(record.sessionDir, record.sessionId);
-					if (artifact) referenced.add(artifact);
-				} else {
-					referenced.add(record.sessionDir);
+				const artifact = resolveSessionArtifactPath(record.sessionDir, record.sessionId);
+				if (artifact) referenced.add(artifact);
+				if (record.sessionDir && record.sessionId && isFlatSessionsContainer(record.sessionDir)) {
+					referencedFlatKeys.add(flatSessionKey(record.sessionDir, record.sessionId));
 				}
 			}
 			const parkedResultFiles = new Set<string>();
@@ -456,13 +467,10 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 					if (thread.lastResult?.resultFile) parkedResultFiles.add(thread.lastResult.resultFile);
 				}
 			}
+			const deletions: Array<Promise<unknown>> = [];
 			for (const sessionDir of runtime.sessionDirs) {
 				if (referenced.has(sessionDir) || isFlatSessionsContainer(sessionDir)) continue;
-				try {
-					rmSync(sessionDir, { recursive: true, force: true });
-				} catch {
-					/* best-effort; the state-root sweep catches leftovers later */
-				}
+				deletions.push(rm(sessionDir, { recursive: true, force: true }).catch(() => undefined));
 			}
 			for (const [key, entry] of retainedFlatSessions.entries()) {
 				if (referencedFlatKeys.has(key)) continue;
@@ -474,19 +482,12 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			}
 			for (const resultFile of runtime.resultFiles) {
 				if (parkedResultFiles.has(resultFile)) continue;
-				try {
-					rmSync(resultFile, { force: true });
-				} catch {
-					/* best-effort; the state-root sweep catches leftovers later */
-				}
+				deletions.push(rm(resultFile, { force: true }).catch(() => undefined));
 			}
-			for (const hook of runtime.shutdownHooks) {
-				try {
-					await hook();
-				} catch {
-					/* a teardown hook must never block shutdown */
-				}
-			}
+			await Promise.all([
+				...deletions,
+				Promise.allSettled(runtime.shutdownHooks.map((hook) => hook())),
+			]);
 			for (const lock of activeRunLocks.values()) lock.release();
 			activeRunLocks.clear();
 			for (const thread of runtime.threads.values()) {
@@ -502,6 +503,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			runtime.sessionDirs.clear();
 			retainedFlatSessions.clear();
 			runtime.resultFiles.clear();
+			runtime.notifiedSharedFallbackDirs.clear();
 			runtime.threads.clear();
 			runtime.shutdownHooks = [];
 			monitor.clear();

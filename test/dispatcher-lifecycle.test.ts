@@ -14,8 +14,8 @@ import { createRuntime } from "../src/lifecycle/runtime.ts";
 import { getThreadsManifestPath } from "../src/lifecycle/durable.ts";
 import { emptyUsage, RunControl } from "../src/execution/run-control.ts";
 import { getResultOutput, getSubagentsRoot } from "../src/execution/spawn.ts";
-import { resetAutomaticCleanupClock } from "../src/isolation/cleanup.ts";
-import { monitor } from "../src/presentation/monitor.ts";
+import { noteAutomaticCleanupRun } from "../src/isolation/cleanup.ts";
+import { monitor, statusLabel } from "../src/presentation/monitor.ts";
 
 describe("dispatcher completion delivery", () => {
 	it("waits for settlement cleanup before shutdown completes", { timeout: 15_000 }, async (t) => {
@@ -39,14 +39,14 @@ describe("dispatcher completion delivery", () => {
 		let shutdown: Promise<void> | undefined;
 		try {
 			const core = createDispatchCore(runtime);
-			resetAutomaticCleanupClock();
+			noteAutomaticCleanupRun(0);
 			core.finishRun(monitor.addRun("researcher", "Completed research"), "done", { silent: true });
 			await reading;
 			let stopped = false;
 			shutdown = runtime.shutdown().then(() => { stopped = true; });
 			await new Promise<void>((resolve) => setImmediate(resolve));
 			assert.equal(stopped, false, "shutdown must wait for an in-flight cleanup pass");
-			resetAutomaticCleanupClock();
+			noteAutomaticCleanupRun(0);
 			core.finishRun(monitor.addRun("researcher", "Settled during shutdown"), "done", { silent: true });
 			release();
 			await shutdown;
@@ -106,6 +106,10 @@ process.stdin.on("data", (chunk) => {
 			}
 			await new Promise((resolve) => setTimeout(resolve, 100));
 			assert.equal((await readdir(root)).filter((name) => name.startsWith("started-")).length, 5, "the sixth waits for a free slot");
+			const sixth = monitor.findRun(starts[5]!.runId!)!;
+			assert.equal(sixth.status, "queued");
+			assert.equal(statusLabel(sixth), "queued");
+			assert.equal(sixth.activity, "waiting for a free slot (5 running)");
 			assert.equal(runtime.settledRuns.size, 0);
 			await writeFile(join(root, "release"), "");
 			await runtime.backgroundQueue.waitForIdle();
@@ -154,8 +158,9 @@ process.stdin.on("data", (chunk) => {
 });`, "utf8");
 				process.argv[1] = child;
 				const core = createDispatchCore(runtime);
+				const notices: string[] = [];
 				core.setEnvironment({
-					ctx: { cwd: root, scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: () => undefined } } as unknown as ExtensionContext,
+					ctx: { cwd: root, scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: (msg: string) => notices.push(msg) } } as unknown as ExtensionContext,
 					config: DEFAULT_CONFIG,
 					agents: loadBuiltinAgents(),
 				});
@@ -174,9 +179,15 @@ process.stdin.on("data", (chunk) => {
 					runtime.completionBatcher.flush();
 					assert.equal(messages.length, 0, "the awaited result is returned only by its tool call");
 				}
-				if (messages.length) assert.match(messages[0]!.content, scenario === "failure" ? /provider failed/ : /delivery verified/);
-				if (scenario === "success") assert.match(messages[0]!.content, /Review handoff: main/u);
-				if (scenario === "failure") assert.doesNotMatch(messages[0]!.content, /Review handoff/u);
+				if (messages.length) {
+					const content = messages[0]!.content;
+					assert.match(content, scenario === "failure" ? /provider failed/ : /result: /);
+					assert.doesNotMatch(content, /Review handoff/u);
+				}
+				if (scenario === "success") assert.ok(result.resultFile);
+				if (scenario === "failure") {
+					assert.ok(notices.some((note) => new RegExp(`^✗ #${started.runId} worker stopped: its model failed \\(provider failed\\)$`, "u").test(note)), notices.join("\n"));
+				}
 			} finally {
 				process.argv[1] = previousScript;
 				await runtime.shutdown();

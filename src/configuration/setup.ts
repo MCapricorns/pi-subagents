@@ -23,8 +23,8 @@ const DONE_LABEL = "Done";
 type MenuAction = { kind: "model" | "thinking"; role: AgentName } | { kind: "reset" } | { kind: "done" };
 
 function initializationAction(result: ConfigInitialization): string {
-	return result === "reset" ? "overwrote the old config with independent role settings at "
-		: result === "replaced-unreadable" ? "replaced the unreadable config with default role settings at "
+	return result === "reset" ? "replaced your older-format settings with defaults at "
+		: result === "replaced-unreadable" ? "replaced the unreadable or unsupported config with default settings at "
 		: result === "repaired" ? "repaired invalid role settings at "
 		: "initialized role settings at ";
 }
@@ -73,6 +73,8 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 			const action = entries.find((entry) => entry.label === choice)?.action;
 			if (!action || action.kind === "done") return;
 			if (action.kind === "reset") {
+				const confirm = await ctx.ui.select("Reset both Researcher and Worker to Follow main · medium?", ["Reset both roles", "Cancel"]);
+				if (confirm !== "Reset both roles") continue;
 				await updateConfig(configPath, (next) => {
 					for (const role of BUILTIN_AGENT_NAMES) next[role] = { ...DEFAULT_AGENT_SETTINGS };
 				});
@@ -83,9 +85,11 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 			const settings = config[role];
 			const resolved = resolveRoleModel(config, role, ctx, models);
 			if (action.kind === "model") {
-				const hint = resolved.unavailableSelectedRef
-					? `Saved model ${resolved.unavailableSelectedRef} is unavailable; choose another to resume ${title}.`
-					: "Follow main uses whatever model the main window runs.";
+				const hint = models.length === 0
+					? `${resolved.unavailableSelectedRef ? `Saved model ${resolved.unavailableSelectedRef} is unavailable. ` : ""}No models are available in this session. Sign in with /login (or add an API key), or choose Follow main.`
+					: resolved.unavailableSelectedRef
+						? `Saved model ${resolved.unavailableSelectedRef} is unavailable; choose another to resume ${title}.`
+						: "Follow main uses whatever model the main window runs.";
 				const picked = await promptSelectOne(ctx, title + " model", hint,
 					buildModelPickerItems({ models, configuredRef: settings.model, mainRef: currentModelRef(ctx) }));
 				if (picked === undefined) continue;
@@ -97,7 +101,12 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 			}
 			const levels = supportedThinkingLevels(resolved.model);
 			if (!levels.length) {
-				ctx.ui.notify(`Choose an available ${title} model first; its thinking levels are not known yet.`, "info");
+				ctx.ui.notify(
+					resolved.unavailableSelectedRef
+						? `Saved ${title} model ${resolved.unavailableSelectedRef} is unavailable, so its thinking levels cannot be read. Pick an available model first.`
+						: `No active model is selected for ${title} yet, so its thinking levels are unknown. Pick a model first (or select a main model).`,
+					"info",
+				);
 				continue;
 			}
 			const options = levels.map((level) => level + " — " + THINKING_HINTS[level]

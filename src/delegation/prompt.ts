@@ -17,7 +17,7 @@ import { formatCatalogEntry } from "./agents.ts";
 import { ORCHESTRATION_SECTION } from "./orchestration.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
 import { comparablePath } from "../isolation/managed-paths.ts";
-import { dispatchCapacity } from "../lifecycle/thread-shared.ts";
+import { dispatchCapacity, isActiveOrParkedThread } from "../lifecycle/thread-shared.ts";
 import type { ThreadLifecycleOperation, ThreadState } from "../lifecycle/runtime.ts";
 
 export interface PhaseLeaseSource {
@@ -37,12 +37,6 @@ interface DuplicateDispatch {
 	kind: "active" | "settled";
 }
 
-const ACTIVE_LEASE_STATES = new Set<PhaseLeaseSource["state"]>([
-	"queued",
-	"running",
-	"interrupting",
-	"parked",
-]);
 const MAX_ACTIVE_LEASES = MAX_CONCURRENT_SUBAGENTS;
 const MAX_RECENT_SETTLED_LEASES = MAX_CONCURRENT_SUBAGENTS;
 const MAX_LEASE_TASK_LENGTH = 56;
@@ -51,11 +45,7 @@ function bullets(lines: readonly string[]): string {
 	return lines.map((line) => `- ${line}`).join("\n");
 }
 
-function isActivePhaseLease(source: PhaseLeaseSource): boolean {
-	return source.lifecycleOperation !== undefined || ACTIVE_LEASE_STATES.has(source.state);
-}
-
-function normalizedTask(task: string): string {
+export function normalizeTaskText(task: string): string {
 	return task.replace(/\s+/gu, " ").trim();
 }
 
@@ -70,12 +60,12 @@ export function findDuplicateDispatch(
 	task: string,
 	cwd: string,
 ): DuplicateDispatch | undefined {
-	const taskKey = normalizedTask(task);
+	const taskKey = normalizeTaskText(task);
 	const cwdKey = comparablePath(cwd);
 	let settled: PhaseLeaseSource | undefined;
 	for (const source of sources) {
-		if (comparablePath(source.cwd) !== cwdKey || normalizedTask(source.task) !== taskKey) continue;
-		if (isActivePhaseLease(source)) return { source, kind: "active" };
+		if (comparablePath(source.cwd) !== cwdKey || normalizeTaskText(source.task) !== taskKey) continue;
+		if (isActiveOrParkedThread(source)) return { source, kind: "active" };
 		if (!settled && isSettledLease(source)) settled = source;
 	}
 	return settled ? { source: settled, kind: "settled" } : undefined;
@@ -119,7 +109,7 @@ export function duplicatePhaseConflict(sources: Iterable<PhaseLeaseSource>, task
 }
 
 function summarizeLeaseTask(task: string): string {
-	const oneLine = normalizedTask(task);
+	const oneLine = normalizeTaskText(task);
 	const characters = [...oneLine];
 	return characters.length <= MAX_LEASE_TASK_LENGTH
 		? oneLine
@@ -134,7 +124,7 @@ function leaseLine(source: PhaseLeaseSource): string {
  * every later prompt. */
 function formatActivePhaseLeases(sources: Iterable<PhaseLeaseSource>, slotOwners: ReadonlySet<number>): string {
 	const priority = (source: PhaseLeaseSource) => slotOwners.has(source.id) ? 0 : source.state === "parked" ? 2 : 1;
-	const active = [...sources].filter(isActivePhaseLease)
+	const active = [...sources].filter(isActiveOrParkedThread)
 		.sort((left, right) => priority(left) - priority(right));
 	if (active.length === 0) return "";
 	const lines = active.slice(0, MAX_ACTIVE_LEASES).map(leaseLine);
@@ -143,6 +133,9 @@ function formatActivePhaseLeases(sources: Iterable<PhaseLeaseSource>, slotOwners
 	}
 	return lines.join("\n");
 }
+
+export const BACKGROUND_RECEIPT_TAIL =
+	"Do only work that touches none of these runs' files, or end your turn now with no tool calls and no polling. Results arrive on their own.";
 
 /** Launch receipt listing every run the call started, so each id stays
  * addressable for steering, status, and stop. */
@@ -154,7 +147,7 @@ export function formatPhaseLeaseReceipt(runIds: readonly number[], threads: Read
 	return [
 		`Accepted ${count} subagent ${count === 1 ? "run" : "runs"}`, ...accepted.map(leaseLine),
 		formatDispatchSlots(available),
-		"Continue only disjoint work; do not read, edit, or check what these runs own. If no unrelated work remains, end your turn now without tool calls or polling — results return automatically after settlement.",
+		BACKGROUND_RECEIPT_TAIL,
 	].join("\n");
 }
 
@@ -171,25 +164,24 @@ const TYPICAL_WORK: Readonly<Record<string, string>> = {
 };
 
 function delegationBody(agents: AgentConfig[]): string {
-	const catalog = agents.length > 0 ? agents.map(formatCatalogEntry).join("\n") : "- (none enabled)";
+	const catalog = agents.map(formatCatalogEntry).join("\n");
 	const hasResearcher = agents.some((agent) => agent.name === "researcher");
 	const hasWorker = agents.some((agent) => agent.name === "worker");
 	const when = [
 		"Dispatch by default for substantive legwork so main stays on planning, judgment, and review.",
 		...(hasResearcher && hasWorker ? ["Use `researcher` before planning on unfamiliar code instead of reading many files in main; dispatch `worker` once paths and acceptance criteria are clear."] : []),
 		...agents.flatMap((agent) => TYPICAL_WORK[agent.name] ? [`Typical ${agent.name} work: ${TYPICAL_WORK[agent.name]}`] : []),
-		"Avoid overuse — stay in main for direct answers, reading 1–2 known files, quick 1–2 edit tweaks, user design decisions, or when asked. Don't split tightly coupled edits across workers or dispatch when writing the brief costs more than doing the step directly. Questions and review-only requests authorize research, not edits.",
+		"Avoid overuse — stay in main for direct answers, reading 1–2 known files, quick 1–2 edit tweaks, design choices the user must make, or when the user asks you to do it yourself. Don't split tightly coupled edits across workers, and don't dispatch when writing the brief costs more than doing the step. Questions and review-only requests authorize research, not edits.",
 	];
 	const dispatch = [
-		`Default to one \`subagent({ agent, task })\` run; use \`subagent({ tasks })\` (${MAX_CONCURRENT_SUBAGENTS} max) only for genuinely independent phases (separate research or writers on disjoint files). Sequence dependencies, keep related edits with tests in one worker, and leave leased work to its owner — never duplicate in main or re-delegate finished work.`,
-		...(hasWorker ? ["Workers auto-run in isolated Git worktrees (when HEAD exists) and integrate diffs serially (`isolation: \"shared\"` edits directly; `\"worktree\"` requires it)."] : []),
-		"Children see none of this conversation and may run on smaller models. Lead with outcome and verified facts (paths, symbols, constraints). Research: question, sources, evidence. Implementation: `Owned paths:`, out-of-scope boundaries, acceptance criteria, checks.",
-		"Omit `wait` in TUI/RPC and continue disjoint work, or end the turn without tool calls so results wake main. Use `wait: true` only when needed now with no disjoint work. Never sleep or poll; call delegation tools directly, outside `codemode`.",
+		`Default to one \`subagent({ agent, task })\` run; use \`subagent({ tasks })\` (${MAX_CONCURRENT_SUBAGENTS} max) only for genuinely independent phases (separate research questions or writers on disjoint files). Sequence dependent steps and keep related edits with their tests in one worker.`,
+		"Children see none of this conversation and may run on smaller models. They already load project instruction files; don't repeat them. Lead with the outcome and verified facts (paths, symbols, constraints); cite files instead of pasting code. Research: question, sources, evidence, and what the answer will decide. Implementation: `Owned paths:` (the runtime reserves exactly these files), out-of-scope boundaries, acceptance criteria, checks.",
+		...(hasWorker ? ["Workers edit separate Git worktrees; each diff lands in your checkout when that worker finishes."] : []),
+		"After dispatching, only do work that touches none of the runs' files, or end your turn without tool calls; results arrive on their own. Use `wait: true` only when the next step needs the result and nothing else is left. Never sleep or poll; call delegation tools directly, outside `codemode`.",
 	];
 	const review = [
-		"Main owns the plan, review, final checks, and the answer. Treat worker \"done\" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence. Reuse child findings and passing checks when code is unchanged.",
-		"Prefer `subagent_message` to steer a running child or send fixes to a completed run (reuses session) instead of restarting. Inspect failures/interruptions via `subagent_status` before re-briefing or taking over. Address only failed launches in a partial batch.",
-		"Before an authorized push, delegate a read-only diff audit for unused code, files, exports, and dependencies (or audit in main). Remove confirmed dead code and run project checks before committing and pushing.",
+		"Main owns the plan, review, final checks, and the answer. Read each run's result file; treat worker \"done\" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence. Reuse child findings and passing checks when code is unchanged; never redo or re-delegate finished work.",
+		"Prefer `subagent_message` to steer a running child or send fixes to a completed run (reuses its session) instead of restarting. Check failures with `subagent_status` before re-briefing or taking over.",
 	];
 
 	return `## Subagent orchestration
@@ -207,9 +199,9 @@ ${bullets(dispatch)}
 ${bullets(review)}`;
 }
 
-/** Routing contract without live leases. Empty when no role is enabled and no lease forces the catalog. */
-function buildStableDelegationSection(agents: AgentConfig[], includeEmptyCatalog = false): string {
-	if (agents.length === 0 && !includeEmptyCatalog) return "";
+/** Routing contract without live leases. Empty when no role is enabled. */
+function buildStableDelegationSection(agents: AgentConfig[]): string {
+	if (agents.length === 0) return "";
 	return delegationBody(agents);
 }
 
@@ -222,8 +214,8 @@ function buildActiveLeaseSection(sources: Iterable<PhaseLeaseSource>): string {
 	if (!activeLeases && !recent) return "";
 	return [
 		formatDispatchSlots(available),
-		...(activeLeases ? [`Active phase leases (leave to owners; do not duplicate in main):\n${activeLeases}`] : []),
-		...(recent ? [`Recent settled phases — reuse results via subagent_status without redoing them; continue only unfinished work:\n${recent}`] : []),
+		...(activeLeases ? [`Running subagents (leave their files alone):\n${activeLeases}`] : []),
+		...(recent ? [`Finished recently (reuse via subagent_status; don't redo):\n${recent}`] : []),
 	].join("\n");
 }
 
@@ -239,7 +231,7 @@ export function installDelegationSections(
 	orchestration = "",
 ): void {
 	const leases = buildActiveLeaseSection(activeLeaseSources);
-	const stable = buildStableDelegationSection(agents, leases.length > 0);
+	const stable = buildStableDelegationSection(agents);
 	if (stable) sections[DELEGATION_SECTION] = stable;
 	else delete sections[DELEGATION_SECTION];
 	if (leases) sections[DELEGATION_LEASE_SECTION] = leases;

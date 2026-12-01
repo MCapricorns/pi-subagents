@@ -3,7 +3,7 @@
 import { type ThinkingLevel } from "../configuration/config.ts";
 import {
 	discardRecordArtifacts,
-	isCurrentBoot,
+	hasLiveRecordProcess,
 	isThreadSourceAvailable,
 	pruneStaleProjectRoots,
 	pruneThreadRecords,
@@ -11,6 +11,7 @@ import {
 	readThreadRecords,
 	removeThreadRecord,
 	restoredResultFromSummary,
+	type RepoRootCache,
 	type ThreadRecord,
 } from "./durable.ts";
 import { monitor } from "../presentation/monitor.ts";
@@ -25,8 +26,8 @@ import {
 } from "../execution/spawn.ts";
 import { samePath } from "../isolation/managed-paths.ts";
 import { activeProjectDirs, cleanupLegacySubagentsRoot, noteAutomaticCleanupRun } from "../isolation/cleanup.ts";
-import { pruneRecoveryRecords } from "../isolation/recovery.ts";
-import { isProcessAlive, probeTrustedStorageRoot, pruneEmptyProjectDirs, sweepProjectDurableDirs, sweepProjectTempDirs } from "../isolation/temp-hygiene.ts";
+import { pruneRecoveryRecords, type RecoveryRecord } from "../isolation/recovery.ts";
+import { probeTrustedStorageRoot, pruneEmptyProjectDirs, sweepProjectDurableDirs, sweepProjectTempDirs } from "../isolation/temp-hygiene.ts";
 import {
 	isPathInside,
 	restoreWorktreeIsolation,
@@ -80,8 +81,13 @@ function createRestoredThread(
  * must not restore them or kill their children. Records with a live owner or
  * child are left alone; missing session files do not discard isolated
  * edits. Settled records are removed with their managed artifacts. */
-export async function restoreDurableThreads(runtime: SubagentRuntime, cwd: string): Promise<number[]> {
-	const records = await readThreadRecords(runtime.configPath, { tolerateCorrupt: true });
+export async function restoreDurableThreads(
+	runtime: SubagentRuntime,
+	cwd: string,
+	options: { records?: readonly ThreadRecord[]; repoRootCache?: RepoRootCache } = {},
+): Promise<number[]> {
+	const repoRootCache = options.repoRootCache ?? new Map();
+	const records = options.records ?? await readThreadRecords(runtime.configPath, { tolerateCorrupt: true, repoRootCache });
 	const restoredIds: number[] = [];
 	const projectRoot = getProjectRoot(runtime.configPath, cwd);
 	const localRecords = records.filter((record) =>
@@ -89,31 +95,41 @@ export async function restoreDurableThreads(runtime: SubagentRuntime, cwd: strin
 	);
 	const restoredIdentities = new Set([...runtime.threads.values()].map((thread) => thread.durableId));
 	for (const record of localRecords) monitor.ensureNextIdAbove(record.runId);
+	const reservedRunIds = new Set<number>();
+	const toRestore: ThreadRecord[] = [];
+	const toDiscard: ThreadRecord[] = [];
 	for (let record of localRecords) {
 		const identity = record.durableId;
 		if (restoredIdentities.has(identity)) continue;
+		restoredIdentities.add(identity);
 		// Another Pi window may own this checkpoint, and PID reuse means a live
 		// recorded child is not proof of ownership. Never kill either on restore.
-		if (isCurrentBoot(record) && (
-			(record.ownerPid !== undefined && record.ownerPid !== process.pid && isProcessAlive(record.ownerPid)) ||
-			record.childPids.some(isProcessAlive)
-		)) continue;
+		if (hasLiveRecordProcess(record, { ignoreSelf: true })) continue;
 		if (record.state !== "parked") {
-			await discardRestoredRecord(runtime, record);
+			toDiscard.push(record);
 			continue;
 		}
-		if (runtime.threads.has(record.runId) || monitor.findRun(record.runId)) {
+		if (runtime.threads.has(record.runId) || monitor.findRun(record.runId) || reservedRunIds.has(record.runId)) {
 			record = { ...record, runId: monitor.reserveRunId() };
 		}
-		// Keep validated recovery paths even when their files are temporarily
-		// missing or unreadable. Availability is checked when a session is used.
-		const worktree = record.worktree && await isThreadSourceAvailable(record)
-			? await restoreWorktreeIsolation(record.worktree).catch(() => undefined)
-			: undefined;
+		reservedRunIds.add(record.runId);
+		toRestore.push(record);
+	}
+	const [, restoredWorktrees] = await Promise.all([
+		Promise.all(toDiscard.map((record) => discardRestoredRecord(runtime, record))),
+		Promise.all(toRestore.map(async (record) =>
+			// Keep validated recovery paths even when their files are temporarily
+			// missing or unreadable. Availability is checked when a session is used.
+			record.worktree && await isThreadSourceAvailable(record, repoRootCache)
+				? await restoreWorktreeIsolation(record.worktree).catch(() => undefined)
+				: undefined,
+		)),
+	]);
+	for (const [index, record] of toRestore.entries()) {
+		const worktree = restoredWorktrees[index];
 		const restorationFailed = record.isolation === "worktree" && record.worktree !== undefined && !worktree;
 		const thread = createRestoredThread(runtime, record, worktree, restorationFailed ? "failed" : "parked");
 		runtime.threads.set(record.runId, thread);
-		restoredIdentities.add(identity);
 		if (thread.sessionDir) runtime.retainSession({ sessionDir: thread.sessionDir, sessionId: thread.sessionId });
 		if (restorationFailed) {
 			const reason = `Run #${record.runId}'s recorded worktree could not be restored; isolated edits may be unavailable. The durable record and any remaining artifacts were kept for manual recovery by main.`;
@@ -187,19 +203,25 @@ export async function restoreDurableThreads(runtime: SubagentRuntime, cwd: strin
  * `durableRestore` includes pruning: callers cannot see a restored owner whose
  * checkpoint the same startup is about to delete. Later sweeps run separately. */
 export function bootstrapDurableState(runtime: SubagentRuntime, cwd: string): Promise<void> {
+	const repoRootCache: RepoRootCache = new Map();
+	let prunedThreads: ThreadRecord[] | undefined;
+	let prunedRecovery: RecoveryRecord[] | undefined;
 	const restore = (async () => {
 		try {
-			await pruneThreadRecords(runtime.configPath);
+			prunedThreads = await pruneThreadRecords(runtime.configPath, undefined, { repoRootCache });
 		} catch {
 			/* unreadable recovery references remain protected */
 		}
 		try {
-			await pruneRecoveryRecords(runtime.configPath);
+			prunedRecovery = await pruneRecoveryRecords(runtime.configPath);
 		} catch {
 			/* unreadable recovery references remain protected */
 		}
 		try {
-			runtime.restoredRunIds = await restoreDurableThreads(runtime, cwd);
+			runtime.restoredRunIds = await restoreDurableThreads(runtime, cwd, {
+				records: prunedThreads,
+				repoRootCache,
+			});
 		} catch {
 			/* restore is best-effort */
 		}
@@ -223,14 +245,16 @@ export function bootstrapDurableState(runtime: SubagentRuntime, cwd: string): Pr
 		} catch {
 			/* temp hygiene is best-effort */
 		}
-		// Both deleting sweeps below honor the same manifest claims. Reading them
-		// validates every record (Git resolution included), so it runs once; an
-		// unreadable manifest skips both sweeps rather than deleting claimed work.
+		// Both deleting sweeps below honor the same manifest claims. Reuse the
+		// already-validated thread and recovery records from restore; if either
+		// prune failed (corrupt/unreadable manifest), skip both sweeps fail-closed.
 		let referenced: Set<string> | undefined;
-		try {
-			referenced = await readReferencedDurablePaths(runtime.configPath);
-		} catch {
-			/* durable-state hygiene is best-effort */
+		if (prunedThreads !== undefined && prunedRecovery !== undefined) {
+			try {
+				referenced = await readReferencedDurablePaths(runtime.configPath, prunedThreads, prunedRecovery);
+			} catch {
+				/* durable-state hygiene is best-effort */
+			}
 		}
 		if (referenced) {
 			const claimed = [...referenced];

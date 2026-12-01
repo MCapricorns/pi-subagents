@@ -1,14 +1,18 @@
 /** Durable handoff for worktree integration/cleanup failures across sessions. */
 
-import { withExistingManifestMutation, withManifestMutation, writeJsonAtomically } from "./manifest-mutation.ts";
+import {
+	readVersionedManifest,
+	withExistingManifestMutation,
+	withManifestMutation,
+	writeVersionedManifest,
+} from "./manifest-mutation.ts";
 import { existsSync } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { ensureSafeSubagentsRoot, getProjectRoot, getSubagentsRoot } from "../execution/spawn.ts";
 import { isCanonicalAbsolute, managedRecoveryGroup, samePath } from "./managed-paths.ts";
 import { probeTrustedStorageRoot } from "./temp-hygiene.ts";
-import { isPathInside, removeWorktreeGroup, type WorktreeFinalization } from "./worktree.ts";
+import { overlapsAnyPath, removeWorktreeGroup, type WorktreeFinalization } from "./worktree.ts";
 
 const RECOVERY_MANIFEST_FILE_NAME = "pi-subagents-recovery.json";
 const RECOVERY_MANIFEST_VERSION = 1;
@@ -27,11 +31,6 @@ export interface RecoveryRecord {
 	worktreePath?: string;
 	patchPath?: string;
 	error?: string;
-}
-
-interface RecoveryManifest {
-	version: number;
-	records: RecoveryRecord[];
 }
 
 export function getRecoveryManifestPath(configPath: string): string {
@@ -56,27 +55,25 @@ function normalizeRecord(value: unknown): RecoveryRecord | undefined {
 	};
 }
 
-interface RecoveryManifestRead {
-	sourceCount: number;
-	records: RecoveryRecord[];
+function readManifest(path: string) {
+	return readVersionedManifest(path, RECOVERY_MANIFEST_VERSION, normalizeRecord, "recovery");
 }
 
-async function readManifest(path: string): Promise<RecoveryManifestRead> {
-	try {
-		const parsed = JSON.parse(await readFile(path, "utf8")) as { version?: unknown; records?: unknown } | null;
-		if (parsed?.version !== RECOVERY_MANIFEST_VERSION || !Array.isArray(parsed.records)) throw new Error(`Invalid recovery manifest: ${path}`);
-		return {
-			sourceCount: parsed.records.length,
-			records: parsed.records.flatMap((record) => {
-				const normalized = normalizeRecord(record);
-				return normalized ? [normalized] : [];
-			}),
-		};
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { sourceCount: 0, records: [] };
-		// Keep the original document and its artifacts when references are unknown.
-		throw error;
-	}
+function writeManifest(path: string, records: readonly RecoveryRecord[]): Promise<void> {
+	return writeVersionedManifest(path, RECOVERY_MANIFEST_VERSION, records);
+}
+
+function hasRetainedArtifact(record: RecoveryRecord): boolean {
+	return (record.worktreePath ? existsSync(record.worktreePath) : false)
+		|| (record.patchPath ? existsSync(record.patchPath) : false);
+}
+
+function removeRecoveryGroup(record: RecoveryRecord, groupDir: string): Promise<string | undefined> {
+	return removeWorktreeGroup({
+		originalRoot: record.originalRoot,
+		worktreePath: record.worktreePath ?? join(groupDir, "worktree"),
+		tempDir: groupDir,
+	});
 }
 
 async function validatedRecords(configPath: string, records: readonly RecoveryRecord[]): Promise<RecoveryRecord[]> {
@@ -107,18 +104,6 @@ function recoveryKey(record: RecoveryRecord): string {
 	return `${record.durableId}\0${record.worktreePath ?? ""}\0${record.patchPath ?? ""}\0${record.error ?? ""}`;
 }
 
-async function writeManifest(path: string, records: readonly RecoveryRecord[]): Promise<void> {
-	if (records.length === 0) {
-		await rm(path, { force: true });
-		return;
-	}
-	const manifest: RecoveryManifest = {
-		version: RECOVERY_MANIFEST_VERSION,
-		records: [...records],
-	};
-	await writeJsonAtomically(path, manifest);
-}
-
 /** Merge retained artifacts into the durable manifest. */
 export async function persistRecoveryRecords(
 	configPath: string,
@@ -130,12 +115,12 @@ export async function persistRecoveryRecords(
 	await withManifestMutation(path, async () => {
 		const merged = new Map<string, RecoveryRecord>();
 		const existing = await readManifest(path);
-		for (const record of await validatedRecords(configPath, existing.records)) {
-			merged.set(recoveryKey(record), record);
-		}
-		for (const record of await validatedRecords(configPath, records)) {
-			merged.set(recoveryKey(record), record);
-		}
+		const [validatedExisting, validatedIncoming] = await Promise.all([
+			validatedRecords(configPath, existing.records),
+			validatedRecords(configPath, records),
+		]);
+		for (const record of validatedExisting) merged.set(recoveryKey(record), record);
+		for (const record of validatedIncoming) merged.set(recoveryKey(record), record);
 		await writeManifest(path, [...merged.values()]);
 	});
 }
@@ -177,22 +162,13 @@ export async function pruneRecoveryRecords(
 		if (changed) await writeManifest(path, surviving);
 		return surviving;
 	});
-	const isProtected = (groupDir: string): boolean => {
-		if (survivingGroups.has(groupDir)) return true;
-		if (!options.protectedPaths) return false;
-		for (const path of options.protectedPaths) {
-			if (isPathInside(groupDir, path) || isPathInside(path, groupDir)) return true;
-		}
-		return false;
-	};
-	for (const { record, groupDir } of expired) {
-		if (isProtected(groupDir)) continue;
-		await removeWorktreeGroup({
-			originalRoot: record.originalRoot,
-			worktreePath: record.worktreePath ?? join(groupDir, "worktree"),
-			tempDir: groupDir,
-		}).catch(() => undefined);
-	}
+	const isProtected = (groupDir: string): boolean =>
+		survivingGroups.has(groupDir) || (options.protectedPaths !== undefined && overlapsAnyPath(groupDir, options.protectedPaths));
+	await Promise.all(
+		expired
+			.filter(({ groupDir }) => !isProtected(groupDir))
+			.map(({ record, groupDir }) => removeRecoveryGroup(record, groupDir).catch(() => undefined)),
+	);
 	return kept;
 }
 
@@ -259,42 +235,41 @@ export async function announceRecoveryRecords(
 	const records = await readRecoveryRecords(configPath);
 	if (records.length === 0) return;
 	const local = new Set<string>();
-	for (const record of records) {
-		const groupDir = await managedRecoveryGroup(configPath, record);
+	const groupDirs = await Promise.all(records.map((record) => managedRecoveryGroup(configPath, record)));
+	const cleanups: Array<Promise<unknown>> = [];
+	for (const [index, record] of records.entries()) {
+		const groupDir = groupDirs[index];
 		if (!groupDir || !recoveryBelongsToSession(configPath, ctx.cwd, groupDir)) continue;
 		local.add(recoveryKey(record));
-		if (!record.integrated || (!record.worktreePath && !record.patchPath)) continue;
-		if (
-			!(record.worktreePath ? existsSync(record.worktreePath) : false) &&
-			!(record.patchPath ? existsSync(record.patchPath) : false)
-		) continue;
-		await removeWorktreeGroup({
-			originalRoot: record.originalRoot,
-			worktreePath: record.worktreePath ?? join(groupDir, "worktree"),
-			tempDir: groupDir,
-		});
+		if (!record.integrated || !hasRetainedArtifact(record)) continue;
+		cleanups.push(removeRecoveryGroup(record, groupDir));
 	}
+	if (cleanups.length > 0) await Promise.all(cleanups);
 	const path = getRecoveryManifestPath(configPath);
 	const live = await withManifestMutation(path, async () => {
 		// Cleanup awaits Git/filesystem work outside the queue. Re-read here so
 		// failures persisted during those awaits survive this pruning pass.
 		const current = await readManifest(path);
-		const remaining = (await validatedRecords(configPath, current.records)).filter((record) =>
-			(record.worktreePath ? existsSync(record.worktreePath) : false) ||
-			(record.patchPath ? existsSync(record.patchPath) : false),
-		);
+		const remaining = (await validatedRecords(configPath, current.records)).filter(hasRetainedArtifact);
 		if (remaining.length !== current.sourceCount) await writeManifest(path, remaining);
 		return remaining;
 	});
 	for (const record of live) {
 		if (!local.has(recoveryKey(record))) continue;
+		const worktreePath = record.worktreePath ? stripVTControlCharacters(record.worktreePath) : undefined;
+		const patchPath = record.patchPath ? stripVTControlCharacters(record.patchPath) : undefined;
 		const paths = [
-			record.worktreePath ? `worktree ${stripVTControlCharacters(record.worktreePath)}` : undefined,
-			record.patchPath ? `patch ${stripVTControlCharacters(record.patchPath)}` : undefined,
+			worktreePath ? `worktree ${worktreePath}` : undefined,
+			patchPath ? `patch ${patchPath}` : undefined,
 		].filter(Boolean).join(" · ");
 		const reason = record.error ? ` · ${stripVTControlCharacters(record.error)}` : "";
+		const nextStep = record.integrated
+			? "Delete those temporary files to clear this notice."
+			: patchPath
+				? `Apply with \`git apply ${patchPath}\` (or copy edits from the worktree), then delete the retained files to clear this notice.`
+				: "Copy any edits you want to keep from the worktree, then delete it to clear this notice.";
 		ctx.ui.notify(
-			`pi-subagents recovery for run #${record.runId}: ${record.integrated ? "changes were applied but cleanup failed" : "integration failed"}${paths ? ` · retained ${paths}` : ""}${reason}`,
+			`pi-subagents recovery: previous worktree ${record.integrated ? "changes were applied, but cleanup failed" : "integration failed"}${paths ? ` · ${paths}` : ""}${reason}. ${nextStep}`,
 			"error",
 		);
 	}

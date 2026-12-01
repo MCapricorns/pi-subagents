@@ -19,6 +19,7 @@
  * runaway recursion and keeps child context windows clean.
  */
 
+import { readFileSync } from "node:fs";
 import { stripVTControlCharacters } from "node:util";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -28,12 +29,14 @@ import { loadBuiltinAgents } from "./src/delegation/agents.ts";
 import { registerSubagentTool } from "./src/delegation/dispatch.ts";
 import { installDelegationSections } from "./src/delegation/prompt.ts";
 import { buildOrchestrationSection } from "./src/delegation/orchestration.ts";
-import { currentSubagentDepth } from "./src/execution/spawn.ts";
+import { currentSubagentDepth, getSubagentsRoot } from "./src/execution/spawn.ts";
 import { createDispatchCore } from "./src/lifecycle/dispatch-core.ts";
-import { registerCancellationHooks } from "./src/lifecycle/cancellation.ts";
+import { isSettlingThread, registerCancellationHooks } from "./src/lifecycle/cancellation.ts";
 import { registerLeaseGuardHooks } from "./src/lifecycle/lease-guard.ts";
 import { createRuntime } from "./src/lifecycle/runtime.ts";
+import { parseExactRunId, stopThreads } from "./src/lifecycle/stop.ts";
 import { bootstrapDurableState } from "./src/lifecycle/thread-restore.ts";
+import { formatRuntimeCompletionBlock, isActiveThread, statusDisplayState } from "./src/lifecycle/thread-shared.ts";
 import { registerLookupTools } from "./src/lifecycle/tools.ts";
 import { registerAnnouncements } from "./src/presentation/announcements.ts";
 import { monitor } from "./src/presentation/monitor.ts";
@@ -43,6 +46,26 @@ import { formatBytes, measureStorageUsage, runStorageCleanup } from "./src/isola
 /** Periodic safety net for long-lived or idle Pi sessions; unref'd so it never
  * keeps the process alive and cleared on session shutdown. */
 const PERIODIC_CLEANUP_INTERVAL_MS = 15 * 60 * 1_000;
+
+const EXPANDED_RESULT_MAX_BYTES = 64 * 1024;
+
+function plural(count: number, noun: string): string {
+	return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function readResultPreview(path: string): string {
+	try {
+		const raw = stripVTControlCharacters(readFileSync(path, "utf8")).trimEnd();
+		if (!raw) return "(empty result file)";
+		const buf = Buffer.from(raw, "utf8");
+		if (buf.length <= EXPANDED_RESULT_MAX_BYTES) return raw;
+		let end = EXPANDED_RESULT_MAX_BYTES;
+		while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+		return `${buf.subarray(0, end).toString("utf8")}\n… (truncated at 64 KiB; open ${path} for full output)`;
+	} catch {
+		return `(result file no longer on disk: ${path})`;
+	}
+}
 
 export default function (pi: ExtensionAPI): void {
 	// Recursion guard: sub-agent children are leaf processes. The `subagent` tool is
@@ -62,13 +85,22 @@ export default function (pi: ExtensionAPI): void {
 	const configPath = getConfigPath(getAgentDir());
 	const runtime = createRuntime(pi, configPath);
 
-	pi.registerMessageRenderer("subagent-result", (message, _options, theme) =>
-		new Text(
-			`${theme.fg("toolTitle", theme.bold("subagent result"))}\n${stripVTControlCharacters(String(message.content ?? ""))}`,
-			0,
-			0,
-		),
-	);
+	pi.registerMessageRenderer("subagent-result", (message, options, theme) => {
+		const details = message.details as { totals?: string; resultFiles?: string[] } | undefined;
+		const body = stripVTControlCharacters(String(message.content ?? "")).trimEnd();
+		const lines = [theme.fg("toolTitle", theme.bold("subagent result"))];
+		if (body) lines.push(body);
+		if (details?.totals) lines.push(theme.fg("dim", `Totals: ${details.totals}`));
+		const resultFiles = details?.resultFiles ?? [];
+		if (options.expanded) {
+			for (const path of resultFiles) {
+				lines.push("", theme.fg("dim", `--- ${path} ---`), readResultPreview(path));
+			}
+		} else if (resultFiles.length > 0) {
+			lines.push(theme.fg("dim", "(Ctrl+O for full output)"));
+		}
+		return new Text(lines.join("\n"), 0, 0);
+	});
 
 	const dispatchCore = createDispatchCore(runtime);
 	registerSubagentTool(pi, runtime, dispatchCore);
@@ -107,21 +139,102 @@ export default function (pi: ExtensionAPI): void {
 			if (mode === "dry-run") {
 				const usage = measureStorageUsage(configPath);
 				const detail = usage.projects.slice(0, 5).map((project) =>
-					`${project.path.split(/[\\/]/u).at(-1)} ${formatBytes(project.bytes)} (${project.sessions} sessions, ${project.worktrees} worktrees)`);
-				ctx.ui.notify(`pi-subagents storage: ${formatBytes(usage.totalBytes)} in ${usage.projects.length} project(s)${detail.length ? " · " + detail.join(" · ") : ""}.`, "info");
+					`${project.path.split(/[\\/]/u).at(-1)} ${formatBytes(project.bytes)} (${plural(project.sessions, "session")}, ${plural(project.worktrees, "worktree")})`);
+				ctx.ui.notify(
+					`pi-subagents storage (${getSubagentsRoot(configPath)}): ${formatBytes(usage.totalBytes)} in ${plural(usage.projects.length, "project")}${detail.length ? " · " + detail.join(" · ") : ""}.${usage.totalBytes > 0 ? " Run /subagents-cleanup to reclaim old artifacts." : ""}`,
+					"info",
+				);
 				return;
 			}
 			try {
 				const result = await runStorageCleanup(configPath, { runtime });
-				ctx.ui.notify(
-					`pi-subagents cleanup: freed ${formatBytes(result.freedBytes)} (${formatBytes(result.before.totalBytes)} → ${formatBytes(result.after.totalBytes)})`
-					+ `${result.removedProjects.length ? `; removed ${result.removedProjects.length} idle project root${result.removedProjects.length === 1 ? "" : "s"}` : ""}`
-					+ `; kept ${result.parkedRecords} parked recovery record${result.parkedRecords === 1 ? "" : "s"} and every referenced artifact.`,
-					"info",
-				);
+				if (result.freedBytes === 0 && result.removedProjects.length === 0) {
+					ctx.ui.notify(
+						`pi-subagents cleanup: nothing to reclaim (${formatBytes(result.after.totalBytes)} in active/retained storage).`,
+						"info",
+					);
+					return;
+				}
+				const summary = [
+					`freed ${formatBytes(result.freedBytes)} (${formatBytes(result.before.totalBytes)} → ${formatBytes(result.after.totalBytes)})`,
+					...(result.removedProjects.length ? [`removed ${plural(result.removedProjects.length, "idle project root")}`] : []),
+					...(result.parkedRecords > 0
+						? [`kept ${plural(result.parkedRecords, "parked recovery record")} and every referenced artifact`]
+						: ["kept every referenced artifact"]),
+				].join("; ");
+				ctx.ui.notify(`pi-subagents cleanup: ${summary}.`, "info");
 			} catch (error) {
 				ctx.ui.notify(`pi-subagents cleanup aborted without deleting artifacts: ${errorMessage(error)}`, "error");
 			}
+		},
+	});
+
+	pi.registerCommand("subagents-stop", {
+		description: "Stop active subagent runs immediately (/subagents-stop [id|all])",
+		handler: async (args, ctx) => {
+			await runtime.durableRestore;
+			if (!runtime.sessionActive) return;
+			const trimmed = args.trim();
+			const stopAll = trimmed === "" || trimmed.toLowerCase() === "all";
+			let targets: number[];
+			if (stopAll) {
+				targets = [...runtime.threads.values()]
+					.filter((thread) => isActiveThread(thread) && !thread.retired && !isSettlingThread(thread))
+					.map((thread) => thread.id);
+				if (targets.length === 0) {
+					ctx.ui.notify("No active subagent runs to stop.", "info");
+					return;
+				}
+			} else {
+				const requestedId = parseExactRunId(trimmed);
+				if (requestedId === undefined) {
+					ctx.ui.notify(`Invalid run id "${trimmed}". Use /subagents-stop, /subagents-stop all, or /subagents-stop <id>.`, "warning");
+					return;
+				}
+				const thread = runtime.threads.get(requestedId);
+				if (!thread) {
+					ctx.ui.notify(`No subagent run matches #${requestedId}.`, "warning");
+					return;
+				}
+				if (thread.retired || thread.lifecycleOperation === "stop" || isSettlingThread(thread) || (!isActiveThread(thread) && thread.state !== "parked")) {
+					ctx.ui.notify(`Run #${requestedId} is already ${statusDisplayState(thread)}.`, "info");
+					return;
+				}
+				targets = [requestedId];
+			}
+			const { stopped, stoppedIds, retainedIntegration, pendingIntegration, completionResults } = await stopThreads(
+				runtime,
+				targets,
+				"Stopped by /subagents-stop.",
+			);
+			if (!runtime.sessionActive) return;
+			if (stopped.length === 0) {
+				ctx.ui.notify("No active subagent runs remained to stop.", "info");
+				return;
+			}
+			const blocks = completionResults.map((result) => formatRuntimeCompletionBlock(runtime, result, ctx.cwd));
+			pi.sendMessage({
+				customType: "subagent-cancelled",
+				content: [
+					`User ran /subagents-stop and stopped ${stopped.join(", ")}. Those runs were retired; do not restart them unless requested.`,
+					...blocks,
+				].join("\n\n"),
+				display: false,
+				details: { runIds: stoppedIds },
+			}, { deliverAs: "nextTurn", triggerTurn: false });
+			const recoveryPaths = completionResults
+				.filter((result) => result.integrationStatus === "retained")
+				.flatMap((result) =>
+					[result.integrationPatchPath, result.integrationWorktreePath].filter((value): value is string => Boolean(value)),
+				);
+			const notes = [
+				`Stopped ${plural(stopped.length, "subagent run")}: ${stopped.join(", ")}.`,
+				...(retainedIntegration.length
+					? [`Integration failed for ${retainedIntegration.join(", ")}; recovery artifacts kept${recoveryPaths.length ? ` (${recoveryPaths.join(", ")})` : ""}.`]
+					: []),
+				...(pendingIntegration.length ? [`Integration is still finalizing in the background for ${pendingIntegration.join(", ")}.`] : []),
+			];
+			ctx.ui.notify(notes.join(" "), retainedIntegration.length ? "warning" : "info");
 		},
 	});
 
@@ -140,16 +253,24 @@ export default function (pi: ExtensionAPI): void {
 	// Install the routing contract as replaceable prompt sections.
 	// A full systemPrompt return forces an opaque prompt and invalidates the cache.
 	pi.on("before_agent_start", async (event, ctx) => {
-		await runtime.durableRestore;
-		const agents = loadBuiltinAgents();
-		const sources = [...runtime.threads.values()];
-		let orchestration: string;
-		try {
-			orchestration = buildOrchestrationSection(await loadConfig(configPath), ctx);
-		} catch (error) {
-			orchestration = "Subagent dispatch is paused because settings could not be loaded: " + errorMessage(error)
-				+ " Only the user can repair the settings or run /subagents-setup. Do not substitute main-model subagents.";
+		if (!pi.getActiveTools().includes("subagent")) {
+			await runtime.durableRestore;
+			installDelegationSections(event.systemPromptOptions.sections, [], [...runtime.threads.values()], "");
+			return;
 		}
+		const agents = loadBuiltinAgents();
+		const [, configResult] = await Promise.all([
+			runtime.durableRestore,
+			loadConfig(configPath).then(
+				(config) => ({ ok: true as const, config }),
+				(error) => ({ ok: false as const, error }),
+			),
+		]);
+		const sources = [...runtime.threads.values()];
+		const orchestration = configResult.ok
+			? buildOrchestrationSection(configResult.config, ctx)
+			: "Subagent dispatch is paused because settings could not be loaded: " + errorMessage(configResult.error)
+				+ " Only the user can repair the settings or run /subagents-setup. Do not substitute main-model subagents.";
 		installDelegationSections(event.systemPromptOptions.sections, agents, sources, orchestration);
 	});
 }

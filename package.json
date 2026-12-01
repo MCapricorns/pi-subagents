@@ -1,6 +1,6 @@
 {
   "name": "@ferris1225/pi-subagents",
-  "version": "7.0.17",
+  "version": "7.0.18",
   "description": "Your best model thinks, cheaper models do the legwork: lead/worker orchestration for Pi with background subagents, retained sessions, and Git worktree isolation.",
   "type": "module",
   "license": "MIT",
@@ -54,9 +54,9 @@
     "@earendil-works/pi-coding-agent": "1.7.0",
     "@earendil-works/pi-tui": "1.7.0",
     "@types/node": "^22.10.0",
-    "knip": "6.48.0",
+    "knip": "6.49.0",
     "typebox": "^1.3.27",
-    "typescript": "^5.9.0"
+    "typescript": "^7.0.2"
   },
   "engines": {
     "node": ">=22.19.0"

@@ -34,7 +34,7 @@ export interface RunResult {
 	failedTools?: Array<{ toolName: string; error: string }>;
 	sessionId?: string;
 	sessionDir?: string;
-	/** Full completion artifact, when presentation truncated the result. */
+	/** Saved full-result artifact path written for this completion. */
 	resultFile?: string;
 	/** Original task/project cwd used for result-artifact retention buckets. */
 	projectCwd?: string;

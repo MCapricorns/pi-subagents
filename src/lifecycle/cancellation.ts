@@ -8,7 +8,7 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { formatDuration, formatTaskSummary } from "../presentation/monitor.ts";
+import { formatDuration, formatTaskSummary, formatWorktreeStatus, runLabel } from "../presentation/monitor.ts";
 import { formatUsage } from "../presentation/format.ts";
 import { CANCELLATION_STATS_ENTRY, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
 import { stopThreads } from "./stop.ts";
@@ -34,10 +34,13 @@ function formatStoppedRun(runtime: SubagentRuntime, thread: SubagentThread): str
 	const result = runtime.settledRuns.get(thread.id);
 	return [
 		`#${thread.id} ${thread.agentName}`,
+		runLabel(thread.task),
 		formatDuration(thread.elapsedMs),
 		result?.model ? formatTaskSummary(result.model, 60, false) : undefined,
 		result && formatUsage(result.usage),
-		result?.integrationStatus && `worktree ${result.integrationStatus.replaceAll("_", " ")}`,
+		result?.integrationStatus !== undefined
+			? formatWorktreeStatus(result.integrationStatus, result.integrationApplied)
+			: undefined,
 	].filter(Boolean).join(" · ");
 }
 
@@ -77,15 +80,22 @@ export function cancelActiveWork(
 		cancellations.delete(runtime);
 	});
 	cancellations.set(runtime, done);
-	if (notifyParent && runtime.sessionActive) {
-		const notices: string[] = [];
-		if (threadIds.length) notices.push(`Stopping ${runCount} · ${threadIds.map((id) => `#${id}`).join(", ")}`);
-		for (const thread of newlyDeferredSettling) {
-			const progress = thread.isolation === "worktree" ? "applying worktree changes" : "finalizing its result";
-			notices.push(`#${thread.id} ${thread.agentName} finished and is ${progress}.`);
+	if (runtime.sessionActive) {
+		if (notifyParent) {
+			const notices: string[] = [];
+			if (threadIds.length) notices.push(`Stopping ${runCount} · ${threadIds.map((id) => `#${id}`).join(", ")}`);
+			for (const thread of newlyDeferredSettling) {
+				const progress = thread.isolation === "worktree" ? "applying worktree changes" : "finalizing its result";
+				notices.push(`#${thread.id} ${thread.agentName} finished and is ${progress}.`);
+			}
+			if (deferredCount) notices.push(`${deferredCount} completed subagent result${deferredCount === 1 ? "" : "s"} ready for your next message.`);
+			if (notices.length) showTuiNotice(context, notices.join("\n"));
+		} else if (threadIds.length > 0) {
+			showTuiNotice(
+				context,
+				`Switching branches stopped ${runCount} (${threadIds.map((id) => `#${id}`).join(", ")}); ${threadIds.length === 1 ? "its result was" : "their results were"} discarded.`,
+			);
 		}
-		if (deferredCount) notices.push(`${deferredCount} completed subagent result${deferredCount === 1 ? "" : "s"} ready for your next message.`);
-		if (notices.length) showTuiNotice(context, notices.join("\n"));
 	}
 	return done;
 }
@@ -97,7 +107,7 @@ export function registerCancellationHooks(pi: ExtensionAPI, runtime: SubagentRun
 		return new Text([theme.bold(title!), ...runs].join("\n"), 0, 0);
 	});
 	pi.on("agent_settled", (event, context) => event.aborted ? cancelActiveWork(runtime, "Parent run was cancelled.", { context }) : undefined);
-	pi.on("session_before_tree", () => cancelActiveWork(runtime, "Parent navigated to another conversation branch.", { notifyParent: false }));
+	pi.on("session_before_tree", (_event, context) => cancelActiveWork(runtime, "Parent navigated to another conversation branch.", { context, notifyParent: false }));
 	// Pi emits session_shutdown for new/resume/fork/reload. The runtime's
 	// shutdown path stops children, retains recovery evidence, and disables delivery.
 }

@@ -101,15 +101,28 @@ export function acquireDirectoryOccupancyLock(
 	};
 }
 
+/** True when `error` is a missing-path or non-directory errno (`ENOENT` / `ENOTDIR`). */
+export function isMissingPathError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException).code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/** Read direct entries of a plain directory (not a symlink); returns undefined on
+ * missing, non-directory, symlinked, or unreadable paths (fail-closed). */
+export function readPlainDirEntries(dir: string): Dirent[] | undefined {
+	try {
+		const stats = lstatSync(dir);
+		if (stats.isSymbolicLink() || !stats.isDirectory()) return undefined;
+		return readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return undefined;
+	}
+}
+
 /** True when another live Pi process holds an active occupancy lock in `dir`. */
 export function hasForeignLiveActiveLock(dir: string): boolean {
-	let entries: Dirent[];
-	try {
-		if (!lstatSync(dir).isDirectory()) return false;
-		entries = readdirSync(dir, { withFileTypes: true });
-	} catch {
-		return false;
-	}
+	const entries = readPlainDirEntries(dir);
+	if (!entries) return false;
 	for (const entry of entries) {
 		if (!entry.isFile() || entry.isSymbolicLink()) continue;
 		const match = ACTIVE_LOCK_FILE_RE.exec(entry.name);
@@ -121,8 +134,8 @@ export function hasForeignLiveActiveLock(dir: string): boolean {
 }
 
 /** Managed container subdirectories inside each per-project durable root. */
-export const PROJECT_SUBDIRS = ["tmp", "sessions", "worktrees", "results"] as const;
-const PROJECT_SUBDIR_SET: ReadonlySet<string> = new Set(PROJECT_SUBDIRS);
+const PROJECT_SUBDIRS = ["tmp", "sessions", "worktrees", "results"] as const;
+export const PROJECT_SUBDIR_SET: ReadonlySet<string> = new Set(PROJECT_SUBDIRS);
 const WIN_RETRYABLE_MKDTEMP_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 
 /** Verify an existing storage root is a plain directory (not a symlink) owned
@@ -139,8 +152,7 @@ export function probeTrustedStorageRoot(rootDir: string): boolean {
 		}
 		return true;
 	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || code === "ENOTDIR") return false;
+		if (isMissingPathError(error)) return false;
 		throw error;
 	}
 }
@@ -181,6 +193,9 @@ export function isSameBoot(recordedBootId: number | undefined, now = Date.now())
 	return recordedBootId !== undefined && Math.abs(recordedBootId - currentBootId(now)) <= BOOT_ID_TOLERANCE_MS;
 }
 
+export const SESSION_DIR_PREFIX = "pi-subagent-session-";
+export const WORKTREE_DIR_PREFIX = "pi-subagent-worktree-";
+
 /** Transient directories created under `<project>/tmp`: the child prompt
  * copies (`pi-subagents-*`). The singular `pi-subagent-` prefixes below belong
  * to the durable roots and are swept separately, under a reference guard. */
@@ -189,7 +204,7 @@ const TEMP_DIR_PREFIXES = ["pi-subagents-"] as const;
 /** Durable directories created under `<project>/sessions` and
  * `<project>/worktrees`: retained child sessions and
  * isolated worktree groups. */
-const DURABLE_DIR_PREFIXES = ["pi-subagent-session-", "pi-subagent-worktree-"] as const;
+const DURABLE_DIR_PREFIXES = [SESSION_DIR_PREFIX, WORKTREE_DIR_PREFIX] as const;
 
 /** Durable subdirectories of a project root that hold owner-marked state. */
 const DURABLE_SUBDIRS = ["sessions", "worktrees"] as const;
@@ -224,13 +239,8 @@ export async function createOwnedTempDir(parentDir: string, prefix: string): Pro
  * empty containers intact while a sibling container is still in use avoids
  * racing concurrent launches in active projects. */
 function isProjectDirEmpty(projectDir: string): boolean {
-	let entries: Dirent[];
-	try {
-		if (!lstatSync(projectDir).isDirectory()) return false;
-		entries = readdirSync(projectDir, { withFileTypes: true });
-	} catch {
-		return false;
-	}
+	const entries = readPlainDirEntries(projectDir);
+	if (!entries) return false;
 	for (const entry of entries) {
 		if (entry.isSymbolicLink() || !entry.isDirectory() || !PROJECT_SUBDIR_SET.has(entry.name)) return false;
 		try {
@@ -339,10 +349,6 @@ interface SweepOptions {
 	now?: number;
 	/** Directories a durable record still claims. Kept whatever their owner. */
 	keep?: (path: string) => boolean;
-	/** Optional callback invoked right before a directory is removed, returning a metric passed to onRemoved on success. */
-	measureBeforeRemove?: (path: string) => number;
-	/** Invoked with the pre-removal metric when a directory is actually removed. */
-	onRemoved?: (measured: number) => void;
 }
 
 function removeDir(path: string): boolean {
@@ -370,13 +376,8 @@ function sweepOrphanTempDirs(
 	options: SweepOptions = {},
 ): void {
 	const now = options.now ?? Date.now();
-	let entries: Dirent[];
-	try {
-		if (!lstatSync(rootDir).isDirectory()) return;
-		entries = readdirSync(rootDir, { withFileTypes: true });
-	} catch {
-		return;
-	}
+	const entries = readPlainDirEntries(rootDir);
+	if (!entries) return;
 	for (const entry of entries) {
 		if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
 		if (!prefixes.some((prefix) => entry.name.startsWith(prefix))) continue;
@@ -388,14 +389,12 @@ function sweepOrphanTempDirs(
 			// written immediately after mkdtemp. A marked dir dies with its owning
 			// process (or across a reboot once bootId changes).
 			if (isTempOwnerAlive(owner)) continue;
-			const measured = options.measureBeforeRemove?.(path) ?? 0;
-			if (removeDir(path)) options.onRemoved?.(measured);
+			removeDir(path);
 			continue;
 		}
 		const ageMs = directoryAgeMs(entry, rootDir, now);
 		if (ageMs !== undefined && ageMs > UNMARKED_TEMP_MAX_AGE_MS) {
-			const measured = options.measureBeforeRemove?.(path) ?? 0;
-			if (removeDir(path)) options.onRemoved?.(measured);
+			removeDir(path);
 		}
 	}
 }
@@ -405,13 +404,8 @@ function sweepDeadPidFiles(
 	pattern: RegExp,
 	options: SweepOptions = {},
 ): void {
-	let entries: Dirent[];
-	try {
-		if (!lstatSync(dir).isDirectory()) return;
-		entries = readdirSync(dir, { withFileTypes: true });
-	} catch {
-		return;
-	}
+	const entries = readPlainDirEntries(dir);
+	if (!entries) return;
 	for (const entry of entries) {
 		if (!entry.isFile() || entry.isSymbolicLink()) continue;
 		const match = pattern.exec(entry.name);
@@ -420,15 +414,8 @@ function sweepDeadPidFiles(
 		if (isProcessAlive(pid)) continue;
 		const path = join(dir, entry.name);
 		if (options.keep?.(path)) continue;
-		let size = 0;
-		try {
-			size = statSync(path).size;
-		} catch {
-			/* ignore stat errors */
-		}
 		try {
 			rmSync(path, { force: true });
-			options.onRemoved?.(size);
 		} catch {
 			/* locked files wait for a later sweep */
 		}

@@ -29,7 +29,10 @@ export class BackgroundTaskQueue {
 	enqueue(
 		task: BackgroundTask,
 		onError?: (error: unknown) => void | Promise<void>,
-		options?: { waitBeforeSlot?: (signal: AbortSignal) => Promise<void> },
+		options?: {
+			waitBeforeSlot?: (signal: AbortSignal) => Promise<void>;
+			onSlotWait?: (activeCount: number) => void;
+		},
 	): AbortController {
 		const controller = new AbortController();
 		if (this.stopped) {
@@ -41,6 +44,13 @@ export class BackgroundTaskQueue {
 		this.completions.set(controller, new Promise<void>((resolve) => { complete = resolve; }));
 		this.owned.add(controller);
 		const entry: PendingTask = { task, controller, complete, onError };
+		const enqueuePending = (): void => {
+			this.pending.push(entry);
+			this.drain();
+			if (this.pending.includes(entry)) {
+				options?.onSlotWait?.(this.executing.size);
+			}
+		};
 		if (options?.waitBeforeSlot) {
 			this.waiting.add(controller);
 			void (async () => options.waitBeforeSlot!(controller.signal))()
@@ -53,8 +63,7 @@ export class BackgroundTaskQueue {
 							this.resolveIdleIfDone();
 							return;
 						}
-						this.pending.push(entry);
-						this.drain();
+						enqueuePending();
 					},
 					async (error: unknown) => {
 						if (!this.waiting.delete(controller)) return;
@@ -68,8 +77,7 @@ export class BackgroundTaskQueue {
 				);
 			return controller;
 		}
-		this.pending.push(entry);
-		this.drain();
+		enqueuePending();
 		return controller;
 	}
 

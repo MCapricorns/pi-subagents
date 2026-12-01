@@ -415,8 +415,9 @@ describe("cross-project session isolation", () => {
 
 			await announceRecoveryRecords(configPath, { hasUI: true, cwd: projectA.cwd, ui: { notify } });
 			assert.equal(notices.length, 1);
-			assert.match(notices[0]!, /recovery for run #9: integration failed/);
-			assert.match(notices[0]!, /retained worktree/);
+			assert.match(notices[0]!, /recovery: previous worktree integration failed/);
+			assert.match(notices[0]!, /git apply .*changes\.patch/);
+			assert.doesNotMatch(notices[0]!, /for run #9/);
 			assert.equal(existsSync(group), true);
 		});
 	});

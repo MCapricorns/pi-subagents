@@ -40,13 +40,14 @@ it("resets old settings and installs live orchestration without changing the sta
 		modelRegistry: { getAvailable: () => [main, worker] },
 		ui: { notify: (message: string) => notices.push(message) },
 	} as unknown as ExtensionContext;
+	let activeTools = ["read", "write", "subagent"];
 	const pi = {
 		on: (name: string, handler: (event: any, ctx: ExtensionContext) => Promise<any>) => {
 			handlers.set(name, [...handlers.get(name) ?? [], handler]);
 		},
 		registerCommand: (name: string) => commands.push(name),
 		registerTool: (tool: any) => tools.set(tool.name, tool),
-		registerMessageRenderer() {}, registerEntryRenderer() {}, getActiveTools: () => ["read", "write"], getAllTools: () => [], sendMessage() {},
+		registerMessageRenderer() {}, registerEntryRenderer() {}, getActiveTools: () => activeTools, getAllTools: () => [], sendMessage() {},
 	} as unknown as ExtensionAPI;
 	t.after(async () => {
 		for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
@@ -60,9 +61,9 @@ it("resets old settings and installs live orchestration without changing the sta
 	registerExtension(pi);
 	for (const handler of handlers.get("session_start") ?? []) await handler({}, ctx);
 	assert.deepEqual(await loadConfig(configPath), DEFAULT_CONFIG);
-	assert.ok(notices.some((message) => /overwrote the old config.*subagents-setup/u.test(message)));
+	assert.ok(notices.some((message) => /replaced your older-format settings with defaults.*subagents-setup/u.test(message)));
 	assert.equal(await readFile(evidence, "utf8"), "preserved evidence");
-	assert.deepEqual(commands, ["subagents-setup", "subagents-cleanup"]);
+	assert.deepEqual(commands, ["subagents-setup", "subagents-cleanup", "subagents-stop"]);
 
 	const before = handlers.get("before_agent_start")![0]!;
 	const sections: Record<string, string> = { custom: "Preserve another extension" };
@@ -76,8 +77,6 @@ it("resets old settings and installs live orchestration without changing the sta
 	assert.match(subagentTool.description, /default.*Git worktree/u, "tool description defaults to single run and documents worktrees");
 	assert.match(subagentTool.promptGuidelines.join("\n"), /Prefer subagent over doing multi-file exploration.*default to a single subagent/u);
 	assert.match(subagentTool.promptGuidelines.join("\n"), /Do not overuse subagent/u);
-	assert.match(subagentTool.promptGuidelines.join("\n"), /Workers run automatically in isolated Git worktrees/u);
-	assert.match(subagentTool.promptGuidelines.join("\n"), /Never duplicate work across main and subagents/u);
 	assert.match(sections[ORCHESTRATION_SECTION]!, /researcher: fixture\/main \(follows main\)/u);
 	await updateConfig(configPath, (config) => { config.worker = { model: "fixture/worker", thinking: "low" }; });
 	await before(event, ctx);
@@ -100,6 +99,12 @@ it("resets old settings and installs live orchestration without changing the sta
 	await writeFile(configPath, "{unfinished edit");
 	assert.equal(await before(event, ctx), undefined, "a broken worker config must not prevent main from responding");
 	assert.match(sections[ORCHESTRATION_SECTION]!, /Subagent dispatch is paused.*Only the user can/u);
-	await assert.rejects(tools.get("subagent").execute("broken-config", { agent: "worker", task: "Write a file", wait: true }, new AbortController().signal, undefined, ctx), /invalid or unsupported/u);
+	await assert.rejects(tools.get("subagent").execute("broken-config", { agent: "worker", task: "Write a file", wait: true }, new AbortController().signal, undefined, ctx), /Invalid JSON in /u);
 	assert.equal(monitor.getRuns().length, 0);
+
+	activeTools = ["read", "write"];
+	await before(event, ctx);
+	assert.equal(sections[DELEGATION_SECTION], undefined, "delegation prompt is omitted when subagent tool is disabled");
+	assert.equal(sections[ORCHESTRATION_SECTION], undefined, "orchestration section is omitted when subagent tool is disabled");
+	assert.equal(sections.custom, "Preserve another extension");
 });

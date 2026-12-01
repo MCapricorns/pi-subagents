@@ -3,6 +3,7 @@
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { getProjectRoot, getSubagentsRoot } from "../execution/spawn.ts";
+import { isMissingPathError } from "./temp-hygiene.ts";
 
 const SESSION_DIR_NAME = /^pi-subagent-session-(?:fork-)?.+$/i;
 const WORKTREE_DIR_NAME = /^pi-subagent-worktree-.+$/i;
@@ -29,7 +30,7 @@ async function probePlainPath(path: string, kind: "directory" | "file"): Promise
 		if (entry.isSymbolicLink()) return "invalid";
 		return (kind === "directory" ? entry.isDirectory() : entry.isFile()) ? "valid" : "invalid";
 	} catch (error) {
-		if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return "missing";
+		if (isMissingPathError(error)) return "missing";
 		throw error;
 	}
 }
@@ -39,7 +40,7 @@ async function isDirectRealChild(root: string, candidate: string): Promise<boole
 		const [realRoot, realCandidate] = await Promise.all([realpath(root), realpath(candidate)]);
 		return samePath(dirname(realCandidate), realRoot);
 	} catch (error) {
-		if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+		if (isMissingPathError(error)) return false;
 		throw error;
 	}
 }
@@ -78,7 +79,7 @@ async function isTrustedRoot(root: string): Promise<boolean> {
 		if (typeof process.getuid === "function" && entry.uid !== process.getuid()) return false;
 		return true;
 	} catch (error) {
-		if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return true;
+		if (isMissingPathError(error)) return true;
 		throw error;
 	}
 }
@@ -130,9 +131,11 @@ export async function isManagedWorktreeLayout(
 	if (!isCanonicalAbsolute(worktree.worktreePath) || !samePath(worktree.worktreePath, join(worktree.tempDir, "worktree"))) return false;
 	if (!isCanonicalAbsolute(worktree.patchPath) || !samePath(worktree.patchPath, join(worktree.tempDir, "changes.patch"))) return false;
 	if (!isCanonicalAbsolute(worktree.cwd)) return false;
-	if (!await isOptionalPlainDirectChild(worktree.tempDir, worktree.worktreePath, "directory")) return false;
-	if (!await isOptionalPlainDirectChild(worktree.tempDir, worktree.patchPath, "file")) return false;
-	return true;
+	const [validWorktree, validPatch] = await Promise.all([
+		isOptionalPlainDirectChild(worktree.tempDir, worktree.worktreePath, "directory"),
+		isOptionalPlainDirectChild(worktree.tempDir, worktree.patchPath, "file"),
+	]);
+	return validWorktree && validPatch;
 }
 
 /** Return a recovery group only when every persisted artifact has the fixed
@@ -160,7 +163,9 @@ export async function managedRecoveryGroup(
 	if (!await isManagedDirectory(subagentsRoot, projectRoot, PROJECT_DIR_NAME)) return undefined;
 	if (!await isManagedContainer(projectRoot, worktreesRoot, "worktrees")) return undefined;
 	if (!await isManagedDirectory(worktreesRoot, group, WORKTREE_DIR_NAME)) return undefined;
-	if (paths.worktreePath && !await isOptionalPlainDirectChild(group, paths.worktreePath, "directory")) return undefined;
-	if (paths.patchPath && !await isOptionalPlainDirectChild(group, paths.patchPath, "file")) return undefined;
-	return group;
+	const [validWorktree, validPatch] = await Promise.all([
+		paths.worktreePath ? isOptionalPlainDirectChild(group, paths.worktreePath, "directory") : true,
+		paths.patchPath ? isOptionalPlainDirectChild(group, paths.patchPath, "file") : true,
+	]);
+	return validWorktree && validPatch ? group : undefined;
 }

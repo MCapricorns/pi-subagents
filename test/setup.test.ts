@@ -139,6 +139,7 @@ describe("setup menu", () => {
 				assert.match(options[2]!, /Worker model\s+test\/reasoning$/u);
 				return startsWith("Reset")(options);
 			} },
+			{ select: /Reset both Researcher and Worker/u, pick: (options) => options[0] },
 			{ select: /Subagents/u, pick(options) {
 				assert.match(options[0]!, /Researcher model\s+Follow main/u);
 				assert.match(options[3]!, /Worker thinking\s+medium$/u);
@@ -156,7 +157,7 @@ describe("setup menu", () => {
 				return options[2];
 			} },
 			{ picker: /Worker model/u, act(c, screen) {
-				assert.match(screen, /test\/gone is unavailable/u);
+				assert.match(screen, /Saved model test\/gone is unavailable/u);
 				press(c, KEY.escape);
 			} },
 			{ select: /Subagents/u, pick: () => "Done" },
@@ -229,7 +230,7 @@ describe("first install", () => {
 		await ensureDefaultConfig(context, path);
 		assert.ok(existsSync(path));
 		assert.deepEqual(saved(path), baseConfig());
-		assert.match(notices[0]!, /overwrote the old config.*independent role settings.*\/subagents-setup/u);
+		assert.match(notices[0]!, /replaced your older-format settings with defaults at .*\/subagents-setup/u);
 		await ensureDefaultConfig(context, path);
 		assert.equal(notices.length, 1);
 	});

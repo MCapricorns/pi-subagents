@@ -6,6 +6,7 @@ import { it } from "node:test";
 import { validateToolArguments, type Tool, type ToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerSubagentTool } from "../src/delegation/dispatch.ts";
+import { getSubagentsRoot } from "../src/execution/spawn.ts";
 import { createDispatchCore } from "../src/lifecycle/dispatch-core.ts";
 import { createRuntime } from "../src/lifecycle/runtime.ts";
 
@@ -21,6 +22,7 @@ it("validates dispatch roles and isolation through the Pi SDK", async (t) => {
 	const runtime = createRuntime(pi, join(root, "config.json"));
 	t.after(async () => {
 		await runtime.shutdown();
+		await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 		await rm(root, { recursive: true, force: true });
 	});
 	const core = createDispatchCore(runtime);

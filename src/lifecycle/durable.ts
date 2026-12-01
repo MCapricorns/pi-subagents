@@ -12,28 +12,35 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { withExistingManifestMutation, withManifestMutation, writeJsonAtomically } from "../isolation/manifest-mutation.ts";
+import {
+	readVersionedManifest,
+	withExistingManifestMutation,
+	withManifestMutation,
+	writeVersionedManifest,
+} from "../isolation/manifest-mutation.ts";
 import { existsSync, type Dirent, readdirSync, statSync } from "node:fs";
-import { readFile, realpath, rm } from "node:fs/promises";
+import { opendir, realpath, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
 import type { UsageStats } from "../execution/run-control.ts";
 import type { SubagentThread } from "./runtime.ts";
 import { ensureSafeSubagentsRoot, getResultOutput, getProjectRoot, getSubagentsRoot, removeSessionArtifact, resolveSessionArtifactPath, type SingleResult } from "../execution/spawn.ts";
-import { isCanonicalAbsolute, isFlatSessionsContainer, isManagedSessionDir, isManagedWorktreeLayout, samePath } from "../isolation/managed-paths.ts";
+import { comparablePath, isCanonicalAbsolute, isManagedSessionDir, isManagedWorktreeLayout, samePath } from "../isolation/managed-paths.ts";
 import { readRecoveryRecords, referencedRecoveryPaths, type RecoveryRecord } from "../isolation/recovery.ts";
 import {
 	currentBootId,
+	isMissingPathError,
 	isProcessAlive,
 	isSameBoot,
 	isTempOwnerAlive,
 	listProjectDirs,
 	probeTrustedStorageRoot,
-	PROJECT_SUBDIRS,
+	PROJECT_SUBDIR_SET,
 	readTempOwnerMarker,
 } from "../isolation/temp-hygiene.ts";
 import {
 	isPathInside,
 	normalizeWorktreeSnapshot,
+	overlapsAnyPath,
 	resolveRepositoryRoot,
 	restoreWorktreeIsolation,
 	type IsolationMode,
@@ -97,13 +104,34 @@ export interface ThreadRecord {
 }
 
 /** Only verified process identities from this boot can authorize signaling. */
-export function isCurrentBoot(record: ThreadRecord): boolean {
+function isCurrentBoot(record: ThreadRecord): boolean {
 	return isSameBoot(record.bootId);
 }
 
-interface ThreadsManifest {
-	version: number;
-	records: ThreadRecord[];
+/** True when a durable record still has a live owner or child process from this boot. */
+export function hasLiveRecordProcess(
+	record: ThreadRecord,
+	options: { ignoreSelf?: boolean } = {},
+): boolean {
+	if (!isCurrentBoot(record)) return false;
+	const ownerLive = record.ownerPid !== undefined
+		&& (!options.ignoreSelf || record.ownerPid !== process.pid)
+		&& isProcessAlive(record.ownerPid);
+	return ownerLive || record.childPids.some(isProcessAlive);
+}
+
+export type RepoRootCache = Map<string, Promise<string>>;
+
+function cachedRepositoryRoot(cwd: string, cache?: RepoRootCache): Promise<string> {
+	if (!cache) return resolveRepositoryRoot(cwd);
+	const key = comparablePath(cwd);
+	let pending = cache.get(key);
+	if (!pending) {
+		pending = resolveRepositoryRoot(cwd);
+		cache.set(key, pending);
+		pending.catch(() => undefined);
+	}
+	return pending;
 }
 
 /** Each project's manifest lives inside its durable root, beside the sessions
@@ -186,27 +214,8 @@ function normalizeRecord(value: unknown): ThreadRecord | undefined {
 	};
 }
 
-interface ThreadManifestRead {
-	sourceCount: number;
-	records: ThreadRecord[];
-}
-
-async function readManifest(path: string): Promise<ThreadManifestRead> {
-	try {
-		const parsed = JSON.parse(await readFile(path, "utf8")) as { version?: unknown; records?: unknown } | null;
-		if (parsed?.version !== THREADS_MANIFEST_VERSION || !Array.isArray(parsed.records)) throw new Error(`Invalid thread manifest: ${path}`);
-		return {
-			sourceCount: parsed.records.length,
-			records: parsed.records.flatMap((record) => {
-				const normalized = normalizeRecord(record);
-				return normalized ? [normalized] : [];
-			}),
-		};
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { sourceCount: 0, records: [] };
-		// A failed read or corrupt document is not evidence that no records exist.
-		throw error;
-	}
+function readManifest(path: string) {
+	return readVersionedManifest(path, THREADS_MANIFEST_VERSION, normalizeRecord, "thread");
 }
 
 async function readManifestRecords(path: string): Promise<ThreadRecord[]> {
@@ -217,6 +226,7 @@ async function validateThreadRecord(
 	configPath: string,
 	manifestPath: string,
 	record: ThreadRecord,
+	repoRootCache?: RepoRootCache,
 ): Promise<boolean> {
 	if (
 		!isCanonicalAbsolute(record.cwd) ||
@@ -244,29 +254,32 @@ async function validateThreadRecord(
 			const [realWorktree, realCwd] = await Promise.all([realpath(worktree.worktreePath), realpath(worktree.cwd)]);
 			if (!samePath(realCwd, join(realWorktree, relative(worktree.originalRoot, worktree.originalCwd)))) return false;
 		} catch (error) {
-			if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+			if (isMissingPathError(error)) return false;
 			throw error;
 		}
 	}
 	// Managed recovery references survive a missing checkout or failed Git
 	// discovery. A successfully resolved source must still match the snapshot.
 	try {
-		if (!samePath(worktree.originalCwd, await realpath(record.cwd))) return false;
-	} catch {
-		return true;
-	}
-	try {
-		return samePath(worktree.originalRoot, await resolveRepositoryRoot(record.cwd));
+		const [realCwd, resolvedRoot] = await Promise.all([
+			realpath(record.cwd),
+			cachedRepositoryRoot(record.cwd, repoRootCache).catch(() => undefined),
+		]);
+		if (!samePath(worktree.originalCwd, realCwd)) return false;
+		return resolvedRoot === undefined || samePath(worktree.originalRoot, resolvedRoot);
 	} catch {
 		return true;
 	}
 }
 
-export async function isThreadSourceAvailable(record: ThreadRecord): Promise<boolean> {
+export async function isThreadSourceAvailable(record: ThreadRecord, repoRootCache?: RepoRootCache): Promise<boolean> {
 	if (!record.worktree) return true;
 	try {
-		return samePath(await realpath(record.cwd), record.worktree.originalCwd) &&
-			samePath(await resolveRepositoryRoot(record.cwd), record.worktree.originalRoot);
+		const [realCwd, repoRoot] = await Promise.all([
+			realpath(record.cwd),
+			cachedRepositoryRoot(record.cwd, repoRootCache),
+		]);
+		return samePath(realCwd, record.worktree.originalCwd) && samePath(repoRoot, record.worktree.originalRoot);
 	} catch {
 		return false;
 	}
@@ -276,8 +289,9 @@ async function validatedManifestRecords(
 	configPath: string,
 	path: string,
 	records: readonly ThreadRecord[],
+	repoRootCache?: RepoRootCache,
 ): Promise<ThreadRecord[]> {
-	const validity = await Promise.all(records.map((record) => validateThreadRecord(configPath, path, record)));
+	const validity = await Promise.all(records.map((record) => validateThreadRecord(configPath, path, record, repoRootCache)));
 	return records.filter((_record, index) => validity[index]);
 }
 
@@ -287,10 +301,14 @@ function projectManifestPaths(durableRoot: string): string[] {
 		.map((projectDir) => join(projectDir, THREADS_MANIFEST_FILE_NAME));
 }
 
-async function readValidatedManifest(configPath: string, path: string): Promise<ThreadRecord[]> {
+async function readValidatedManifest(
+	configPath: string,
+	path: string,
+	repoRootCache?: RepoRootCache,
+): Promise<ThreadRecord[]> {
 	return withExistingManifestMutation(path, [], async () => {
 		const manifest = await readManifest(path);
-		const validated = await validatedManifestRecords(configPath, path, manifest.records);
+		const validated = await validatedManifestRecords(configPath, path, manifest.records, repoRootCache);
 		if (validated.length !== manifest.sourceCount) await writeManifest(path, validated);
 		return validated;
 	});
@@ -303,29 +321,21 @@ async function readValidatedManifest(configPath: string, path: string): Promise<
  * healthy projects. */
 export async function readThreadRecords(
 	configPath: string,
-	options: { tolerateCorrupt?: boolean } = {},
+	options: { tolerateCorrupt?: boolean; repoRootCache?: RepoRootCache } = {},
 ): Promise<ThreadRecord[]> {
 	const paths = projectManifestPaths(getSubagentsRoot(configPath));
 	const manifests = await Promise.all(
 		paths.map((path) =>
 			options.tolerateCorrupt
-				? readValidatedManifest(configPath, path).catch(() => [] as ThreadRecord[])
-				: readValidatedManifest(configPath, path),
+				? readValidatedManifest(configPath, path, options.repoRootCache).catch(() => [] as ThreadRecord[])
+				: readValidatedManifest(configPath, path, options.repoRootCache),
 		),
 	);
 	return manifests.flat();
 }
 
-async function writeManifest(path: string, records: readonly ThreadRecord[]): Promise<void> {
-	if (records.length === 0) {
-		await rm(path, { force: true });
-		return;
-	}
-	const manifest: ThreadsManifest = {
-		version: THREADS_MANIFEST_VERSION,
-		records: [...records],
-	};
-	await writeJsonAtomically(path, manifest);
+function writeManifest(path: string, records: readonly ThreadRecord[]): Promise<void> {
+	return writeVersionedManifest(path, THREADS_MANIFEST_VERSION, records);
 }
 
 export async function upsertThreadRecord(configPath: string, record: ThreadRecord): Promise<void> {
@@ -438,13 +448,7 @@ export async function discardRecordArtifacts(
 	record: ThreadRecord,
 	protectedPaths?: ReadonlySet<string>,
 ): Promise<void> {
-	const isProtected = (target: string): boolean => {
-		if (!protectedPaths) return false;
-		for (const claim of protectedPaths) {
-			if (isPathInside(target, claim) || isPathInside(claim, target)) return true;
-		}
-		return false;
-	};
+	const isProtected = (target: string): boolean => protectedPaths !== undefined && overlapsAnyPath(target, protectedPaths);
 	const sessionArtifact = resolveSessionArtifactPath(record.sessionDir, record.sessionId);
 	if (record.sessionDir && (!sessionArtifact || !isProtected(sessionArtifact))) {
 		try { removeSessionArtifact(record.sessionDir, record.sessionId); } catch { /* best-effort */ }
@@ -466,40 +470,38 @@ export async function discardRecordArtifacts(
 export async function pruneThreadRecords(
 	configPath: string,
 	now = Date.now(),
-	options: { protectedPaths?: ReadonlySet<string> } = {},
+	options: { protectedPaths?: ReadonlySet<string>; repoRootCache?: RepoRootCache } = {},
 ): Promise<ThreadRecord[]> {
 	const durableRoot = getSubagentsRoot(configPath);
 	if (!probeTrustedStorageRoot(durableRoot)) return [];
-	const surviving: ThreadRecord[] = [];
-	const expiredAll: ThreadRecord[] = [];
-	for (const path of projectManifestPaths(durableRoot)) {
-		const kept = await withExistingManifestMutation(path, [] as ThreadRecord[], async () => {
-			const manifest = await readManifest(path);
-			const records = manifest.records;
-			if (manifest.sourceCount === 0) return [] as ThreadRecord[];
-			const validity = await Promise.all(records.map((record) => validateThreadRecord(configPath, path, record)));
-			let changed = manifest.sourceCount !== records.length || validity.some((valid) => !valid);
-			const next: ThreadRecord[] = [];
-			for (const [index, record] of records.entries()) {
-				if (!validity[index]) continue;
-				const live = isCurrentBoot(record) && (
-					(record.ownerPid !== undefined && isProcessAlive(record.ownerPid)) || record.childPids.some(isProcessAlive)
-				);
-				if (live || now - record.updatedAt <= PARKED_RECORD_MAX_AGE_MS) {
-					next.push(record);
-					continue;
+	const perManifest = await Promise.all(
+		projectManifestPaths(durableRoot).map(async (path) => {
+			const expired: ThreadRecord[] = [];
+			const kept = await withExistingManifestMutation(path, [] as ThreadRecord[], async () => {
+				const manifest = await readManifest(path);
+				if (manifest.sourceCount === 0) return [] as ThreadRecord[];
+				const valid = await validatedManifestRecords(configPath, path, manifest.records, options.repoRootCache);
+				let changed = valid.length !== manifest.sourceCount;
+				const next: ThreadRecord[] = [];
+				for (const record of valid) {
+					if (hasLiveRecordProcess(record) || now - record.updatedAt <= PARKED_RECORD_MAX_AGE_MS) {
+						next.push(record);
+						continue;
+					}
+					changed = true;
+					expired.push(record);
 				}
-				changed = true;
-				expiredAll.push(record);
-			}
-			if (changed) await writeManifest(path, next);
-			return next;
-		});
-		surviving.push(...kept);
-	}
+				if (changed) await writeManifest(path, next);
+				return next;
+			});
+			return { kept, expired };
+		}),
+	);
+	const surviving = perManifest.flatMap((entry) => entry.kept);
+	const expiredAll = perManifest.flatMap((entry) => entry.expired);
 	const claimed = new Set<string>(options.protectedPaths);
 	for (const path of referencedDurablePaths(configPath, surviving)) claimed.add(path);
-	for (const record of expiredAll) await discardRecordArtifacts(record, claimed);
+	await Promise.all(expiredAll.map((record) => discardRecordArtifacts(record, claimed)));
 	return surviving;
 }
 
@@ -509,14 +511,8 @@ function referencedDurablePaths(configPath: string, records: readonly ThreadReco
 	const paths = new Set<string>();
 	for (const record of records) {
 		paths.add(getThreadsManifestPath(configPath, record.cwd));
-		if (record.sessionDir) {
-			if (isFlatSessionsContainer(record.sessionDir)) {
-				const artifact = resolveSessionArtifactPath(record.sessionDir, record.sessionId);
-				if (artifact) paths.add(artifact);
-			} else {
-				paths.add(record.sessionDir);
-			}
-		}
+		const sessionArtifact = resolveSessionArtifactPath(record.sessionDir, record.sessionId);
+		if (sessionArtifact) paths.add(sessionArtifact);
 		if (record.worktree) paths.add(record.worktree.tempDir);
 	}
 	return paths;
@@ -532,13 +528,14 @@ export async function readReferencedDurablePaths(
 	records?: readonly ThreadRecord[],
 	recoveryRecords?: readonly RecoveryRecord[],
 ): Promise<Set<string>> {
-	const referenced = referencedDurablePaths(configPath, records ?? await readThreadRecords(configPath));
-	const resolvedRecovery = recoveryRecords ?? await readRecoveryRecords(configPath);
+	const [resolvedRecords, resolvedRecovery] = await Promise.all([
+		records ? Promise.resolve(records) : readThreadRecords(configPath),
+		recoveryRecords ? Promise.resolve(recoveryRecords) : readRecoveryRecords(configPath),
+	]);
+	const referenced = referencedDurablePaths(configPath, resolvedRecords);
 	for (const path of await referencedRecoveryPaths(configPath, resolvedRecovery)) referenced.add(path);
 	return referenced;
 }
-
-const PROJECT_SUBDIR_SET: ReadonlySet<string> = new Set(PROJECT_SUBDIRS);
 
 /** Whether everything under root was last modified before `cutoffMs` — the only
  * question the age rule asks. Returns false the moment one fresh entry turns up,
@@ -588,6 +585,54 @@ export function isIdleSince(root: string, cutoffMs: number, now: number): boolea
 	return sawTimestamp;
 }
 
+async function isIdleSinceAsync(root: string, cutoffMs: number, now: number): Promise<boolean> {
+	let sawTimestamp = false;
+	const STAT_CONCURRENCY = 16;
+	const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
+	while (stack.length > 0) {
+		const { dir, depth } = stack.pop()!;
+		const owner = readTempOwnerMarker(dir);
+		if (owner && isTempOwnerAlive(owner)) return false;
+		let handle: Awaited<ReturnType<typeof opendir>>;
+		try {
+			handle = await opendir(dir);
+		} catch {
+			return false;
+		}
+		const statTargets: string[] = [];
+		try {
+			for await (const entry of handle) {
+				if (entry.isSymbolicLink()) {
+					if (depth === 0) return false;
+					continue;
+				}
+				const path = join(dir, entry.name);
+				const isManagedContainer = depth === 0 && entry.isDirectory() && PROJECT_SUBDIR_SET.has(entry.name);
+				if (!isManagedContainer) statTargets.push(path);
+				if (entry.isDirectory()) stack.push({ dir: path, depth: depth + 1 });
+			}
+		} catch {
+			return false;
+		}
+		for (let i = 0; i < statTargets.length; i += STAT_CONCURRENCY) {
+			const mtimes = await Promise.all(
+				statTargets.slice(i, i + STAT_CONCURRENCY).map(async (target) => {
+					try {
+						return (await stat(target)).mtimeMs;
+					} catch {
+						return undefined;
+					}
+				}),
+			);
+			for (const mtime of mtimes) {
+				if (mtime === undefined || mtime <= 0 || mtime > now || mtime >= cutoffMs) return false;
+				sawTimestamp = true;
+			}
+		}
+	}
+	return sawTimestamp;
+}
+
 /** Delete project directories under the temp subagents root that have been
  * idle past PROJECT_ROOT_MAX_AGE_MS. Empty project directories are left to
  * atomic `pruneEmptyProjectDirs` so `rm -rf` never races a newly created root.
@@ -601,14 +646,16 @@ export async function pruneStaleProjectRoots(
 	const root = getSubagentsRoot(configPath);
 	if (!probeTrustedStorageRoot(root)) return [];
 	const referenced = options.referenced ?? await readReferencedDurablePaths(configPath);
-	const removed: string[] = [];
-	for (const projectDir of listProjectDirs(root)) {
-		if (containsReferencedPath(projectDir, referenced)) continue;
-		if (!isIdleSince(projectDir, now - PROJECT_ROOT_MAX_AGE_MS, now)) continue;
-		await rm(projectDir, { recursive: true, force: true }).catch(() => undefined);
-		if (!existsSync(projectDir)) removed.push(basename(projectDir));
-	}
-	return removed;
+	const cutoffMs = now - PROJECT_ROOT_MAX_AGE_MS;
+	const removed = await Promise.all(
+		listProjectDirs(root).map(async (projectDir) => {
+			if (containsReferencedPath(projectDir, referenced)) return undefined;
+			if (!await isIdleSinceAsync(projectDir, cutoffMs, now)) return undefined;
+			await rm(projectDir, { recursive: true, force: true }).catch(() => undefined);
+			return existsSync(projectDir) ? undefined : basename(projectDir);
+		}),
+	);
+	return removed.filter((name): name is string => name !== undefined);
 }
 
 function containsReferencedPath(projectDir: string, referenced: ReadonlySet<string>): boolean {

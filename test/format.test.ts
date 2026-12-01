@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { DEFAULT_MAX_RESULT_LINES } from "../src/configuration/config.ts";
 import { formatCompletionBlock, RESULT_LINE_CHARS } from "../src/presentation/format.ts";
 import { emptyUsage } from "../src/execution/run-control.ts";
 import type { SingleResult } from "../src/execution/spawn.ts";
@@ -43,73 +42,86 @@ describe("terminal task identities", () => {
 });
 
 describe("formatCompletionBlock", () => {
-	it("hands successful implementation to main for review without approving it", () => {
-		const result = { ...answer("Changed src/cache.ts; cache tests passed."), agent: "worker" };
-		const block = formatCompletionBlock(result, 40);
-		assert.match(block, /Review handoff: main\. Worker completion is not review approval/u);
-		assert.match(block, /actual diff, affected callers, acceptance criteria, and check evidence — do not re-do the worker's steps or re-run passing checks/u);
-		const researchBlock = formatCompletionBlock(answer("Research evidence"), 40);
-		assert.doesNotMatch(researchBlock, /Review handoff/u);
-		assert.match(researchBlock, /Evidence handoff: reuse these cited findings directly/u);
-		assert.doesNotMatch(formatCompletionBlock({ ...result, exitCode: 1 }, 40), /Review handoff/u);
+	it("writes worker and researcher outputs to result files and emits a concise summary without inline handoff prose", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-subagents-format-summary-"));
+		try {
+			const result: SingleResult = {
+				...answer("Changed src/cache.ts; cache tests passed."),
+				agent: "worker",
+				runId: 3,
+				isolation: "worktree",
+				integrationStatus: "integrated",
+			};
+			const block = formatCompletionBlock(result, { resultRoot: root });
+			assert.match(block, /^✓ #3 worker · .* · changes applied · result: /u);
+			assert.doesNotMatch(block, /Review handoff|Evidence handoff|Changed src\/cache\.ts/u);
+			assert.ok(result.resultFile && existsSync(result.resultFile));
+			assert.equal(readFileSync(result.resultFile, "utf8"), "Changed src/cache.ts; cache tests passed.");
+
+			const researchResult: SingleResult = { ...answer("Research evidence"), runId: 4 };
+			const researchBlock = formatCompletionBlock(researchResult, { resultRoot: root });
+			assert.match(researchBlock, /^✓ #4 researcher · .* · result: /u);
+			assert.doesNotMatch(researchBlock, /Review handoff|Evidence handoff|Research evidence/u);
+			assert.ok(researchResult.resultFile && existsSync(researchResult.resultFile));
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 
-	it("states when no failure reason was recorded instead of showing only partial work", () => {
-		const block = formatCompletionBlock({
-			agent: "worker", task: "Finish the change", exitCode: 1, stderr: "", usage: emptyUsage(),
-			messages: [{ role: "assistant", content: [{ type: "text", text: "Partial work" }], stopReason: "toolUse" } as never],
-		}, 40);
-		assert.match(block, /no failure reason was recorded/i);
-		assert.match(block, /Partial work/);
-		assert.doesNotMatch(block, /do not re-dispatch/u, "an ordinary task failure is not a model handoff");
+	it("records missing failure reasons in the summary while keeping partial output and failed tool calls in the result file", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-subagents-format-partial-"));
+		try {
+			const partialResult: SingleResult = {
+				agent: "worker",
+				task: "Finish the change",
+				runId: 7,
+				exitCode: 1,
+				stderr: "",
+				usage: emptyUsage(),
+				messages: [{ role: "assistant", content: [{ type: "text", text: "Partial work" }], stopReason: "toolUse" } as never],
+				failedTools: [{ toolName: "bash", error: "tests failed" }],
+			};
+			const block = formatCompletionBlock(partialResult, { resultRoot: root });
+			assert.match(block, /^✗ #7 worker · Finish the change · failed: .*no failure reason was recorded.* · result: /iu);
+			assert.doesNotMatch(block, /model failure|Partial work/u);
+			assert.ok(partialResult.resultFile);
+			const saved = readFileSync(partialResult.resultFile, "utf8");
+			assert.match(saved, /Partial work/);
+			assert.match(saved, /⚠ 1 failed tool call:\n- bash: tests failed/);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 
-	it("recovers a recorded assistant error and hands the model-level failure to main", () => {
-		const block = formatCompletionBlock({
-			agent: "worker", task: "Finish the change", exitCode: 1, stderr: "", usage: emptyUsage(),
-			messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "Provider unavailable" } as never],
-		}, 40);
-		assert.match(block, /Provider unavailable/);
-		assert.match(block, /The worker could not complete this task:/u);
-		assert.match(block, /No automatic model upgrade was attempted/u);
-		assert.match(block, /Main must inspect that work and decide how to proceed; do not repeat this failed phase automatically/u);
-
-		const researcherBlock = formatCompletionBlock({
-			agent: "researcher", task: "Inspect callers", exitCode: 1, stderr: "", usage: emptyUsage(),
-			messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "Provider unavailable" } as never],
-		}, 40);
-		assert.match(researcherBlock, /The researcher could not complete this task:/u);
-		assert.doesNotMatch(researcherBlock, /The worker could not complete this task:/u);
+	it("marks model-level failures in the compact summary line", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-subagents-format-model-fail-"));
+		try {
+			const block = formatCompletionBlock({
+				agent: "worker", task: "Finish the change", runId: 8, exitCode: 1, stderr: "", usage: emptyUsage(),
+				messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "Provider unavailable" } as never],
+			}, { resultRoot: root });
+			assert.match(block, /✗ #8 worker · Finish the change · failed: Provider unavailable \(model failure — check partial work in main; do not re-run the same brief\)/u);
+			assert.doesNotMatch(block, /No automatic model upgrade was attempted/u);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 
-	it("inlines long prose lines that fit the character budget", () => {
-		const paragraph = "word ".repeat(80).trim();
-		assert.ok(paragraph.length > RESULT_LINE_CHARS);
-		const block = formatCompletionBlock(answer(`${paragraph}\nshort`), 40);
-		assert.ok(block.includes(paragraph));
-		assert.doesNotMatch(block, /result file/iu);
-
-		const report = Array.from({ length: 69 }, (_, i) => `- item ${i + 1}: concise finding`).join("\n");
-		const inlineBlock = formatCompletionBlock(answer(report), DEFAULT_MAX_RESULT_LINES);
-		assert.ok(inlineBlock.includes("item 69: concise finding"));
-		assert.doesNotMatch(inlineBlock, /result file/iu);
-	});
-
-	it("routes an answer over the character budget to one full-result file", () => {
+	it("writes every completion to one reusable file-backed artifact and creates a new file if text changes", () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-subagents-format-"));
 		try {
 			const long = "x".repeat(40 * RESULT_LINE_CHARS + 1);
 			const result = answer(long);
-			const first = formatCompletionBlock(result, 40, { resultRoot: root });
-			assert.ok(!first.includes(long), "an oversized result must not appear inline");
-			assert.ok(first.includes(`${long.length} characters`));
-			assert.match(first, /read the complete result file/i);
+			const first = formatCompletionBlock(result, { resultRoot: root });
+			assert.ok(!first.includes(long), "result text must not appear inline when file saving succeeds");
 			assert.ok(result.resultFile && existsSync(result.resultFile));
-			const second = formatCompletionBlock(result, 40, { resultRoot: root });
+			assert.ok(first.includes(`result: ${result.resultFile}`));
+			assert.equal(readFileSync(result.resultFile, "utf8"), long);
+			const second = formatCompletionBlock(result, { resultRoot: root });
 			assert.ok(second.includes(result.resultFile), "every delivery names the same artifact");
 			assert.equal(readdirSync(root).length, 1);
 			const stopped: SingleResult = { ...result, exitCode: 1, stopReason: "aborted", errorMessage: "Stopped by subagent_stop." };
-			const third = formatCompletionBlock(stopped, 40, { resultRoot: root });
+			const third = formatCompletionBlock(stopped, { resultRoot: root });
 			assert.notEqual(stopped.resultFile, result.resultFile, "a derived result with different text gets its own artifact");
 			assert.ok(third.includes(stopped.resultFile!));
 			assert.equal(readdirSync(root).length, 2);
@@ -118,30 +130,14 @@ describe("formatCompletionBlock", () => {
 		}
 	});
 
-	it("inlines no output copy when lines were dropped, and names the true total", () => {
-		const root = mkdtempSync(join(tmpdir(), "pi-subagents-format-lines-"));
-		try {
-			const output = ["one", "two", "three", "four", "five"].join("\n");
-			const block = formatCompletionBlock(answer(output), 2, { resultRoot: root });
-			assert.ok(!block.includes("three"), "dropped lines must not appear inline");
-			assert.ok(!block.includes("one"), "saved artifact must not be duplicated inline");
-			assert.ok(block.includes("5 lines"));
-			assert.match(block, /read the complete result file/i);
-		} finally {
-			rmSync(root, { recursive: true, force: true });
-		}
-	});
-
 	it("inlines a bounded head without faking a file path when resultRoot is unavailable", () => {
 		const output = ["one", "two", "three", "four", "five"].join("\n");
 		const result = answer(output);
-		const block = formatCompletionBlock(result, 2);
+		const block = formatCompletionBlock(result, { fallbackMaxLines: 2 });
 		assert.equal(result.resultFile, undefined);
 		assert.ok(block.includes("one\ntwo"));
 		assert.ok(!block.includes("three"));
-		assert.ok(block.includes("5 lines"));
-		assert.doesNotMatch(block, /read the complete result file/i);
-		assert.match(block, /could not be saved.*result root unavailable/i);
+		assert.match(block, /Result could not be saved \(result root unavailable\); truncated above/i);
 	});
 
 	it("falls back to a bounded head when writing the result artifact fails", () => {
@@ -151,19 +147,19 @@ describe("formatCompletionBlock", () => {
 		try {
 			const lineOutput = ["alpha", "beta", "gamma", "delta"].join("\n");
 			const lineResult = answer(lineOutput);
-			const lineBlock = formatCompletionBlock(lineResult, 2, { resultRoot: blockingFile });
+			const lineBlock = formatCompletionBlock(lineResult, { resultRoot: blockingFile, fallbackMaxLines: 2 });
 			assert.equal(lineResult.resultFile, undefined);
 			assert.ok(lineBlock.includes("alpha\nbeta"));
 			assert.ok(!lineBlock.includes("gamma"));
-			assert.match(lineBlock, /could not be saved/i);
+			assert.match(lineBlock, /Result could not be saved/i);
 
 			const charOutput = "a".repeat(2 * RESULT_LINE_CHARS + 50);
 			const charResult = answer(charOutput);
-			const charBlock = formatCompletionBlock(charResult, 2, { resultRoot: blockingFile });
+			const charBlock = formatCompletionBlock(charResult, { resultRoot: blockingFile, fallbackMaxLines: 2 });
 			assert.equal(charResult.resultFile, undefined);
 			assert.ok(charBlock.includes("a".repeat(2 * RESULT_LINE_CHARS)));
 			assert.ok(!charBlock.includes(charOutput));
-			assert.match(charBlock, /could not be saved/i);
+			assert.match(charBlock, /Result could not be saved/i);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

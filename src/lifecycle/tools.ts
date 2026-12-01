@@ -7,17 +7,17 @@ import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { DEFAULT_MAX_RESULT_LINES, errorMessage, loadConfig } from "../configuration/config.ts";
+import { errorMessage, loadConfig } from "../configuration/config.ts";
 import { stringEnum } from "../configuration/schema.ts";
 import { loadBuiltinAgents } from "../delegation/agents.ts";
-import { duplicatePhaseConflict, formatDispatchSlots } from "../delegation/prompt.ts";
+import { BACKGROUND_RECEIPT_TAIL, duplicatePhaseConflict, formatDispatchSlots } from "../delegation/prompt.ts";
 import { ensureSafeSubagentsRoot, findSessionFile, getProjectRoot, getResultError, getResultOutput, isFailedResult, sessionExists } from "../execution/spawn.ts";
-import { createOwnedTempDir } from "../isolation/temp-hygiene.ts";
+import { createOwnedTempDir, isMissingPathError, SESSION_DIR_PREFIX } from "../isolation/temp-hygiene.ts";
 import type { DispatchCore } from "./dispatch-core.ts";
 import { awaitRunResultsAndFinalize, WaitSchema } from "./await-results.ts";
 import { isSettlingThread } from "./cancellation.ts";
 import { findWriteScopeOwners } from "./lease-guard.ts";
-import { stopThreads } from "./stop.ts";
+import { parseExactRunId, stopThreads } from "./stop.ts";
 import { formatExpandedBrief } from "../presentation/format.ts";
 import { emptyUsage } from "../execution/run-control.ts";
 import { formatDuration, formatTaskSummary, monitor } from "../presentation/monitor.ts";
@@ -73,8 +73,8 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 	pi.registerTool({
 		name: "subagent_status",
 		label: "Subagent Status",
-		description: "Inspect run ownership, progress, and failures. An exact run id also returns its retained result so completed work can be reused. Omit id to list runs. Results arrive automatically; do not poll. Direct model-only tool — call directly, never via tools.subagent_status inside codemode.",
-		promptSnippet: "Inspect subagent run status, progress, and retained results (direct tool only, outside codemode)",
+		description: "List runs, or pass an exact id to see one run's progress, failure, and retained result. Results arrive on their own; do not poll.",
+		promptSnippet: "Inspect subagent run status, progress, and retained results",
 		exposure: "model-only",
 		executionMode: "parallel",
 		annotations: {
@@ -93,7 +93,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			const evidence = selected && retainedResult && retainedResult.exitCode !== -1
 				? retainedResult.resultFile && existsSync(retainedResult.resultFile)
 					? `Read the retained result: ${retainedResult.resultFile}`
-					: formatRuntimeCompletionBlock(runtime, retainedResult, DEFAULT_MAX_RESULT_LINES, selected.cwd)
+					: formatRuntimeCompletionBlock(runtime, retainedResult, selected.cwd)
 				: "";
 			const threads = params.id === undefined
 				? [...runtime.threads.values()].sort((left, right) => left.id - right.id)
@@ -137,7 +137,11 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				? params.id === undefined ? "No subagent runs in this parent session." : `No subagent run matches #${params.id}.`
 				: runs.map((run) => {
 					const wait = run.state === "queued"
-						? (run.waitingFor ? ` — waiting for ${run.waitingFor}` : " — starting")
+						? (run.waitingFor
+							? ` — waiting for ${run.waitingFor}`
+							: run.activity?.startsWith("waiting for ")
+								? ` — ${run.activity}`
+								: " — starting")
 						: "";
 					const lines = [`#${run.id} ${run.agent} · ${run.state} · ${formatDuration(run.elapsedMs)}${wait}`, `  task: ${run.taskSummary}`];
 					if (run.isolationNote) lines.push(`  isolation: ${run.isolationNote}`);
@@ -150,8 +154,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 					if (run.activity && trail[trail.length - 1] !== run.activity) trail.push(run.activity);
 					if (trail.length > 0) lines.push(`  activity: ${trail.slice(-4).join(" · ")}`);
 					if (run.errorMessage) lines.push(`  error: ${formatTaskSummary(run.errorMessage, 300, false)}`);
-					// Only actionable paths: the full-result file (set when the
-					// completion was truncated) and retained recovery artifacts.
+					// Only actionable paths: the result file and retained recovery artifacts.
 					const paths = [
 						run.resultFile ? `full result: ${run.resultFile}` : undefined,
 						run.integrationWorktreePath ? `retained worktree: ${run.integrationWorktreePath}` : undefined,
@@ -182,8 +185,8 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 	pi.registerTool({
 		name: "subagent_message",
 		label: "Subagent Message",
-		description: "Steer a running child or give a completed run its next bounded objective in the same role and workspace. Steering reports the child's acknowledgement. A continuation uses one dispatch slot. Choose its history with context and use the returned run ID for further work. Direct model-only tool — call directly, never via tools.subagent_message inside codemode.",
-		promptSnippet: "Steer a running subagent or send a follow-up to a completed run (direct tool only, outside codemode)",
+		description: "Steer a running child, or give a completed run its next bounded step in the same role and workspace (uses one dispatch slot and returns a new run id). Steering returns the child's acknowledgement.",
+		promptSnippet: "Steer a running subagent or send a follow-up to a completed run",
 		exposure: "model-only",
 		executionMode: "parallel",
 		parameters: Type.Object({
@@ -205,9 +208,9 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 					const status = receipt.disposition === "queued"
 						? `Received by #${thread.id} · queued for the next steering boundary. Model execution is not yet confirmed.`
 						: `Received by #${thread.id} · handled by an input hook. Delivery to the model is not confirmed.`;
-					monitor.setActivity(thread.id, `steering ${receipt.disposition}`);
+					monitor.setActivity(thread.id, receipt.disposition === "queued" ? "message queued" : "message handled");
 					return {
-						content: [{ type: "text" as const, text: `${status}${receipt.requestId ? `\nChild RPC acknowledgement: ${receipt.requestId}` : ""}\nLeave the run's owned work to the child; end your turn if no disjoint work remains.` }],
+						content: [{ type: "text" as const, text: `${status}\nLeave the run's owned work to the child; end your turn if no disjoint work remains.` }],
 						details: { id: thread.id, steering: thread.lastSteering },
 					};
 				} catch (error) { return fail(`Steering to #${thread.id} was not confirmed: ${errorMessage(error)}`); }
@@ -238,12 +241,11 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				if (sourceFile) {
 					ensureSafeSubagentsRoot(runtime.configPath);
 					const root = join(getProjectRoot(runtime.configPath, thread.cwd), "sessions");
-					copyDir = await createOwnedTempDir(root, "pi-subagent-session-");
+					copyDir = await createOwnedTempDir(root, SESSION_DIR_PREFIX);
 					try {
 						await copyFile(sourceFile, join(copyDir, basename(sourceFile)));
 					} catch (error) {
-						const code = (error as NodeJS.ErrnoException).code;
-						if (context !== "auto" || (code !== "ENOENT" && code !== "ENOTDIR")) throw error;
+						if (context !== "auto" || !isMissingPathError(error)) throw error;
 						await rm(copyDir, { recursive: true, force: true });
 						copyDir = undefined;
 						fallbackReason = "Retained session became unavailable before it could be copied.";
@@ -270,7 +272,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				const receipt = `Follow-up #${result.runId} from #${thread.id} with ${contextNote}${fallbackReason ? ` (${fallbackReason})` : ""}`;
 				const details = { id: result.runId, sourceId: thread.id, context: selectedContext, ...(fallbackReason ? { fallbackReason } : {}) };
 				if (wait) {
-					const blocks = await awaitRunResultsAndFinalize(runtime, [result.runId], signal, DEFAULT_MAX_RESULT_LINES, thread.cwd, ctx, onUpdate
+					const blocks = await awaitRunResultsAndFinalize(runtime, [result.runId], signal, thread.cwd, ctx, onUpdate
 						? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined);
 					const settled = runtime.settledRuns.get(result.runId);
 					return {
@@ -281,7 +283,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				const { available } = dispatchCapacity(runtime.threads.values());
 				const waitingFor = runtime.threads.get(result.runId)?.waitingFor;
 				return {
-					content: [{ type: "text" as const, text: `${receipt} ${waitingFor ? `queued after ${waitingFor}` : "started"}.\n${formatDispatchSlots(available)} Continue only disjoint work without touching leased files; if none remains, end your turn now without tool calls or polling — its result arrives automatically.` }], details,
+					content: [{ type: "text" as const, text: `${receipt} ${waitingFor ? `queued after ${waitingFor}` : "started"}.\n${formatDispatchSlots(available)} ${BACKGROUND_RECEIPT_TAIL}` }], details,
 				};
 			} catch (error) {
 				if (copyDir) await rm(copyDir, { recursive: true, force: true }).catch(() => undefined);
@@ -300,13 +302,6 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 		},
 	});
 
-	function parseExactRunId(raw: string | undefined): number | undefined {
-		const cleaned = raw?.trim().replace(/^#/u, "").trim() ?? "";
-		if (!/^[1-9]\d*$/u.test(cleaned)) return undefined;
-		const parsed = Number(cleaned);
-		return Number.isSafeInteger(parsed) ? parsed : undefined;
-	}
-
 	// Cancel one or more active runs: aborts the queue controller, which
 	// terminates the child and delivers an aborted result (with whatever partial
 	// output it produced) so the main agent always knows the run stopped.
@@ -322,8 +317,8 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 	pi.registerTool({
 		name: "subagent_stop",
 		label: "Subagent Stop",
-		description: "Destructively stop and retire one run by id, or this session’s active runs with all: true. all takes precedence over id. Other Pi sessions and projects are not targeted. Delivers partial results; stopped runs cannot resume. Direct model-only tool — call directly, never via tools.subagent_stop inside codemode.",
-		promptSnippet: "Stop and retire one or all active subagent runs in this session (direct tool only, outside codemode)",
+		description: "Stop and retire one run by id, or every active run in this session with all: true (all wins over id). Delivers partial results; a stopped run cannot be resumed or messaged.",
+		promptSnippet: "Stop and retire one or all active subagent runs in this session",
 		exposure: "model-only",
 		executionMode: "sequential",
 		annotations: {
@@ -354,22 +349,27 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				return {
 					content: [{ type: "text", text: params.all === true
 						? "No active subagent runs to stop."
-						: `No subagent thread matches "${params.id}".${available ? ` Known threads: ${available}.` : ""}` }],
+						: `No subagent run matches "${params.id}".${available ? ` Known runs: ${available}.` : ""}` }],
 					details: {},
 				};
 			}
 
+			const hasWorktree = targets.some((id) => runtime.threads.get(id)?.isolation === "worktree");
 			const { stopped, retainedIntegration, pendingIntegration, completionResults } = await stopThreads(runtime, targets);
-			runtime.sendCompletionGroup(completionResults.map((result) => ({
-				agent: result.agent,
-				block: formatRuntimeCompletionBlock(runtime, result, DEFAULT_MAX_RESULT_LINES, ctx.cwd),
-				usage: result.usage,
-				model: result.model,
-			})));
+			runtime.sendCompletionGroup(completionResults.map((result) => {
+				const block = formatRuntimeCompletionBlock(runtime, result, ctx.cwd);
+				return {
+					agent: result.agent,
+					block,
+					resultFile: result.resultFile,
+					usage: result.usage,
+					model: result.model,
+				};
+			}));
 			return {
 				content: [{
 					type: "text",
-					text: `Stopped ${stopped.length} thread${stopped.length === 1 ? "" : "s"}: ${stopped.join(", ")}. Retained sessions were retired; worktree changes are integrated on settlement.${retainedIntegration.length > 0 ? ` Integration failed for ${retainedIntegration.join(", ")}; inspect its result for retained recovery paths.` : ""}${pendingIntegration.length > 0 ? ` Integration is still settling in the background for ${pendingIntegration.join(", ")}; a recovery record was persisted in case it fails.` : ""}`,
+					text: `Stopped ${stopped.length} run${stopped.length === 1 ? "" : "s"}: ${stopped.join(", ")}. Retained sessions were retired${hasWorktree ? "; worktree changes are integrated on settlement" : ""}.${retainedIntegration.length > 0 ? ` Integration failed for ${retainedIntegration.join(", ")}; inspect its result for retained recovery paths.` : ""}${pendingIntegration.length > 0 ? ` Integration is still settling in the background for ${pendingIntegration.join(", ")}; a recovery record was persisted in case it fails.` : ""}`,
 				}],
 				details: {},
 			};

@@ -41,6 +41,17 @@ function isCurrentVersion(raw: unknown): raw is Record<string, unknown> {
 	return isObject(raw) && raw.version === CONFIG_VERSION;
 }
 
+function isValidThinkingLevel(value: unknown): value is ThinkingLevel {
+	return typeof value === "string" && (THINKING_LEVEL_VALUES as readonly string[]).includes(value);
+}
+
+function isKnownLegacyConfig(raw: unknown): boolean {
+	if (!isObject(raw)) return false;
+	return raw.version === 0
+		|| raw.version === 1
+		|| (raw.version === undefined && ("agentModels" in raw || "agentThinkingLevels" in raw || "models" in raw));
+}
+
 export function normalizeConfig(raw: unknown): SubagentsConfig {
 	const config: SubagentsConfig = { version: CONFIG_VERSION, researcher: { ...DEFAULT_AGENT_SETTINGS }, worker: { ...DEFAULT_AGENT_SETTINGS } };
 	if (!isCurrentVersion(raw)) return config;
@@ -52,8 +63,8 @@ export function normalizeConfig(raw: unknown): SubagentsConfig {
 			const slash = model.indexOf("/");
 			if (slash > 0 && slash < model.length - 1 && !/\s/u.test(model)) config[role].model = model;
 		}
-		if (typeof settings.thinking === "string" && (THINKING_LEVEL_VALUES as readonly string[]).includes(settings.thinking)) {
-			config[role].thinking = settings.thinking as ThinkingLevel;
+		if (isValidThinkingLevel(settings.thinking)) {
+			config[role].thinking = settings.thinking;
 		}
 	}
 	return config;
@@ -92,6 +103,10 @@ export async function initializeConfig(
 ): Promise<ConfigInitialization | undefined> {
 	return withManifestMutation(configPath, async () => {
 		const stored = await readStoredConfig(configPath);
+		if (!stored.exists) {
+			await writeConfig(normalizeConfig(undefined), configPath);
+			return "created";
+		}
 		if (stored.parseError) {
 			if (!options.repair) return undefined;
 			await writeConfig(normalizeConfig(undefined), configPath);
@@ -102,14 +117,21 @@ export async function initializeConfig(
 			const normalized = normalizeConfig(raw);
 			const invalid = BUILTIN_AGENT_NAMES.some((role) => {
 				const settings = raw[role];
-				return !isObject(settings) || (settings.model !== undefined && !normalized[role].model);
+				return !isObject(settings)
+					|| (settings.model !== undefined && !normalized[role].model)
+					|| (settings.thinking !== undefined && !isValidThinkingLevel(settings.thinking));
 			});
 			if (!options.repair || !invalid) return undefined;
 			await writeConfig(normalized, configPath);
 			return "repaired";
 		}
+		if (isKnownLegacyConfig(stored.raw)) {
+			await writeConfig(normalizeConfig(undefined), configPath);
+			return "reset";
+		}
+		if (!options.repair) return undefined;
 		await writeConfig(normalizeConfig(undefined), configPath);
-		return stored.exists ? "reset" : "created";
+		return "replaced-unreadable";
 	});
 }
 
@@ -117,14 +139,27 @@ export async function initializeConfig(
 export async function loadConfig(configPath: string = getConfigPath()): Promise<SubagentsConfig> {
 	const stored = await readStoredConfig(configPath);
 	if (!stored.exists) return normalizeConfig(undefined);
+	if (stored.parseError) {
+		throw new Error(`Invalid JSON in ${configPath}. Fix the file or run /subagents-setup to reset it.`);
+	}
 	const raw = stored.raw;
-	if (!isCurrentVersion(raw) || BUILTIN_AGENT_NAMES.some((role) => !isObject(raw[role]))) {
-		throw new Error("Subagent settings are invalid or unsupported. Repair the file or run /subagents-setup to replace it with the current configuration.");
+	if (!isCurrentVersion(raw)) {
+		const versionNote = isObject(raw) && raw.version !== undefined ? ` (version ${JSON.stringify(raw.version)})` : "";
+		throw new Error(`Unsupported or invalid settings in ${configPath}${versionNote}. Expected version ${CONFIG_VERSION}; fix the file or run /subagents-setup.`);
+	}
+	for (const role of BUILTIN_AGENT_NAMES) {
+		if (!isObject(raw[role])) {
+			throw new Error(`Invalid "${role}" section in ${configPath}. Fix the file or run /subagents-setup to repair it.`);
+		}
 	}
 	const config = normalizeConfig(raw);
 	for (const role of BUILTIN_AGENT_NAMES) {
-		if ((raw[role] as Record<string, unknown>).model !== undefined && !config[role].model) {
-			throw new Error(`Invalid ${role} model reference. Use provider/model-id, remove model to explicitly follow main, or run /subagents-setup to clear it.`);
+		const settings = raw[role] as Record<string, unknown>;
+		if (settings.model !== undefined && !config[role].model) {
+			throw new Error(`Invalid ${role}.model ${JSON.stringify(settings.model)} in ${configPath}: must look like provider/model-id (or omit model to follow main). Fix the file or run /subagents-setup.`);
+		}
+		if (settings.thinking !== undefined && !isValidThinkingLevel(settings.thinking)) {
+			throw new Error(`Invalid ${role}.thinking ${JSON.stringify(settings.thinking)} in ${configPath}: must be one of ${THINKING_LEVEL_VALUES.join(", ")}. Fix the file or run /subagents-setup.`);
 		}
 	}
 	return config;

@@ -73,7 +73,9 @@ Subagents · models & thinking
 - **Thinking** lists only the levels the role's model supports. A saved level the
   model can't run is clamped and shown as `low (high saved)`.
 - A pinned model that is no longer available shows `[unavailable]` and pauses
-  that role until you pick another. Main is never used as a silent fallback.
+  that role until you pick another (and suggests checking `/scoped-models` or
+  logging in / adding an API key). Main is never used as a silent fallback.
+- Resetting both roles asks for confirmation before overwriting saved settings.
 
 Settings live in `~/.pi/agent/pi-subagents.json` (`--agent-dir` or
 `PI_CODING_AGENT_DIR` overrides the directory):
@@ -86,8 +88,11 @@ Settings live in `~/.pi/agent/pi-subagents.json` (`--agent-dir` or
 }
 ```
 
-A malformed file pauses new dispatches and is kept for you to fix; running
-`/subagents-setup` repairs it, keeping valid role settings.
+Bad JSON, an unknown `version`, invalid model refs, or invalid `thinking`
+values pause new dispatches and keep your file untouched so you can fix it. Old
+v0/v1 files migrate automatically to defaults (run `/subagents-setup` to pick
+models again); running `/subagents-setup` on a broken file offers to repair
+valid role settings or replace it.
 
 ## How it works
 
@@ -103,14 +108,16 @@ flowchart LR
 ```
 
 1. **Plan.** Main resolves the decisions that shape the approach and splits the
-   work into briefs: outcome, facts, owned paths, acceptance criteria, checks.
+   work into briefs: goal, facts, owned paths, acceptance criteria, checks.
 2. **Dispatch.** Main defaults to one `subagent({ agent, task })` run (with each
    `worker` automatically isolated in a Git worktree) and uses
-   `subagent({ tasks })` only for genuinely independent phases with disjoint
-   write scopes. Main keeps working or waits.
-3. **Review.** Results arrive after worktree integration. Main checks the real
-   diff, callers, and check evidence. A worker's "done" is a handoff, not approval.
-4. **Correct or accept.** Fixes go back to the same worker via its retained
+   `subagent({ tasks })` only for genuinely independent tasks on separate files.
+   Main keeps working on unrelated files or ends its turn.
+3. **Review.** Each finished run writes its full output to a file and sends a
+   short summary back to main after any worktree diff is applied. Main reads
+   the result file and checks the real diff, callers, and check results. A
+   worker's "done" is a handoff, not approval.
+4. **Correct or accept.** Fixes go back to the same worker via its saved
    session. Main owns final checks, commits, and the answer.
 
 Main stays in charge of design decisions, direct answers, reading 1–2 known
@@ -145,77 +152,98 @@ subagent({
 | `subagent_message({ id, message })` | Steer a running child or give a finished run its next step |
 | `subagent_stop({ id })` / `subagent_stop({ all: true })` | Stop one run or all active runs in this session |
 
-- `wait` is off by default in the TUI/RPC: runs work in the background and wake
-  main when results land. Print/JSON sessions wait.
-- The same task in the same directory can't be dispatched twice while a run
-  owns it; reuse its result or continue it with `subagent_message`. Worker
-  write scopes come from explicit `Owned paths:` / multi-line sections or write
-  clauses (ignoring context, checks, out-of-scope lists, file names such as
-  `split.mjs`, and descriptions like "index.html is split into…"). Overlaps never
-  make main rewrite a brief:
-  - In one `subagent({ tasks })` call, workers that would write the same files
-    in the shared checkout are merged into one worker. Two worktree workers stay
-    parallel because each edits its own copy.
-  - A new worker that overlaps a running one queues and starts after that run
-    settles (the receipt says `queued after #N (path)`), unless both run in
-    worktrees.
-  - Only an interrupted worker that still owns the path rejects the dispatch.
-- Up to five runs execute at once; extra runs wait in a queue for a free slot
-  instead of being rejected. One `subagent({ tasks })` call still takes at most
-  five tasks.
-- Main tool calls against files or searches owned by an active run (or
-  duplicated within the same turn) are blocked until the run finishes or is
-  stopped.
+- `wait` is off by default in interactive sessions (runs work in the background
+  and wake main when finished) and on in print/JSON sessions.
+- The same task in the same directory cannot be dispatched twice while a run
+  owns it; reuse its result or continue it with `subagent_message`.
+- Write locks come from explicit `Owned paths:` lines in the brief (otherwise
+  the guard infers files from the brief text). Overlapping writes never force
+  main to rewrite a brief:
+  - Workers in the same `subagent({ tasks })` batch that touch overlapping
+    shared files are merged into one worker; worktree workers stay parallel.
+  - A new shared-directory worker that overlaps a running one waits in a queue
+    (`queued` · `waiting for #N (path)`) instead of colliding.
+  - Only an interrupted run that still holds an unfinished checkpoint blocks a
+    duplicate dispatch until inspected or stopped.
+- Up to five runs execute at once. Extra runs wait in a queue (`queued` ·
+  `waiting for a free slot (5 running)`) rather than failing. One `subagent({ tasks })`
+  call accepts up to five tasks.
+- Main tool calls against files or searches currently owned by a subagent (or
+  repeated in the same turn) are blocked until that run finishes or is stopped.
 - `subagent`, `subagent_status`, `subagent_message`, and `subagent_stop` are
-  direct model-only tools — call them directly, never via `tools.*` inside
-  `codemode`.
-- `subagent_message` uses `context: "auto"` by default (the retained session, or
-  a summary when it expired); `"session"` and `"summary"` force one or the other.
-- Long answers (over 120 lines or 12,000 characters) link a full-result file.
-- Press **Ctrl+O** on a dispatch card to read each full brief, directory, and result.
+  direct tools and are blocked inside `codemode`.
+- `subagent_message` uses `context: "auto"` by default (continues the saved
+  session, or falls back to a bounded summary if expired); `"session"` and
+  `"summary"` require one or the other.
+- Every finished run saves its full output to a file and delivers a compact
+  one- or two-line summary with `result: <path>` (falling back to a truncated
+  inline preview only if saving the file fails).
+- Press **Ctrl+O** on a `subagent` dispatch card to read each brief and working
+  directory; press **Ctrl+O** on a `subagent result` message to expand the saved
+  result files (up to 64 KiB each).
 
 ## Isolation and control
 
-- Workers run in a detached Git worktree by default, snapshotting tracked and
-  untracked non-ignored files (including uncommitted work). Researchers are
-  read-only and always use your directory (`shared`). Without a committed HEAD,
-  automatic worker isolation falls back to `shared` and says so. Force a
-  worker's mode with `isolation: "worktree" | "shared"`.
-- Integration applies only each worker's delta, one at a time per repository.
-  Failures keep recovery artifacts. Worktrees isolate Git state, not permissions.
-- **Escape** stops unfinished workers and shows their time, usage, and worktree
-  status; finished workers still integrate. Session switches and shutdown keep
-  interrupted evidence for recovery.
-- The task widget shows only model, thinking level, run state (`running`,
-  `applying`, etc.), and elapsed time on the primary row while streaming live
-  tool activity on the detail row, in at most ten lines. Token and cost totals
-  stay in completion results and Escape stats.
-- Confirmation dialogs in children are cancelled, never auto-approved. Provider
-  failures return to main with evidence; the worker is not retried on main's model.
+- Workers run in a temporary Git worktree by default, snapshotting tracked and
+  untracked non-ignored files (including uncommitted changes). Researchers are
+  read-only and always use your directory (`shared`). If the directory has no
+  committed `HEAD`, workers edit your directory directly and notify once per
+  directory. Force a mode with `isolation: "worktree" | "shared"`.
+- Finished worktree diffs apply one at a time per repository. If applying or
+  cleaning up fails, the patch file and worktree directory are kept and surfaced
+  at startup with `git apply` / cleanup steps until you apply or remove them.
+  Worktrees isolate Git edits, not OS permissions or network access.
+- **Stopping runs:**
+  - While **main is actively working**, pressing **Escape** stops all
+    unfinished subagents (runs that already finished their model work still
+    finish applying their worktree changes) and keeps already-finished results
+    for your next message.
+  - Once main ends its turn and runs continue in the background, Escape no
+    longer cancels them; use **`/subagents-stop`** (or `/subagents-stop <id>` /
+    `/subagents-stop all`) anytime to stop active runs immediately.
+  - Switching branches with **`/tree`** stops active subagents, discards their
+    unmerged results, and notifies you which runs stopped. Switching sessions or
+    quitting stops active runs and saves interrupted work for recovery on reload.
+- **Idle timeout:** A run that produces no output or tool activity for **30 minutes**
+  is stopped automatically as inactive.
+- **Status widget:** Shows up to ten lines — status icon, `#id`, role, short task
+  label, optional thinking/model/worktree badge (`apply failed` on retention),
+  state (`running`, `queued`, `stopping`, `applying`, etc.), and elapsed time on
+  the main row, plus live activity (such as tool names or `waiting for a free slot`)
+  underneath. Narrow terminals trim secondary columns first while preserving
+  `#id`, role, state, and timer. Failed runs stay visible until your next input.
+  Per-run usage appears on collapsed tool cards and Escape summaries, while
+  multi-run `Totals:` appear on `subagent result` messages.
+- Confirmation dialogs in children are cancelled, never auto-approved. Model
+  failures return to main with partial work preserved; a failed run is never
+  silently retried on main's model.
 
 ## Storage
 
-Runtime data lives in your OS temp directory (`<tmpdir>/ferris-pi-subagents-<scope>/`,
-private `0o700` on POSIX), grouped by project into fixed `sessions/`, `tmp/`,
+Runtime files live in your OS temp directory (`<tmpdir>/ferris-pi-subagents-<scope>/`,
+private `0o700` on POSIX), grouped per project into `sessions/`, `tmp/`,
 `results/`, and `worktrees/` folders — keeping `~/.pi/agent/` limited to
-`pi-subagents.json` and avoiding per-run folder clutter. Active runs hold an
-OS occupancy lock inside in-use temp directories until settlement so external
-cleaners or accidental deletes do not wipe running state mid-flight.
+`pi-subagents.json`. Active temp directories hold a small lock marker while in
+use so other processes never delete live run state.
 
-- Settled sessions and overflow result files are removed on session exit, and
-  empty project directories are pruned automatically.
-- During active sessions, cleanup runs on startup, settlement, user turns, and a
-  15-minute periodic sweep: settled sessions expire after ~30 minutes (256 MB
-  per project, 512 MB total), overflow result files expire after 24 hours (at
-  most 20 files / 32 MB per project), idle project folders expire after 24 hours,
-  and interrupted or failed-integration recovery records expire after 14 days
-  once their processes are gone.
-- Live work, parked recovery, and referenced artifacts are never removed. Legacy
-  `~/.pi/agent/ferris-pi-subagents/` directories are drained automatically when
-  no recovery manifests remain.
+- Finished runs' session copies and temporary result files are cleaned up when
+  Pi exits, and empty project folders are removed automatically. Result files
+  from the current open session stay protected while that session is active.
+- During active sessions, cleanup runs periodically (on startup, finished runs,
+  user turns, and every 15 minutes): finished sessions expire after 30 minutes
+  (256 MB per project, 512 MB total); result files expire after 24 hours (up to
+  100 files / 32 MB per project); idle project folders expire after 24 hours; and
+  interrupted or failed-integration recovery records expire after 14 days once
+  their processes have exited.
+- Live runs, unfinished checkpoints, failed-integration recovery artifacts, and
+  referenced result files are never removed automatically. Old
+  `~/.pi/agent/ferris-pi-subagents/` directories are cleaned up automatically
+  once no recovery records remain.
 
-`/subagents-cleanup dry-run` reports usage; `/subagents-cleanup` immediately
-reclaims settled sessions and unclaimed artifacts.
+`/subagents-cleanup dry-run` prints the storage folder location and current
+usage; `/subagents-cleanup` immediately reclaims finished sessions and
+unreferenced files. `/subagents-stop [id|all]` stops active runs in the current
+session.
 
 ## Development
 

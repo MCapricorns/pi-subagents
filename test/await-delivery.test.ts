@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -117,7 +118,7 @@ it("returns final states and failure evidence for an awaited parallel batch", as
 		const progress = h.renderDispatchResult(updates.at(-1), { expanded: false, isPartial: true });
 		assert.match(progress, /Waiting in-turn on 2 runs.*#\d+ applying.*#\d+ running/u);
 		monitor.setStatus(h.ids[0]!, "interrupting");
-		assert.match(h.renderDispatchResult(updates.at(-1), { expanded: false, isPartial: true }), /#\d+ interrupting.*#\d+ running/u);
+		assert.match(h.renderDispatchResult(updates.at(-1), { expanded: false, isPartial: true }), /#\d+ stopping.*#\d+ running/u);
 		h.finish(h.ids[0]!);
 		h.finish(h.ids[1]!, true);
 		const result = await pending;
@@ -125,7 +126,8 @@ it("returns final states and failure evidence for an awaited parallel batch", as
 		assert.deepEqual(result.details.results.map((entry: RunResult) => entry.exitCode), [0, 1]);
 		assert.match(result.content[0].text, /Caller verification failed/u);
 		assert.match(h.renderDispatchResult(result, { expanded: false, isPartial: false }), /failed · Caller verification failed/u);
-		assert.match(h.renderDispatchResult(result, { expanded: true, isPartial: false }), /Verified caller evidence/u);
+		assert.match(h.renderDispatchResult(result, { expanded: true, isPartial: false }), /result: /u);
+		assert.equal(readFileSync(h.runtime.settledRuns.get(h.ids[0]!)!.resultFile!, "utf8"), "Verified caller evidence");
 		assert.equal(h.messages.length, 0);
 	} finally { await h.cleanup(); }
 });
@@ -209,7 +211,9 @@ for (const name of ["subagent", "subagent_message"]) {
 					assert.ok(updates.length > 0);
 					h.finish(h.ids[0]!);
 					const result = await pending;
-					assert.match(result.content[0].text, /Verified caller evidence/u);
+					assert.match(result.content[0].text, /result: /u);
+					const id = name === "subagent" ? h.ids[0]! : result.details.id;
+					assert.equal(readFileSync(h.runtime.settledRuns.get(id)!.resultFile!, "utf8"), "Verified caller evidence");
 					assert.equal(result.isError, undefined);
 					if (name === "subagent") assert.equal(result.details.results[0].exitCode, 0);
 					assert.equal(h.messages.length, 0);

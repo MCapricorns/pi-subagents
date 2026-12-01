@@ -78,6 +78,14 @@ export function findModelByRef(
 	return models.find((model) => modelRef(model) === normalized);
 }
 
+/** Explain why a configured model ref is unavailable and how to fix it. */
+export function unavailableModelHint(ref: string, ctx: ModelContext): string {
+	if (ctx.scopedModels.length > 0 && findModelByRef(ctx.modelRegistry.getAvailable(), ref)) {
+		return "it is excluded by /scoped-models. Update /scoped-models or run /subagents-setup to pick another model.";
+	}
+	return "sign in with /login, check your API key or /scoped-models, or run /subagents-setup to pick another model.";
+}
+
 /**
  * Resolve one agent's runtime route:
  *

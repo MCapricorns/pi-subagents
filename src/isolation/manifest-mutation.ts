@@ -3,7 +3,7 @@
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { currentBootId, isProcessAlive, isSameBoot } from "./temp-hygiene.ts";
@@ -148,4 +148,43 @@ export function withExistingManifestMutation<T>(
 		if (!existsSync(path) && !existsSync(`${path}.lock`)) return whenMissing;
 		return runWithCrossProcessLock(path, mutate);
 	});
+}
+
+/** Read and normalize a versioned manifest fail-closed: ENOENT returns empty,
+ * while invalid JSON, wrong version, or normalize throws propagate to callers. */
+export async function readVersionedManifest<T>(
+	path: string,
+	version: number,
+	normalize: (value: unknown) => T | undefined,
+	label: string,
+): Promise<{ sourceCount: number; records: T[] }> {
+	try {
+		const parsed = JSON.parse(await readFile(path, "utf8")) as { version?: unknown; records?: unknown } | null;
+		if (parsed?.version !== version || !Array.isArray(parsed.records)) {
+			throw new Error(`Invalid ${label} manifest: ${path}`);
+		}
+		return {
+			sourceCount: parsed.records.length,
+			records: parsed.records.flatMap((record) => {
+				const normalized = normalize(record);
+				return normalized ? [normalized] : [];
+			}),
+		};
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { sourceCount: 0, records: [] };
+		throw error;
+	}
+}
+
+/** Atomically write a versioned manifest or remove it when empty. */
+export async function writeVersionedManifest<T>(
+	path: string,
+	version: number,
+	records: readonly T[],
+): Promise<void> {
+	if (records.length === 0) {
+		await rm(path, { force: true });
+		return;
+	}
+	await writeJsonAtomically(path, { version, records: [...records] });
 }

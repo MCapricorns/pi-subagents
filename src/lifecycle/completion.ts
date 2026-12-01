@@ -78,22 +78,21 @@ export function createCompletionBatcher<T>(options: CompletionBatcherOptions<T>)
 export interface CompletionMessageItem {
 	agent: string;
 	block: string;
-	/** Final usage of the underlying run; aggregated into the group totals. */
+	/** Full-result artifact path for UI inspection. */
+	resultFile?: string;
+	/** Final usage of the underlying run; aggregated into the UI totals. */
 	usage?: UsageStats;
 	/** Model ref that produced this run's usage; group totals stay per model
 	 * instead of summing different models' spend into one number. */
 	model?: string;
 }
 
-/** Keep the established single-result shape; add a group header and a per-model
- * token/cost footer only for real groups. */
+/** Format one or more file-backed completion blocks concisely for main's context. */
 export function formatCompletionMessage(items: readonly CompletionMessageItem[]): string {
 	if (items.length === 0) return "";
 	if (items.length === 1) return items[0].block;
-	const agents = items.map((item) => item.agent).join(", ");
-	const totals = perModelTotals(items);
-	const footer = totals ? `\n\nTotals: ${items.length} runs · ${totals}` : "";
-	return `### Subagents completed (${items.length}): ${agents}\n\n${items.map((item) => item.block).join("\n\n")}${footer}`;
+	const separator = items.some((item) => item.block.includes("\n")) ? "\n\n" : "\n";
+	return items.map((item) => item.block).join(separator);
 }
 
 /** One `model ↑x ↓y $z` segment per model, first-seen order — models are never
@@ -124,24 +123,22 @@ interface ActiveRunFoot {
 	agent: string;
 	/** Optional content label (task-derived) shown next to the agent name. */
 	label?: string;
+	/** Waiting in a queue (for a slot or an overlapping writer). */
+	queued?: boolean;
 	/** The child process is still starting. */
 	starting?: boolean;
 }
 
 /**
- * Footer appended to a completion message when OTHER runs are still active, so
- * the main agent does not declare the overall task done prematurely. A result
- * arriving for one run does not mean sibling runs are finished; naming them
- * gives the main agent concrete, in-context awareness to keep waiting.
- *
- * Returns "" when nothing is active (the common, single-run case stays quiet).
+ * Compact footer appended when other runs are still active so main knows
+ * which siblings remain without repeating boilerplate instructions.
  */
 export function formatActiveRunsFooter(runs: readonly ActiveRunFoot[]): string {
 	if (runs.length === 0) return "";
 	const listed = runs.slice(0, 4);
 	const items = listed
-		.map((run) => `#${run.id} ${run.agent}${run.label ? `·${run.label}` : ""}${run.starting ? " (starting)" : ""}`)
+		.map((run) => `#${run.id} ${run.agent}${run.label ? `·${run.label}` : ""}${run.queued ? " (queued)" : run.starting ? " (starting)" : ""}`)
 		.join(", ");
 	const more = runs.length > listed.length ? `, +${runs.length - listed.length} more` : "";
-	return `\n\n⚠ ${runs.length} other run${runs.length === 1 ? "" : "s"} still active: ${items}${more}. Do not conclude the overall task yet — their results wake you automatically.`;
+	return `\nStill running: ${items}${more}.`;
 }

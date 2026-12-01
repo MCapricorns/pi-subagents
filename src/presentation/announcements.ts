@@ -2,7 +2,7 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BUILTIN_AGENT_NAMES, errorMessage, loadConfig } from "../configuration/config.ts";
-import { availableModelsInScope, findModelByRef } from "../configuration/models.ts";
+import { availableModelsInScope, findModelByRef, unavailableModelHint } from "../configuration/models.ts";
 import { ensureDefaultConfig } from "../configuration/setup.ts";
 import { announceRecoveryRecords } from "../isolation/recovery.ts";
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
@@ -18,22 +18,23 @@ async function checkWorkerModel(
 		config = await loadConfig(runtime.configPath);
 	} catch (error) {
 		ctx.ui.notify(
-			`pi-subagents: ${errorMessage(error)} Dispatch is paused until the settings file is repaired.`,
+			`pi-subagents: ${errorMessage(error)} Dispatch is paused until fixed.`,
 			"warning",
 		);
 		return;
 	}
 	try {
-		const models = availableModelsInScope({
+		const modelContext = {
 			model: ctx.model,
 			modelRegistry: ctx.modelRegistry,
 			scopedModels: ctx.scopedModels ?? [],
-		});
+		};
+		const models = availableModelsInScope(modelContext);
 		for (const role of BUILTIN_AGENT_NAMES) {
 			const ref = config[role].model;
 			if (!ref || findModelByRef(models, ref)) continue;
 			ctx.ui.notify(
-				`pi-subagents: ${role} model ${ref} is unavailable. Its setting is preserved and dispatch is paused for this role. Restore availability or run /subagents-setup to choose another.`,
+				`pi-subagents: ${role} model ${ref} is unavailable. Its setting is preserved and dispatch is paused for this role — ${unavailableModelHint(ref, modelContext)}`,
 				"warning",
 			);
 		}
@@ -44,28 +45,26 @@ async function checkWorkerModel(
 
 export function registerAnnouncements(pi: ExtensionAPI, runtime: SubagentRuntime): void {
 	pi.on("session_start", async (_event, ctx) => {
-		await ensureDefaultConfig(ctx, runtime.configPath);
-		try {
-			await announceRecoveryRecords(runtime.configPath, ctx);
-		} catch (error) {
-			// Recovery readers must fail closed for cleanup, but a failed notice
-			// must not prevent the rest of the session UI from being installed.
-			ctx.ui.notify(`pi-subagents: recovery inspection failed; continuing startup: ${errorMessage(error)}`, "warning");
-		}
-		await checkWorkerModel(ctx, runtime);
-		// Bootstrap also runs on session_start; wait so this notice sees restored
-		// threads instead of racing an empty list.
-		await runtime.durableRestore;
+		const checkModels = ensureDefaultConfig(ctx, runtime.configPath).then(() => checkWorkerModel(ctx, runtime));
+		// Bootstrap runs on session_start and prunes expired recovery records first;
+		// wait for restore/prune before announcing recovery notices, while running model
+		// checks in parallel.
+		const notifyRecovery = runtime.durableRestore.then(() =>
+			announceRecoveryRecords(runtime.configPath, ctx).catch((error) => {
+				// Recovery readers must fail closed for cleanup, but a failed notice
+				// must not prevent the rest of the session UI from being installed.
+				ctx.ui.notify(`pi-subagents: recovery inspection failed; continuing startup: ${errorMessage(error)}`, "warning");
+			}),
+		);
+		await Promise.all([checkModels, notifyRecovery]);
 		if (!runtime.restoredNotified && runtime.restoredRunIds.length > 0) {
 			runtime.restoredNotified = true;
 			const ids = runtime.restoredRunIds.map((id) => `#${id}`).join(", ");
 			ctx.ui.notify(
-				`pi-subagents: restored ${runtime.restoredRunIds.length} interrupted run${runtime.restoredRunIds.length === 1 ? "" : "s"} (${ids}) for manual recovery. Inspect with subagent_status; main finishes the work.`,
+				`pi-subagents: restored ${runtime.restoredRunIds.length} interrupted run${runtime.restoredRunIds.length === 1 ? "" : "s"} (${ids}) for recovery. Ask main to check them and finish the work.`,
 				"info",
 			);
 		}
-		// The active-run widget is TUI-only.
-		if (ctx.mode !== "tui") return;
 		installActiveRunsWidget(ctx);
 	});
 

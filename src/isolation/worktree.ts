@@ -13,34 +13,25 @@ import { copyFile, mkdir, realpath, rm, stat, unlink, writeFile } from "node:fs/
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { errorMessage } from "../configuration/config.ts";
 import {
+	commandOutputExcerpt,
 	GIT_COMMAND_TIMEOUT_MS,
 	GIT_OUTPUT_MAX_BYTES,
+	PLATFORM_GIT_CONFIG,
 	runCommand,
+	SANITIZED_GIT_ENV,
 	type CommandResult,
 	type CommandRunner,
 } from "./git-command.ts";
 import { comparablePath } from "./managed-paths.ts";
 import { replaceManifestFile } from "./manifest-mutation.ts";
-import { acquireDirectoryOccupancyLock, createOwnedTempDir, type DirectoryOccupancyLock } from "./temp-hygiene.ts";
+import {
+	acquireDirectoryOccupancyLock,
+	createOwnedTempDir,
+	WORKTREE_DIR_PREFIX,
+	type DirectoryOccupancyLock,
+} from "./temp-hygiene.ts";
 
 export type IsolationMode = "shared" | "worktree";
-
-const WORKTREE_TEMP_DIR_PREFIX = "pi-subagent-worktree-";
-
-/** Git environment variables that redirect repository/index discovery or alter
- * diff formatting must not leak from parent hooks/rebases into isolation commands. */
-const SANITIZED_GIT_ENV: Readonly<Record<string, string | undefined>> = {
-	GIT_DIR: undefined,
-	GIT_WORK_TREE: undefined,
-	GIT_INDEX_FILE: undefined,
-	GIT_COMMON_DIR: undefined,
-	GIT_OBJECT_DIRECTORY: undefined,
-	GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
-	GIT_PREFIX: undefined,
-	GIT_DIFF_OPTS: undefined,
-	GIT_EXTERNAL_DIFF: undefined,
-	GIT_TERMINAL_PROMPT: "0",
-};
 
 const repositoryOperationTails = new Map<string, Promise<void>>();
 const activeWorktreeLocks = new Map<string, DirectoryOccupancyLock>();
@@ -89,8 +80,8 @@ function runInRepositoryWorktreeLock<T>(
 /** Short stable identity of one isolated worktree group (the mkdtemp suffix). */
 export function worktreeGroupId(worktree: Pick<WorktreeIsolation, "tempDir">): string {
 	const base = worktree.tempDir.split(/[\\/]/).filter(Boolean).pop() ?? worktree.tempDir;
-	return base.startsWith(WORKTREE_TEMP_DIR_PREFIX)
-		? base.slice(WORKTREE_TEMP_DIR_PREFIX.length)
+	return base.startsWith(WORKTREE_DIR_PREFIX)
+		? base.slice(WORKTREE_DIR_PREFIX.length)
 		: base;
 }
 
@@ -99,6 +90,8 @@ interface WorktreeTarget {
 	originalCwd: string;
 	/** Canonical top-level directory of the source Git worktree. */
 	originalRoot: string;
+	/** Resolved index path for the source worktree. */
+	indexPath: string;
 	/** Path from originalRoot to originalCwd (empty for the root). */
 	relativeCwd: string;
 	head: string;
@@ -168,27 +161,23 @@ export class WorktreeUnavailableError extends Error {
 	}
 }
 
-const ERROR_OUTPUT_MAX = 8_000;
-
-function outputText(result: CommandResult): string {
-	const text = (result.stderr.length > 0 ? result.stderr : result.stdout).toString("utf8").trim();
-	if (text.length <= ERROR_OUTPUT_MAX) return text;
-	return `${text.slice(0, ERROR_OUTPUT_MAX - 1)}…`;
-}
-
 function commandFailure(action: string, result: CommandResult): Error {
-	const detail = outputText(result);
+	const detail = commandOutputExcerpt(result);
 	return new Error(`${action} failed (exit ${result.code})${detail ? `: ${detail}` : "."}`);
 }
 
-function gitArgs(args: readonly string[]): readonly string[] {
-	// core.longpaths only exists in Git for Windows, and some POSIX builds
-	// reject unknown -c core keys, so the flag stays platform-gated.
-	return process.platform === "win32" ? ["-c", "core.longpaths=true", ...args] : args;
-}
-
-function gitEnv(extra?: Record<string, string>): Record<string, string | undefined> {
-	return extra ? { ...SANITIZED_GIT_ENV, ...extra } : { ...SANITIZED_GIT_ENV };
+function invokeGit(
+	runner: CommandRunner,
+	cwd: string,
+	args: readonly string[],
+	env?: Record<string, string>,
+): Promise<CommandResult> {
+	return runner("git", PLATFORM_GIT_CONFIG.length ? [...PLATFORM_GIT_CONFIG, ...args] : args, {
+		cwd,
+		env: env ? { ...SANITIZED_GIT_ENV, ...env } : { ...SANITIZED_GIT_ENV },
+		timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+		maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
+	});
 }
 
 async function runGit(
@@ -200,12 +189,7 @@ async function runGit(
 ): Promise<CommandResult> {
 	let result: CommandResult;
 	try {
-		result = await runner("git", gitArgs(args), {
-			cwd,
-			env: gitEnv(env),
-			timeoutMs: GIT_COMMAND_TIMEOUT_MS,
-			maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
-		});
+		result = await invokeGit(runner, cwd, args, env);
 	} catch (error) {
 		throw new Error(`${action} failed: ${errorMessage(error)}`);
 	}
@@ -218,6 +202,14 @@ export function isPathInside(root: string, candidate: string): boolean {
 	const rel = relative(root, candidate);
 	// Compare the first segment, not the prefix: `..cache` is a real child.
 	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/** True when `target` is equal to, inside, or an ancestor of any path in `paths`. */
+export function overlapsAnyPath(target: string, paths: Iterable<string>): boolean {
+	for (const claim of paths) {
+		if (isPathInside(target, claim) || isPathInside(claim, target)) return true;
+	}
+	return false;
 }
 
 /** Delete one isolated worktree group: Git's own removal keeps metadata
@@ -278,6 +270,7 @@ export async function removeWorktreeGroup(
 interface RepositoryLocation {
 	originalCwd: string;
 	originalRoot: string;
+	indexPath: string;
 }
 
 /** Resolve the canonical repository root without requiring a committed HEAD.
@@ -301,7 +294,7 @@ async function resolveRepositoryLocation(
 		topLevel = await runGit(
 			runner,
 			originalCwd,
-			["rev-parse", "--show-toplevel"],
+			["rev-parse", "--show-toplevel", "--git-path", "index"],
 			`Git repository discovery for ${originalCwd}`,
 		);
 	} catch (error) {
@@ -312,7 +305,9 @@ async function resolveRepositoryLocation(
 			`Worktree isolation requires cwd to be inside a Git worktree/repository: ${errorMessage(error)}`,
 		);
 	}
-	const reportedRoot = topLevel.stdout.toString("utf8").replace(/\r?\n$/u, "");
+	const lines = topLevel.stdout.toString("utf8").replace(/\r?\n$/u, "").split("\n");
+	const reportedRoot = (lines[0] ?? "").replace(/\r$/u, "");
+	const reportedIndex = (lines[1] ?? "").replace(/\r$/u, "");
 	if (!reportedRoot) {
 		throw new Error(`Git repository discovery for ${originalCwd} returned no top-level path.`);
 	}
@@ -322,7 +317,8 @@ async function resolveRepositoryLocation(
 			`Requested cwd ${originalCwd} is not inside Git worktree root ${originalRoot}.`,
 		);
 	}
-	return { originalCwd, originalRoot };
+	const indexPath = reportedIndex ? resolve(originalCwd, reportedIndex) : join(originalRoot, ".git", "index");
+	return { originalCwd, originalRoot, indexPath };
 }
 
 export async function resolveRepositoryRoot(cwd: string): Promise<string> {
@@ -334,15 +330,10 @@ async function resolveWorktreeTarget(
 	cwd: string,
 	runner: CommandRunner,
 ): Promise<WorktreeTarget> {
-	const { originalCwd, originalRoot } = await resolveRepositoryLocation(cwd, runner);
+	const { originalCwd, originalRoot, indexPath } = await resolveRepositoryLocation(cwd, runner);
 	let headResult: CommandResult;
 	try {
-		headResult = await runner("git", gitArgs(["rev-parse", "--verify", "--quiet", "HEAD"]), {
-			cwd: originalRoot,
-			env: gitEnv(),
-			timeoutMs: GIT_COMMAND_TIMEOUT_MS,
-			maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
-		});
+		headResult = await invokeGit(runner, originalRoot, ["rev-parse", "--verify", "--quiet", "HEAD"]);
 		if (headResult.code === 1 && !headResult.stdout.length && !headResult.stderr.length) {
 			throw new WorktreeUnavailableError("no committed HEAD");
 		}
@@ -356,6 +347,7 @@ async function resolveWorktreeTarget(
 	return {
 		originalCwd,
 		originalRoot,
+		indexPath,
 		relativeCwd: relative(originalRoot, originalCwd),
 		head: headResult.stdout.toString("utf8").trim(),
 	};
@@ -425,7 +417,6 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 			return this.finalization.then(() => undefined);
 		}
 		this.currentState = "finalizing";
-		releaseWorktreeLock(this.tempDir);
 		this.discardPromise = removeWorktreeGroup(
 			{ originalRoot: this.originalRoot, worktreePath: this.worktreePath, tempDir: this.tempDir },
 			this.runner,
@@ -503,12 +494,9 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		// retry removal without re-applying the patch to the caller's working tree.
 		if (this.alreadyIntegrated) {
 			try {
-				releaseWorktreeLock(this.tempDir);
-				const cleanupError = await runInRepositoryWorktreeLock(this.originalRoot, () =>
-					removeWorktreeGroupUnlocked(
-						{ originalRoot: this.originalRoot, worktreePath: this.worktreePath, tempDir: this.tempDir },
-						this.runner,
-					),
+				const cleanupError = await removeWorktreeGroup(
+					{ originalRoot: this.originalRoot, worktreePath: this.worktreePath, tempDir: this.tempDir },
+					this.runner,
 				);
 				if (cleanupError) return this.retainedResult(true, true, cleanupError);
 				return { status: "integrated", integrated: true, hadChanges: true };
@@ -527,7 +515,6 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 					integrated = await this.applyPatchThreeWay();
 					this.alreadyIntegrated = integrated;
 				}
-				releaseWorktreeLock(this.tempDir);
 				return removeWorktreeGroupUnlocked(
 					{ originalRoot: this.originalRoot, worktreePath: this.worktreePath, tempDir: this.tempDir },
 					this.runner,
@@ -631,12 +618,7 @@ class GitWorktreeIsolation implements WorktreeIsolation {
  * real dependency tree. Best effort — a worktree without the link is still
  * usable, so failure must never abort isolation. */
 async function isNodeModulesIgnored(runner: CommandRunner, cwd: string): Promise<boolean> {
-	const result = await runner("git", gitArgs(["check-ignore", "-q", "--", "node_modules"]), {
-		cwd,
-		env: gitEnv(),
-		timeoutMs: GIT_COMMAND_TIMEOUT_MS,
-		maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
-	});
+	const result = await invokeGit(runner, cwd, ["check-ignore", "-q", "--", "node_modules"]);
 	return result.code === 0;
 }
 
@@ -644,12 +626,13 @@ async function linkNodeModules(
 	runner: CommandRunner,
 	originalRoot: string,
 	worktreePath: string,
+	originIgnored?: boolean,
 ): Promise<void> {
 	const target = join(originalRoot, "node_modules");
 	const link = join(worktreePath, "node_modules");
 	if (!existsSync(target) || existsSync(link)) return;
 	try {
-		if (!await isNodeModulesIgnored(runner, originalRoot)) return;
+		if (!(originIgnored ?? await isNodeModulesIgnored(runner, originalRoot))) return;
 		symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
 		// Directory-only patterns (e.g. `node_modules/`) match real directories in
 		// originalRoot, not POSIX symlinks in the worktree; verify against the
@@ -677,17 +660,8 @@ async function createWorktreeBaseline(
 	const indexCopy = join(tempDir, "baseline-index");
 	const env = { GIT_INDEX_FILE: indexCopy };
 	try {
-		const indexPath = resolve(
-			target.originalRoot,
-			(await runGit(
-				runner,
-				target.originalRoot,
-				["rev-parse", "--git-path", "index"],
-				"Resolving caller baseline index path",
-			)).stdout.toString("utf8").trim(),
-		);
-		if (existsSync(indexPath)) {
-			await copyFile(indexPath, indexCopy);
+		if (existsSync(target.indexPath)) {
+			await copyFile(target.indexPath, indexCopy);
 		} else {
 			await runGit(
 				runner, target.originalRoot, ["read-tree", target.head],
@@ -748,10 +722,13 @@ export async function createWorktreeIsolation(
 	const tempBase = resolve(options.tempBaseDir);
 	// Ownership is how a later load tells a worktree still in use from one a
 	// crash abandoned, since neither has a durable record until it checkpoints.
-	const tempDir = await createOwnedTempDir(tempBase, WORKTREE_TEMP_DIR_PREFIX);
+	const tempDir = await createOwnedTempDir(tempBase, WORKTREE_DIR_PREFIX);
 	registerWorktreeLock(tempDir, acquireDirectoryOccupancyLock(tempDir, `.active-${process.pid}-worktree.lock`));
 	const worktreePath = join(tempDir, "worktree");
 	const patchPath = join(tempDir, "changes.patch");
+	const originNodeModulesIgnored = existsSync(join(target.originalRoot, "node_modules"))
+		? isNodeModulesIgnored(runner, target.originalRoot).catch(() => false)
+		: Promise.resolve(false);
 	try {
 		const baseline = await runInRepositoryWorktreeLock(target.originalRoot, async () => {
 			const cacheKey = `${target.originalRoot}\0${target.head}`;
@@ -769,7 +746,7 @@ export async function createWorktreeIsolation(
 		// A requested subdirectory can be untracked/empty in the source worktree;
 		// recreate the directory so the child still starts at the equivalent path.
 		await mkdir(isolatedCwd, { recursive: true });
-		await linkNodeModules(runner, target.originalRoot, worktreePath);
+		await linkNodeModules(runner, target.originalRoot, worktreePath, await originNodeModulesIgnored);
 
 		return new GitWorktreeIsolation(
 			target.originalCwd,
@@ -782,7 +759,7 @@ export async function createWorktreeIsolation(
 			runner,
 		);
 	} catch (error) {
-		releaseWorktreeLock(tempDir);
+		await originNodeModulesIgnored;
 		// Remove the worktree, then delete tempDir, then prune Git metadata in order.
 		const rollbackError = await removeWorktreeGroup(
 			{ originalRoot: target.originalRoot, worktreePath, tempDir },

@@ -12,11 +12,12 @@ import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { loadBuiltinAgents } from "./agents.ts";
-import { BUILTIN_AGENT_NAMES, DEFAULT_MAX_RESULT_LINES, loadConfig } from "../configuration/config.ts";
+import { BUILTIN_AGENT_NAMES, loadConfig } from "../configuration/config.ts";
 import { stringEnum } from "../configuration/schema.ts";
 import { formatExpandedBrief, formatUsage } from "../presentation/format.ts";
 import {
 	formatTaskSummary,
+	formatWorktreeStatus,
 	statusIcon,
 } from "../presentation/monitor.ts";
 import { duplicateDispatchRemedy, findDuplicateDispatch, formatPhaseLeaseReceipt } from "./prompt.ts";
@@ -38,14 +39,10 @@ import { isWorktreeAvailable, type IsolationMode } from "../isolation/worktree.t
 const NON_BLANK_TASK_OPTIONS = { minLength: 1, pattern: "\\S" } as const;
 
 const ISOLATION_DESCRIPTION =
-	"Usually omit: worker uses an automatic Git worktree when a committed HEAD is available; researcher is read-only and always uses the current directory. Override worktree to require isolation (worker only), or shared to write directly in the caller's checkout. Not a sandbox.";
-
-const IsolationSchema = Type.Optional(
-	stringEnum(["shared", "worktree"] as const, { description: ISOLATION_DESCRIPTION }),
-);
+	"Usually omit. Worker defaults to a Git worktree (or the checkout when there is no commit yet); researcher always reads the checkout. worktree = require isolation (worker only); shared = edit the checkout directly. Not a sandbox.";
 
 const TASK_BRIEF_DESCRIPTION =
-	"Self-contained, concise brief: lead with the outcome and verified facts (exact paths, symbols, constraints); cite files instead of pasting code. For research: question, sources, and evidence needed. For implementation: owned paths, out-of-scope boundaries, acceptance criteria, and exact checks.";
+	"Self-contained brief; the child sees nothing else. Follow the brief format in <subagents>.";
 
 const agentSchema = (description: string) => stringEnum(BUILTIN_AGENT_NAMES, { description });
 
@@ -56,7 +53,7 @@ const TaskItem = Type.Object({
 		description: TASK_BRIEF_DESCRIPTION,
 	}),
 	cwd: Type.Optional(Type.String({ description: "Working directory for this task. Relative paths resolve from the batch cwd." })),
-	isolation: IsolationSchema,
+	isolation: Type.Optional(stringEnum(["shared", "worktree"] as const, { description: "Overrides the batch isolation for this task." })),
 });
 
 const SubagentParams = Type.Object({
@@ -67,7 +64,7 @@ const SubagentParams = Type.Object({
 	tasks: Type.Optional(Type.Array(TaskItem, {
 		minItems: 1,
 		maxItems: MAX_CONCURRENT_SUBAGENTS,
-		description: `Only for genuinely independent phases (up to ${MAX_CONCURRENT_SUBAGENTS} active runs total), such as separate read-only research or workers with strictly disjoint owned files. For a single change or related edits, use top-level { agent, task } instead. Omit top-level agent and task when using tasks.`,
+		description: `Up to ${MAX_CONCURRENT_SUBAGENTS} independent runs: separate research questions, or workers with disjoint files. Related edits belong in one top-level { agent, task } run.`,
 	})),
 	cwd: Type.Optional(Type.String({ description: "Working directory for a single run or base directory for a batch. Relative to the parent session cwd." })),
 	isolation: Type.Optional(stringEnum(["shared", "worktree"] as const, {
@@ -182,7 +179,8 @@ async function mergeOverlappingWorkers(tasks: PreparedDispatchTask[]): Promise<M
 		if (comparablePath(a.cwd) !== comparablePath(b.cwd)) continue;
 		// Explicit worktree requests never merge with shared or auto runs: keep their exact semantics.
 		if (a.isolation === "worktree" || b.isolation === "worktree") continue;
-		if (await runsInWorktree(a) && await runsInWorktree(b)) continue;
+		const [aInWorktree, bInWorktree] = await Promise.all([runsInWorktree(a), runsInWorktree(b)]);
+		if (aInWorktree && bInWorktree) continue;
 		const rootA = find(left);
 		const rootB = find(right);
 		if (rootA !== rootB) parent.set(Math.max(rootA, rootB), Math.min(rootA, rootB));
@@ -228,7 +226,7 @@ function formatResultRow(result: SingleResult, theme: Theme, awaited = false): s
 	const icon = statusIcon(pending ? (awaited ? "parked" : "queued") : failed ? "failed" : "done", theme);
 	const identity = result.runId === undefined ? result.agent : `#${result.runId} ${result.agent}`;
 	const error = getResultError(result);
-	const isolation = result.isolation === "worktree" ? `worktree ${result.integrationStatus ?? "pending"}` : undefined;
+	const isolation = result.isolation === "worktree" ? formatWorktreeStatus(result.integrationStatus, result.integrationApplied) : undefined;
 	const meta = [result.model, result.thinking && `thinking ${result.thinking}`, isolation, formatUsage(result.usage)].filter(Boolean);
 	const summary = `${icon} ${theme.fg("accent", identity)} · ${status}`;
 	return error ? `${summary} · ${theme.fg("error", formatTaskSummary(error, 120, false))}`
@@ -250,14 +248,11 @@ export function registerSubagentTool(
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
-		description: `Dispatch one bounded phase with { agent, task } by default; use { tasks } (up to ${MAX_CONCURRENT_SUBAGENTS} active slots total) only for genuinely independent phases with disjoint write scopes. Researcher retrieves evidence (read-only); worker implements and verifies in an automatic isolated Git worktree (integrated serially on completion; override with isolation: "shared" or "worktree"). Keep related edits in one worker brief, never duplicate leased work in main or re-delegate finished work, and reuse results from owned phases. Background runs deliver automatically after integration; end your turn if no disjoint work remains. Main reviews the evidence and owns acceptance.`,
+		description: `Start researcher (read-only lookups) or worker (edits, tests, checks) runs in the background on their own models. Pass { agent, task } for one run (the default) or { tasks } for up to ${MAX_CONCURRENT_SUBAGENTS} independent runs. Workers edit a temporary Git worktree; the diff is applied to your checkout when the run ends. Unless wait is true, the call returns a receipt and each result arrives later as a message.`,
 		promptSnippet: "Delegate multi-step research (researcher) and bounded implementation/tests (worker, auto Git worktree) to background subagents on their own models",
 		promptGuidelines: [
-			`Prefer subagent over doing multi-file exploration, bounded implementation, test/doc writing, or check-fixing in main; default to a single subagent({ agent, task }) run, and use subagent({ tasks }) (up to ${MAX_CONCURRENT_SUBAGENTS}) only for genuinely independent phases with non-overlapping write scopes.`,
-			"Do not overuse subagent: handle direct answers, reading 1–2 known files, or a trivial 1–2 edit tweak in main, and keep related edits/tests in one cohesive worker brief instead of splitting them across parallel workers.",
-			"Workers run automatically in isolated Git worktrees (when HEAD exists) and integrate their diffs serially on completion; pass isolation: \"shared\" to edit the checkout directly or \"worktree\" to require isolation.",
-			"Never duplicate work across main and subagents: once a phase is dispatched, leave its files, reads, edits, and checks to the owner (end your turn without tool calls if no disjoint work remains); do not re-delegate work main already completed, and reuse child evidence and passing checks.",
-			"Call subagent, subagent_status, subagent_message, and subagent_stop directly as top-level tools — they are model-only and do not exist on tools.* inside codemode.",
+			"Prefer subagent over doing multi-file exploration, bounded implementation, test/doc writing, or check-fixing in main; default to a single subagent({ agent, task }) run.",
+			"Do not overuse subagent: handle direct answers, reading 1–2 known files, or a 1–2 edit tweak in main.",
 		],
 		// Admission and lease reservation finish synchronously before child startup.
 		// Awaited runs must not block unrelated dispatch calls.
@@ -292,8 +287,7 @@ export function registerSubagentTool(
 				// Run ids are allocated below; restore raises the allocator above every
 				// id a durable record still owns, so a dispatch racing it could hand a
 				// fresh run the id of a parked thread and overwrite its record.
-				await runtime.durableRestore;
-				const config = await loadConfig(runtime.configPath);
+				const [, config] = await Promise.all([runtime.durableRestore, loadConfig(runtime.configPath)]);
 				if (signal?.aborted) throw new Error("Subagent dispatch cancelled before any run started.");
 				let launch: MergedDispatch = { tasks: prepared, notes: [] };
 				if (mode === "parallel") {
@@ -327,12 +321,12 @@ export function registerSubagentTool(
 				if (ids.length === 0) {
 					throw new Error(mode === "single" ? getResultOutput(results[0]!) : `No subagents started.\n${failures.join("\n")}`);
 				}
-				const failureNotes = failures.length ? `\n\nLaunch failures:\n${failures.join("\n")}` : "";
+				const failureNotes = failures.length ? `\n\nLaunch failures (retry only these):\n${failures.join("\n")}` : "";
 				const mergeNotes = launch.notes.length ? `${wait ? "\n\n" : "\n"}${launch.notes.join("\n")}` : "";
 				const details = makeDetails(mode)(results);
 				if (!wait) return { content: [{ type: "text", text: formatPhaseLeaseReceipt(ids, runtime.threads) + mergeNotes + failureNotes }], details };
 
-				const blocks = await awaitRunResultsAndFinalize(runtime, ids, signal, DEFAULT_MAX_RESULT_LINES, ctx.cwd, ctx, onUpdate
+				const blocks = await awaitRunResultsAndFinalize(runtime, ids, signal, ctx.cwd, ctx, onUpdate
 					? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined);
 				const settled = results.map((result) => result.runId === undefined ? result : runtime.settledRuns.get(result.runId) ?? result);
 				return {

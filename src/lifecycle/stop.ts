@@ -11,10 +11,16 @@ import { clearThreadLease } from "./lease-guard.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
 import { isActiveThread, quiesced } from "./thread-shared.ts";
 
-const PENDING_STOP_RECOVERY_ERROR = "subagent_stop timed out waiting for worktree integration; it continues in the background";
+const PENDING_STOP_RECOVERY_ERROR = "integration had not finished when the run was stopped";
+
+export function parseExactRunId(raw: string | undefined): number | undefined {
+	const cleaned = raw?.trim().replace(/^#/u, "").trim() ?? "";
+	if (!/^[1-9]\d*$/u.test(cleaned)) return undefined;
+	const parsed = Number(cleaned);
+	return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
 
 export async function stopThreads(runtime: SubagentRuntime, targets: readonly number[], reason?: string) {
-	const completionResults: SingleResult[] = [];
 	const claimed: Array<{
 		runId: number;
 		thread: SubagentThread;
@@ -81,10 +87,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		return { stopping, childFinished, ready, captureElapsed };
 	});
 
-	const stopped: string[] = [];
-	const retainedIntegration: string[] = [];
-	const pendingIntegration: string[] = [];
-	for (const [claimIndex, claim] of claimed.entries()) {
+	const outcomes = await Promise.all(claimed.map(async (claim, claimIndex) => {
 		const {
 			runId,
 			thread,
@@ -116,6 +119,8 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		let stoppedResult: SingleResult | undefined;
 		let finalizationCompletion: Promise<WorktreeFinalization | undefined> = Promise.resolve(undefined);
 		let wrotePendingRecovery = false;
+		let retainedId: string | undefined;
+		let pendingId: string | undefined;
 		if (
 			wasQueued ||
 			previousState === "parked" ||
@@ -179,10 +184,10 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 						}, thread.durableId!, Date.now(), worktree.originalRoot),
 					]).catch(() => undefined);
 					wrotePendingRecovery = true;
-					pendingIntegration.push(`#${runId}`);
+					pendingId = `#${runId}`;
 				}
 			} else if (finalization.status === "retained") {
-				retainedIntegration.push(`#${runId}`);
+				retainedId = `#${runId}`;
 			}
 			runtime.registerRunResult(runId, stoppedResult);
 			thread.lastResult = stoppedResult;
@@ -191,7 +196,6 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		// status and completion, but it must no longer occupy the active widget.
 		clearThreadLease(runtime, runId);
 		monitor.removeRun(runId);
-		if (stoppedResult) completionResults.push(stoppedResult);
 		if (ready) runtime.retireThreadSession(thread);
 		// The destructive retire removes the durable record with the session;
 		// an id never resurrects after subagent_stop.
@@ -216,7 +220,20 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 			}
 			releaseQuiescence();
 		});
-		stopped.push(`#${runId} ${thread.agentName}${wasQueued ? " (queued)" : wasSettling ? " (already finished; result kept)" : wasActive ? "" : ` (${previousState})`}`);
+		const stoppedLabel = `#${runId} ${thread.agentName}${wasQueued ? " (queued)" : wasSettling ? " (already finished; result kept)" : wasActive ? "" : ` (${previousState})`}`;
+		return { runId, stoppedLabel, retainedId, pendingId, stoppedResult };
+	}));
+	const stopped: string[] = [];
+	const stoppedIds: number[] = [];
+	const retainedIntegration: string[] = [];
+	const pendingIntegration: string[] = [];
+	const completionResults: SingleResult[] = [];
+	for (const outcome of outcomes) {
+		stopped.push(outcome.stoppedLabel);
+		stoppedIds.push(outcome.runId);
+		if (outcome.retainedId) retainedIntegration.push(outcome.retainedId);
+		if (outcome.pendingId) pendingIntegration.push(outcome.pendingId);
+		if (outcome.stoppedResult) completionResults.push(outcome.stoppedResult);
 	}
-	return { stopped, retainedIntegration, pendingIntegration, completionResults };
+	return { stopped, stoppedIds, retainedIntegration, pendingIntegration, completionResults };
 }

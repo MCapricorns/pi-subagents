@@ -6,7 +6,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "../delegation/agents.ts";
 import { BUILTIN_AGENT_NAMES, type AgentName, type SubagentsConfig, type ThinkingLevel } from "../configuration/config.ts";
 import { removeThreadRecord, threadRecordFromThread, upsertThreadRecord } from "./durable.ts";
-import { resolveRoleModel } from "../configuration/models.ts";
+import { resolveRoleModel, unavailableModelHint } from "../configuration/models.ts";
 import { monitor } from "../presentation/monitor.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
@@ -24,11 +24,18 @@ export function isActiveThread(
 		|| thread.state === "interrupting";
 }
 
+/** True while a thread is active or holding an interrupted checkpoint. */
+export function isActiveOrParkedThread(
+	thread: Pick<SubagentThread, "state" | "lifecycleOperation">,
+): boolean {
+	return isActiveThread(thread) || thread.state === "parked";
+}
+
 /** User- and model-facing lifecycle state shared by status and message controls. */
 export function statusDisplayState(
 	thread: Pick<SubagentThread, "state" | "lifecycleOperation" | "retired">,
 ): string {
-	if (thread.lifecycleOperation === "stop") return "interrupting";
+	if (thread.lifecycleOperation === "stop" || thread.state === "interrupting") return "stopping";
 	if (thread.retired) return "stopped";
 	if (thread.lifecycleOperation === "settle") return "settling";
 	return thread.state === "parked" ? "interrupted" : thread.state;
@@ -173,16 +180,19 @@ export function resolveDispatchModelRoute(
 	return {
 		agent: { ...agent, model: resolved.ref },
 		thinkingLevel: resolved.thinkingLevel,
-		...(resolved.unavailableSelectedRef ? { error: `${agent.name} model ${resolved.unavailableSelectedRef} is unavailable in this session. Dispatch paused; restore availability or choose another model with /subagents-setup. No main-model ${agent.name} was started.` } : {}),
+		...(resolved.unavailableSelectedRef
+			? {
+				error: `${agent.name} model ${resolved.unavailableSelectedRef} is unavailable in this session. Dispatch paused; ${unavailableModelHint(resolved.unavailableSelectedRef, ctx)} No main-model ${agent.name} was started.`,
+			}
+			: {}),
 	};
 }
 
 /** Format a completion block using the project's results root and track any
- * overflow artifact on the runtime so session shutdown can reclaim it. */
+ * result artifact on the runtime so the active session protects it until shutdown. */
 export function formatRuntimeCompletionBlock(
-	runtime: Pick<SubagentRuntime, "configPath" | "retainResultFile">,
+	runtime: Pick<SubagentRuntime, "configPath" | "retainResultFile" | "resultFiles">,
 	result: SingleResult,
-	maxResultLines: number,
 	fallbackCwd: string,
 ): string {
 	const resultCwd = result.projectCwd ?? fallbackCwd;
@@ -193,8 +203,9 @@ export function formatRuntimeCompletionBlock(
 	} catch {
 		// Fall back to bounded inline truncation if the temp root is untrusted.
 	}
-	return formatCompletionBlock(result, maxResultLines, {
+	return formatCompletionBlock(result, {
 		resultRoot,
 		onArtifact: runtime.retainResultFile,
+		keepResultFile: (path) => runtime.resultFiles.has(path),
 	});
 }

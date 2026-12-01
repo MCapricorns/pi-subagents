@@ -75,7 +75,11 @@ describe("parent cancellation", () => {
 				assert.equal(h.thread.state, "stopped");
 				assert.equal(h.finalized(), true);
 				assert.equal(h.sent.length, event === "agent_settled" ? 1 : 0);
-				assert.deepEqual(h.notices, [], "branch navigation leaves no cancellation notice");
+				if (event === "session_before_tree") {
+					assert.deepEqual(h.notices, [`Switching branches stopped 1 subagent run (#${h.thread.id}); its result was discarded.`]);
+				} else {
+					assert.deepEqual(h.notices, []);
+				}
 				assert.deepEqual(h.entries, []);
 				if (event === "agent_settled") {
 					assert.equal(h.sent[0]!.message.customType, "subagent-cancelled");
@@ -117,8 +121,8 @@ describe("parent cancellation", () => {
 			await stopping;
 			assert.equal(h.entries[0]?.type, CANCELLATION_STATS_ENTRY);
 			const summary = h.entries[0]!.stats.join("\n");
-			assert.match(summary, /^Stopped 2 subagent runs\n#\d+ worker · 4s · test\/worker · 1 turn ↑120 ↓25 \$0\.0040/u);
-			assert.match(summary, /#\d+ researcher · 4s$/u);
+			assert.match(summary, /^Stopped 2 subagent runs\n#\d+ worker · Apply change · 4s · test\/worker · 1 turn ↑120 ↓25 \$0\.0040/u);
+			assert.match(summary, /#\d+ researcher · Check current behavior · 4s$/u);
 			assert.equal(h.thread.elapsedMs, 4_000);
 			assert.equal(other.elapsedMs, 4_000, "a sibling's integration time is excluded from child elapsed time");
 			assert.deepEqual(h.runtime.settledRuns.get(h.thread.id)?.usage, usage);

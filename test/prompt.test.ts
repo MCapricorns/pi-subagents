@@ -51,24 +51,23 @@ describe("renderSections", () => {
 		assert.match(directive, /Dispatch by default for substantive legwork/u);
 		assert.match(directive, /Use `researcher` before planning on unfamiliar code instead of reading many files in main; dispatch `worker` once paths and acceptance criteria are clear/u);
 		assert.match(directive, /Typical researcher work:.*Typical worker work:/su);
-		assert.match(directive, /Avoid overuse — stay in main for direct answers, reading 1–2 known files, quick 1–2 edit tweaks/u);
-		assert.match(directive, /Don't split tightly coupled edits across workers or dispatch when writing the brief costs more than doing the step directly/u);
+		assert.match(directive, /Avoid overuse — stay in main for direct answers, reading 1–2 known files, quick 1–2 edit tweaks, design choices the user must make/u);
+		assert.match(directive, /Don't split tightly coupled edits across workers, and don't dispatch when writing the brief costs more than doing the step/u);
 		assert.match(directive, /Questions and review-only requests authorize research, not edits/u);
 		assert.match(directive, /Main owns the plan, review, final checks, and the answer/u);
-		assert.match(directive, /Treat worker "done" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence/u);
+		assert.match(directive, /Read each run's result file; treat worker "done" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence/u);
 		assert.match(directive, /Never sleep or poll; call delegation tools directly, outside `codemode`/u);
 		assert.match(directive, /Default to one `subagent\(\{ agent, task \}\)` run; use `subagent\(\{ tasks \}\)` \(5 max\) only for genuinely independent phases/u);
-		assert.match(directive, /disjoint files.*leave leased work to its owner — never duplicate in main or re-delegate finished work/u);
-		assert.match(directive, /Workers auto-run in isolated Git worktrees \(when HEAD exists\) and integrate diffs serially/u);
-		assert.match(directive, /Reuse child findings and passing checks/u);
+		assert.match(directive, /disjoint files.*keep related edits with their tests in one worker/u);
+		assert.match(directive, /Workers edit separate Git worktrees/u);
+		assert.match(directive, /Reuse child findings and passing checks.*never redo or re-delegate finished work/u);
 		assert.match(directive, /Children see none of this conversation and may run on smaller models/u);
-		assert.match(directive, /Research: question, sources, evidence\. Implementation: `Owned paths:`, out-of-scope boundaries/u);
-		assert.match(directive, /Omit `wait` in TUI\/RPC.*Use `wait: true` only when needed now with no disjoint work/u);
+		assert.match(directive, /Research: question, sources, evidence, and what the answer will decide\. Implementation: `Owned paths:`/u);
+		assert.match(directive, /Use `wait: true` only when the next step needs the result/u);
 		assert.match(directive, /Prefer `subagent_message` to steer a running child or send fixes to a completed run/u);
-		assert.match(directive, /Address only failed launches in a partial batch/u);
-		assert.match(directive, /Before an authorized push, delegate a read-only diff audit.*Remove confirmed dead code and run project checks before committing and pushing/u);
+		assert.doesNotMatch(directive, /Before an authorized push/u);
 		assert.doesNotMatch(directive, /workflow/iu);
-		assert.doesNotMatch(directive, /Active phase leases:/u);
+		assert.doesNotMatch(directive, /Running subagents:|Active phase leases:/u);
 
 		const workerOnly = renderSections([agent("worker")]);
 		assert.match(workerOnly, /- worker: worker description/u);
@@ -89,7 +88,7 @@ describe("renderSections", () => {
 		installDelegationSections(sections, loadBuiltinAgents(), [lease({ id: 3 })]);
 		const stable = sections[DELEGATION_SECTION];
 		assert.match(stable ?? "", /- researcher: /u);
-		assert.doesNotMatch(stable ?? "", /Active phase leases/u);
+		assert.doesNotMatch(stable ?? "", /Running subagents|Active phase leases/u);
 		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /#3 researcher \(running\)/u);
 		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /4\/5 free/u);
 
@@ -126,7 +125,7 @@ describe("renderSections", () => {
 		assert.match(directive, /3 more active leases omitted/u);
 		assert.doesNotMatch(directive, /#8 |#13 |#19 /u);
 		assert.doesNotMatch(directive, /#1 /u);
-		assert.match(directive, /Recent settled phases[\s\S]*#2 [\s\S]*#3 [\s\S]*#4 [\s\S]*#12 researcher \(completed\)[\s\S]*#16 researcher \(failed\)/u);
+		assert.match(directive, /Finished recently[\s\S]*#2 [\s\S]*#3 [\s\S]*#4 [\s\S]*#12 researcher \(completed\)[\s\S]*#16 researcher \(failed\)/u);
 	});
 
 	it("counts other calls' occupied slots while listing only the newly accepted run", () => {
@@ -141,8 +140,8 @@ describe("renderSections", () => {
 		assert.match(single, /#21 worker \(running\): Implement duplicate rejection/u);
 		assert.match(single, /Dispatch slots: 3\/5 free/u);
 		assert.doesNotMatch(single, /#18|#19|#20/u);
-		assert.match(single, /Continue only disjoint work; do not read, edit, or check what these runs own/u);
-		assert.match(single, /end your turn now without tool calls or polling/u);
+		assert.match(single, /Do only work that touches none of these runs' files/u);
+		assert.match(single, /end your turn now with no tool calls and no polling/u);
 		assert.doesNotMatch(single, /never blocks|dispatch more|keep working/u);
 	});
 

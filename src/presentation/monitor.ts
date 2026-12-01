@@ -26,10 +26,25 @@ export function isRunActiveStatus(status: RunStatus): boolean {
 	return status === "queued" || status === "running" || status === "interrupting";
 }
 
-/** Durable integration projection of a worktree-isolated run: pending before
- * settlement, finalizing while the patch is applied/cleaned up, then the
- * terminal WorktreeFinalizationStatus. */
 type RunIntegrationStatus = "pending" | "finalizing" | WorktreeFinalizationStatus;
+
+/** Unified user- and model-facing description of worktree integration state. */
+export function formatWorktreeStatus(status: RunIntegrationStatus | undefined, applied = false): string {
+	switch (status) {
+		case "finalizing":
+			return "applying changes";
+		case "integrated":
+			return "changes applied";
+		case "no_changes":
+			return "no changes";
+		case "retained":
+			return applied
+				? "changes applied · cleanup failed · kept for recovery"
+				: "apply failed · kept for recovery";
+		default:
+			return "worktree";
+	}
+}
 
 export interface RunView {
 	id: number;
@@ -85,6 +100,14 @@ const KEY_FRAGMENT_STOPWORDS = new Set([
 	"pre-commit",
 ]);
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function graphemes(text: string): string[] {
+	return [...graphemeSegmenter.segment(text)].map((segment) => segment.segment);
+}
+
+function oneLine(text: string): string {
+	return stripVTControlCharacters(text).replace(/\s+/g, " ").trim();
+}
 
 interface KeyFragment {
 	text: string;
@@ -167,14 +190,14 @@ function tailGraphemes(segments: string[], maxWidth: number): string {
  */
 export function formatTaskSummary(task: string, maxWidth: number, keysOnly = true): string {
 	if (maxWidth <= 0) return "";
-	const oneLine = stripVTControlCharacters(task).replace(/\s+/g, " ").trim();
-	if (visibleWidth(oneLine) <= maxWidth) return oneLine;
+	const normalized = oneLine(task);
+	if (visibleWidth(normalized) <= maxWidth) return normalized;
 
-	const segments = [...graphemeSegmenter.segment(oneLine)].map((s) => s.segment);
+	const segments = graphemes(normalized);
 	const ellipsisWidth = visibleWidth(TASK_SUMMARY_ELLIPSIS);
 
 	if (keysOnly) {
-		const fragments = extractKeyFragments(oneLine);
+		const fragments = extractKeyFragments(normalized);
 		if (fragments.length > 0) {
 			const keyMax = maxWidth - 1;
 			let keys = "";
@@ -186,8 +209,7 @@ export function formatTaskSummary(task: string, maxWidth: number, keysOnly = tru
 					if (!keys) {
 						// A single over-long fragment keeps its tail
 						// (extension/symbol) and is prefixed with the ellipsis.
-						const fragmentSegments = [...graphemeSegmenter.segment(piece)].map((s) => s.segment);
-						keys = `${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(fragmentSegments, keyMax - ellipsisWidth)}`;
+						keys = `${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(graphemes(piece), keyMax - ellipsisWidth)}`;
 					}
 					break;
 				}
@@ -222,17 +244,16 @@ const RUN_LABEL_MAX = 32;
  * head slice of its prose. Grapheme-safe.
  */
 export function runLabel(task: string): string {
-	const oneLine = stripVTControlCharacters(task).replace(/\s+/g, " ").trim();
-	const fragments = extractKeyFragments(oneLine);
+	const normalized = oneLine(task);
+	const fragments = extractKeyFragments(normalized);
 	const fragment = fragments.find((candidate) => /[\\/]|\.[A-Za-z0-9]{1,5}$/.test(candidate)) ?? fragments[0];
-	const src = fragment ?? oneLine;
+	const src = fragment ?? normalized;
 	if (visibleWidth(src) <= RUN_LABEL_MAX) return src;
-	const chars = [...graphemeSegmenter.segment(src)].map((s) => s.segment);
 	// A path/symbol fragment keeps its tail (filename/symbol is recognisable);
 	// a prose fallback keeps its head.
 	return fragment
-		? `${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(chars, RUN_LABEL_MAX - 1)}`
-		: `${takeGraphemes(chars, RUN_LABEL_MAX - 1)}${TASK_SUMMARY_ELLIPSIS}`;
+		? shrinkRunLabel(src, RUN_LABEL_MAX)
+		: `${takeGraphemes(graphemes(src), RUN_LABEL_MAX - 1)}${TASK_SUMMARY_ELLIPSIS}`;
 }
 
 /** Narrow an already-extracted run label to a smaller budget, keeping its
@@ -242,8 +263,7 @@ export function runLabel(task: string): string {
 export function shrinkRunLabel(text: string, maxWidth: number): string {
 	if (maxWidth <= 0) return "";
 	if (visibleWidth(text) <= maxWidth) return text;
-	const chars = [...graphemeSegmenter.segment(text)].map((s) => s.segment);
-	return `${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(chars, maxWidth - 1)}`;
+	return `${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(graphemes(text), maxWidth - 1)}`;
 }
 
 function formatTokens(count: number): string {
@@ -619,10 +639,10 @@ export class MonitorStore {
 
 	summarize(run: RunView): string {
 		const usage = formatUsageCompact(run.usage);
-		const parts = [run.agent];
+		const parts = [run.agent, run.label].filter((part): part is string => Boolean(part));
 		if (run.model) parts.push(run.model);
 		if (run.thinking) parts.push(`thinking ${run.thinking}`);
-		if (run.isolation === "worktree") parts.push(`worktree ${run.integrationStatus ?? "active"}`);
+		if (run.isolation === "worktree") parts.push(formatWorktreeStatus(run.integrationStatus));
 		if (usage) parts.push(usage);
 		const elapsed = formatElapsed(run);
 		if (elapsed) parts.push(elapsed);
@@ -678,7 +698,8 @@ export function statusIcon(status: RunStatus, theme: Theme): string {
 /** The widget and the waiting tool card show the same lifecycle transition. */
 export function statusLabel(run: RunView): string {
 	if (run.integrationStatus === "finalizing" && (run.status === "running" || run.status === "queued")) return "applying";
-	if (run.status === "queued") return "starting";
+	if (run.status === "queued") return run.activity?.startsWith("waiting for ") ? "queued" : "starting";
+	if (run.status === "interrupting") return "stopping";
 	if (run.status === "parked") return "interrupted";
 	return run.status;
 }

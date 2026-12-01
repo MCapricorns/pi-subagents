@@ -9,7 +9,7 @@ import type { SubagentRuntime } from "./runtime.ts";
 import { formatRuntimeCompletionBlock } from "./thread-shared.ts";
 
 export const WaitSchema = Type.Optional(Type.Boolean({
-	description: "Wait for results in this turn when they are needed for the next step. Defaults to false in TUI/RPC and true in print/JSON. Background results arrive after integration. Cancelling the parent stops unfinished runs.",
+	description: "Wait for results in this turn when they are needed for the next step. Defaults to false in interactive sessions and true in print/JSON. Background results arrive after integration. Cancelling the parent stops unfinished runs.",
 }));
 
 /** In-turn wait for a new run or completed-run follow-up. Registration resolves it without a model-chosen
@@ -18,7 +18,6 @@ async function awaitRunResults(
 	runtime: SubagentRuntime,
 	runIds: number[],
 	signal: AbortSignal | undefined,
-	maxResultLines: number,
 	fallbackCwd: string,
 	onProgress?: (text: string) => void,
 ): Promise<string> {
@@ -112,7 +111,7 @@ async function awaitRunResults(
 		const outcomes = await Promise.all(runIds.map(waitForRun));
 		return outcomes.map((outcome) =>
 			outcome.result
-				? formatRuntimeCompletionBlock(runtime, outcome.result, maxResultLines, fallbackCwd)
+				? formatRuntimeCompletionBlock(runtime, outcome.result, fallbackCwd)
 				: (outcome.note ?? "(no outcome)"),
 		).join("\n\n");
 	} finally {
@@ -125,12 +124,11 @@ export async function awaitRunResultsAndFinalize(
 	runtime: SubagentRuntime,
 	runIds: number[],
 	signal: AbortSignal | undefined,
-	maxResultLines: number,
 	fallbackCwd: string,
 	ctx: Pick<ExtensionContext, "mode" | "ui">,
 	onProgress?: (text: string) => void,
 ): Promise<string> {
-	const blocks = await awaitRunResults(runtime, runIds, signal, maxResultLines, fallbackCwd, onProgress);
+	const blocks = await awaitRunResults(runtime, runIds, signal, fallbackCwd, onProgress);
 	if (signal?.aborted) await cancelActiveWork(runtime, "Parent run was cancelled.", { context: ctx });
 	else runtime.completeAwaitDelivery(runIds);
 	return blocks;

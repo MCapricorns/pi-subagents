@@ -38,7 +38,8 @@ describe("session-start recovery announcements", () => {
 			assert.ok(notices.some((message) => /recovery inspection failed.*continuing startup/iu.test(message)));
 			assert.ok(notices.some((message) => /restored 1 interrupted run/u.test(message)));
 			assert.equal((await loadConfig(configPath)).worker.model, "fixture/missing");
-			assert.ok(notices.some((message) => /setting is preserved and dispatch is paused/u.test(message)));
+			assert.ok(notices.some((message) => /preserved.*dispatch is paused/iu.test(message)));
+			assert.ok(notices.some((message) => /Ask main to check them and finish the work/u.test(message)));
 			assert.equal(await readFile(path, "utf8"), "{unfinished", "startup must preserve the unreadable manifest");
 		} finally { await runtime.shutdown(); await rm(getSubagentsRoot(configPath), { recursive: true, force: true }); await rm(root, { recursive: true, force: true }); }
 	});
@@ -66,7 +67,7 @@ describe("session-start recovery announcements", () => {
 			} as unknown as ExtensionContext);
 			assert.deepEqual((await loadConfig(configPath)).worker.model, "test/outside");
 			assert.equal(notices.length, 1);
-			assert.match(notices[0]!, /worker model test\/outside is unavailable.*setting is preserved and dispatch is paused/u);
+			assert.match(notices[0]!, /worker model test\/outside is unavailable.*preserved and dispatch is paused.*\/scoped-models/u);
 		} finally { await runtime.shutdown(); await rm(getSubagentsRoot(configPath), { recursive: true, force: true }); await rm(root, { recursive: true, force: true }); }
 	});
 

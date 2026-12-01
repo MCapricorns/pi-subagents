@@ -28,6 +28,34 @@ export type CommandRunner = (
 export const GIT_COMMAND_TIMEOUT_MS = 120_000;
 const GIT_COMMAND_KILL_GRACE_MS = 2_000;
 export const GIT_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
+const GIT_ERROR_OUTPUT_MAX_CHARS = 8_000;
+
+/** Git environment variables that redirect repository/index discovery or alter
+ * diff formatting must not leak from parent hooks/rebases into child git runs. */
+export const SANITIZED_GIT_ENV: Readonly<Record<string, string | undefined>> = {
+	GIT_DIR: undefined,
+	GIT_WORK_TREE: undefined,
+	GIT_INDEX_FILE: undefined,
+	GIT_COMMON_DIR: undefined,
+	GIT_OBJECT_DIRECTORY: undefined,
+	GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+	GIT_PREFIX: undefined,
+	GIT_DIFF_OPTS: undefined,
+	GIT_EXTERNAL_DIFF: undefined,
+	GIT_TERMINAL_PROMPT: "0",
+};
+
+/** core.longpaths only exists in Git for Windows, and some POSIX builds
+ * reject unknown -c core keys, so the flag stays platform-gated. */
+export const PLATFORM_GIT_CONFIG: readonly string[] =
+	process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
+
+/** Extract bounded stderr/stdout excerpt for Git error reporting. */
+export function commandOutputExcerpt(result: CommandResult, maxChars = GIT_ERROR_OUTPUT_MAX_CHARS): string {
+	const text = (result.stderr.length > 0 ? result.stderr : result.stdout).toString("utf8").trim();
+	if (text.length <= maxChars) return text;
+	return `${text.slice(0, maxChars - 1)}…`;
+}
 
 function resolveCommandEnv(overrides: Record<string, string | undefined> | undefined): NodeJS.ProcessEnv | undefined {
 	if (!overrides) return undefined;

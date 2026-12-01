@@ -94,10 +94,19 @@ describe("widget layout priorities", () => {
 		const runs = [{ ...run(1, "interrupting"), ...applying }, { ...run(2, "failed"), ...applying }];
 		for (const width of [42, 100]) {
 			const lines = formatSubagentWidgetLines(runs, plainTheme, width, 10_000);
-			assert.match(lines[0]!, /1 failed.*1 interrupting/u);
+			assert.match(lines[0]!, /1 failed.*1 stopping/u);
 			assert.match(lines[1]!, /#2 worker.*failed/u);
-			assert.match(lines.join("\n"), /#1 worker.*interrupting/u);
+			assert.match(lines.join("\n"), /#1 worker.*stopping/u);
 		}
+		const queuedRun = { ...run(4, "queued"), activity: "waiting for a free slot (5 running)" };
+		const queuedLines = formatSubagentWidgetLines([queuedRun], plainTheme, 80, 10_000);
+		assert.match(queuedLines[0]!, /1 queued/u);
+		assert.match(queuedLines[1]!, /queued/u);
+		const retainedRun = { ...run(5, "failed"), isolation: "worktree" as const, integrationStatus: "retained" as const };
+		const retainedLines = formatSubagentWidgetLines([retainedRun], plainTheme, 100, 10_000);
+		assert.match(retainedLines.join("\n"), /apply failed/u);
+		const fiveFailed = Array.from({ length: 5 }, (_, i) => run(i + 1, "failed"));
+		assert.match(formatSubagentWidgetLines(fiveFailed, plainTheme, 100, 10_000).at(-1)!, /\+1 task$/u);
 	});
 
 	it("fits ANSI-styled CJK identities and causes at every width without dropping the line bound", () => {

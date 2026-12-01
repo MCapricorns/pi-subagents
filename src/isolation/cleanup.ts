@@ -8,7 +8,8 @@
  * without touching live work or parked recovery records.
  */
 
-import { type Dirent, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
+import { lstatSync, rmSync, statSync } from "node:fs";
+import { lstat, opendir, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, removeSessionArtifact, resolveSessionArtifactPath, sweepProjectResultArtifacts } from "../execution/spawn.ts";
 import {
@@ -17,10 +18,12 @@ import {
 	pruneStaleProjectRoots,
 	pruneThreadRecords,
 	readReferencedDurablePaths,
+	type RepoRootCache,
 	type ThreadRecord,
 } from "../lifecycle/durable.ts";
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
-import { isFlatSessionsContainer, samePath } from "./managed-paths.ts";
+import { isActiveOrParkedThread } from "../lifecycle/thread-shared.ts";
+import { samePath } from "./managed-paths.ts";
 import {
 	pruneRecoveryRecords,
 	readRecoveryRecords,
@@ -29,28 +32,28 @@ import {
 } from "./recovery.ts";
 import {
 	hasForeignLiveActiveLock,
+	isMissingPathError,
 	isTempOwnerAlive,
 	listProjectDirs,
 	probeTrustedStorageRoot,
 	pruneEmptyProjectDirs,
+	readPlainDirEntries,
 	readTempOwnerMarker,
+	SESSION_DIR_PREFIX,
 	sweepProjectDurableDirs,
 	sweepProjectTempDirs,
+	WORKTREE_DIR_PREFIX,
 } from "./temp-hygiene.ts";
-import { isPathInside } from "./worktree.ts";
+import { isPathInside, overlapsAnyPath } from "./worktree.ts";
 
-/** Bytes a directory tree occupies, without following symlinks. */
+/** Bytes a directory tree occupies synchronously (used by dry-run and explicit /subagents-cleanup). */
 function directoryBytes(path: string): number {
 	let total = 0;
 	const stack = [path];
 	while (stack.length > 0) {
 		const current = stack.pop()!;
-		let entries: Dirent[];
-		try {
-			entries = readdirSync(current, { withFileTypes: true });
-		} catch {
-			continue;
-		}
+		const entries = readPlainDirEntries(current);
+		if (!entries) continue;
 		for (const entry of entries) {
 			if (entry.isSymbolicLink()) continue;
 			const child = join(current, entry.name);
@@ -68,51 +71,99 @@ function directoryBytes(path: string): number {
 	return total;
 }
 
+/** Async bounded directory byte counter for background sweeps so large worktrees never block the event loop. */
+async function directoryBytesAsync(rootPath: string): Promise<number> {
+	let total = 0;
+	const stack = [rootPath];
+	const STAT_CONCURRENCY = 16;
+	while (stack.length > 0) {
+		const current = stack.pop()!;
+		let dir;
+		try {
+			const rootStats = await lstat(current);
+			if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) continue;
+			dir = await opendir(current);
+		} catch {
+			continue;
+		}
+		const files: string[] = [];
+		try {
+			for await (const entry of dir) {
+				if (entry.isSymbolicLink()) continue;
+				const child = join(current, entry.name);
+				if (entry.isDirectory()) stack.push(child);
+				else files.push(child);
+			}
+		} catch {
+			/* ignore directory read errors */
+		}
+		for (let i = 0; i < files.length; i += STAT_CONCURRENCY) {
+			const sizes = await Promise.all(
+				files.slice(i, i + STAT_CONCURRENCY).map(async (file) => {
+					try {
+						const st = await lstat(file);
+						return st.isSymbolicLink() ? 0 : st.size;
+					} catch {
+						return 0;
+					}
+				}),
+			);
+			for (const size of sizes) total += size;
+		}
+	}
+	return total;
+}
+
+interface ProjectUsage {
+	path: string;
+	bytes: number;
+	sessions: number;
+	worktrees: number;
+}
+
 interface CleanupUsage {
 	/** Per-project usage, largest first. */
-	projects: Array<{ path: string; bytes: number; sessions: number; worktrees: number }>;
+	projects: ProjectUsage[];
 	totalBytes: number;
 }
 
+function summarizeUsage(projects: ProjectUsage[]): CleanupUsage {
+	const sorted = [...projects].sort((left, right) => right.bytes - left.bytes);
+	return {
+		projects: sorted,
+		totalBytes: sorted.reduce((sum, project) => sum + project.bytes, 0),
+	};
+}
+
 function countDirectories(path: string, prefixes: readonly string[]): number {
-	try {
-		if (!lstatSync(path).isDirectory()) return 0;
-		return readdirSync(path, { withFileTypes: true })
-			.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
-			.filter((entry) => prefixes.some((prefix) => entry.name.startsWith(prefix))).length;
-	} catch {
-		return 0;
-	}
+	const entries = readPlainDirEntries(path);
+	if (!entries) return 0;
+	return entries
+		.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
+		.filter((entry) => prefixes.some((prefix) => entry.name.startsWith(prefix))).length;
 }
 
 function countSessions(sessionsDir: string): number {
-	try {
-		if (!lstatSync(sessionsDir).isDirectory()) return 0;
-		return readdirSync(sessionsDir, { withFileTypes: true })
-			.filter((entry) => !entry.isSymbolicLink() && (
-				(entry.isDirectory() && entry.name.startsWith("pi-subagent-session-")) ||
-				(entry.isFile() && entry.name.endsWith(".jsonl"))
-			)).length;
-	} catch {
-		return 0;
-	}
+	const entries = readPlainDirEntries(sessionsDir);
+	if (!entries) return 0;
+	return entries
+		.filter((entry) => !entry.isSymbolicLink() && (
+			(entry.isDirectory() && entry.name.startsWith(SESSION_DIR_PREFIX)) ||
+			(entry.isFile() && entry.name.endsWith(".jsonl"))
+		)).length;
 }
 
 /** Report what the durable root currently holds, so cleanup decisions are
  * evidence-based instead of a guess about which run left what. */
 export function measureDurableUsage(root: string): CleanupUsage {
-	const measured = listProjectDirs(root)
-		.map((path) => ({
+	return summarizeUsage(
+		listProjectDirs(root).map((path) => ({
 			path,
 			bytes: directoryBytes(path),
 			sessions: countSessions(join(path, "sessions")),
-			worktrees: countDirectories(join(path, "worktrees"), ["pi-subagent-worktree-"]),
-		}))
-		.sort((left, right) => right.bytes - left.bytes);
-	return {
-		projects: measured,
-		totalBytes: measured.reduce((sum, project) => sum + project.bytes, 0),
-	};
+			worktrees: countDirectories(join(path, "worktrees"), [WORKTREE_DIR_PREFIX]),
+		})),
+	);
 }
 
 interface CleanupResult {
@@ -133,8 +184,7 @@ function pathExistsFailClosed(path: string): boolean {
 		lstatSync(path);
 		return true;
 	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		return code !== "ENOENT" && code !== "ENOTDIR";
+		return !isMissingPathError(error);
 	}
 }
 
@@ -188,9 +238,10 @@ async function pruneAndCollectReferences(
 	now: number,
 ): Promise<{ records: ThreadRecord[]; claimed: Set<string> }> {
 	probeTrustedStorageRoot(getSubagentsRoot(configPath));
+	const repoRootCache: RepoRootCache = new Map();
 	let recoveryRecords = await readRecoveryRecords(configPath);
 	const recoveryPaths = await referencedRecoveryPaths(configPath, recoveryRecords);
-	const records = await pruneThreadRecords(configPath, now, { protectedPaths: recoveryPaths });
+	const records = await pruneThreadRecords(configPath, now, { protectedPaths: recoveryPaths, repoRootCache });
 	const hasExpiredRecovery = recoveryRecords.some((record) => now - record.createdAt > RECOVERY_RECORD_MAX_AGE_MS);
 	if (hasExpiredRecovery) {
 		const threadPaths = new Set<string>();
@@ -210,13 +261,20 @@ export function measureStorageUsage(configPath: string): CleanupUsage {
 	const activeRoot = getSubagentsRoot(configPath);
 	const legacyRoot = getLegacySubagentsRoot(configPath);
 	const roots = samePath(activeRoot, legacyRoot) ? [activeRoot] : [activeRoot, legacyRoot];
-	const measured = roots
-		.flatMap((root) => measureDurableUsage(root).projects)
-		.sort((left, right) => right.bytes - left.bytes);
-	return {
-		projects: measured,
-		totalBytes: measured.reduce((sum, project) => sum + project.bytes, 0),
-	};
+	return summarizeUsage(roots.flatMap((root) => measureDurableUsage(root).projects));
+}
+
+async function pruneInactiveProjects(
+	configPath: string,
+	root: string,
+	claimed: ReadonlySet<string>,
+	activeProjects: ReadonlySet<string> | undefined,
+	now: number,
+): Promise<{ staleRemoved: string[]; emptyRemoved: string[] }> {
+	const staleReferenced = activeProjects ? new Set([...claimed, ...activeProjects]) : claimed;
+	const staleRemoved = await pruneStaleProjectRoots(configPath, { referenced: staleReferenced, now }).catch(() => [] as string[]);
+	const emptyRemoved = pruneEmptyProjectDirs(root, activeProjects ? { keepProject: (dir) => activeProjects.has(dir) } : undefined);
+	return { staleRemoved, emptyRemoved };
 }
 
 /** Reclaim unclaimed artifacts. Parked recovery work, live owners' directories
@@ -233,48 +291,57 @@ export async function runStorageCleanup(
 	const { records, claimed } = await pruneAndCollectReferences(configPath, now);
 	const protectedPaths = options.runtime ? protectedSessionPaths(options.runtime, claimed) : [...claimed];
 	const keep = createPathProtector(protectedPaths);
-
-	sweepProjectTempDirs(root, { now });
-	sweepProjectDurableDirs(root, { keep, now });
-	sweepProjectResultArtifacts(root, { now });
+	const protectedResults = new Set<string>();
 	if (options.runtime) {
-		// Explicit cleanup reclaims completed/failed/stopped threads' sessions and
-		// result files immediately alongside expired/over-budget ones.
-		const protectedResults = new Set<string>();
 		for (const thread of options.runtime.threads.values()) {
 			const settled = (thread.state === "completed" || thread.state === "failed" || thread.state === "stopped")
 				&& thread.lifecycleOperation === undefined;
 			const resultFile = thread.lastResult?.resultFile;
-			if (!settled) {
-				if (resultFile) protectedResults.add(resultFile);
-				continue;
-			}
+			if (!settled && resultFile) protectedResults.add(resultFile);
+		}
+	}
+	const keepResults = (path: string) => keep(path) || protectedResults.has(path);
+
+	sweepProjectTempDirs(root, { now });
+	sweepProjectDurableDirs(root, { keep, now });
+	sweepProjectResultArtifacts(root, { now, keep: keepResults });
+	if (options.runtime) {
+		// Explicit cleanup reclaims completed/failed/stopped threads' sessions and
+		// result files immediately alongside expired/over-budget ones.
+		const resultDeletions: Array<Promise<void>> = [];
+		const seenResults = new Set<string>();
+		const queueResultDelete = (resultFile: string) => {
+			if (seenResults.has(resultFile)) return;
+			seenResults.add(resultFile);
+			resultDeletions.push(
+				rm(resultFile, { force: true })
+					.then(() => { options.runtime?.resultFiles?.delete(resultFile); })
+					.catch(() => undefined),
+			);
+		};
+		for (const thread of options.runtime.threads.values()) {
+			const settled = (thread.state === "completed" || thread.state === "failed" || thread.state === "stopped")
+				&& thread.lifecycleOperation === undefined;
+			const resultFile = thread.lastResult?.resultFile;
+			if (!settled) continue;
 			const sessionArtifact = resolveSessionArtifactPath(thread.sessionDir, thread.sessionId);
 			if (thread.sessionDir && (!sessionArtifact || !keep(sessionArtifact))) {
 				try { removeSessionArtifact(thread.sessionDir, thread.sessionId); } catch { /* wait for next pass */ }
 			}
-			if (resultFile && !keep(resultFile)) {
-				try { rmSync(resultFile, { force: true }); } catch { /* best-effort */ }
-			}
+			if (resultFile && !keep(resultFile)) queueResultDelete(resultFile);
 		}
 		if (options.runtime.resultFiles) {
 			for (const resultFile of options.runtime.resultFiles) {
 				if (protectedResults.has(resultFile) || keep(resultFile)) continue;
-				try {
-					rmSync(resultFile, { force: true });
-					options.runtime.resultFiles.delete(resultFile);
-				} catch { /* best-effort */ }
+				queueResultDelete(resultFile);
 			}
 		}
-		for (const project of listProjectDirs(root)) {
-			reclaimSettledSessions(project, keep, now, SETTLED_SESSION_MAX_AGE_MS, PROJECT_BUDGET_BYTES);
-		}
-		reclaimAcrossProjects(root, keep, now, TOTAL_STORAGE_BUDGET_BYTES);
+		if (resultDeletions.length > 0) await Promise.all(resultDeletions);
+		await reclaimWithinBudgets(root, keep, now, PROJECT_BUDGET_BYTES, TOTAL_STORAGE_BUDGET_BYTES);
 	}
 	const activeProjects = options.runtime ? activeProjectDirs(configPath, options.runtime) : undefined;
-	const staleReferenced = activeProjects ? new Set([...claimed, ...activeProjects]) : claimed;
-	const staleRemoved = await pruneStaleProjectRoots(configPath, { referenced: staleReferenced, now }).catch(() => [] as string[]);
-	const emptyRemoved = pruneEmptyProjectDirs(root, activeProjects ? { keepProject: (dir) => activeProjects.has(dir) } : undefined);
+	const cleanupReferenced = protectedResults.size ? new Set([...claimed, ...protectedResults]) : claimed;
+	const { staleRemoved, emptyRemoved } = await pruneInactiveProjects(configPath, root, cleanupReferenced, activeProjects, now);
 	cleanupLegacySubagentsRoot(configPath, now);
 	const removedProjects = [...new Set([...staleRemoved, ...emptyRemoved])];
 
@@ -345,108 +412,109 @@ interface SettledSession {
 	isFile: boolean;
 }
 
-function settledSessions(projectRoot: string): SettledSession[] {
+async function settledSessionsAsync(projectRoot: string): Promise<SettledSession[]> {
 	const dir = join(projectRoot, "sessions");
-	let entries: Dirent[];
-	try {
-		if (!lstatSync(dir).isDirectory()) return [];
-		entries = readdirSync(dir, { withFileTypes: true });
-	} catch {
-		return [];
-	}
+	const entries = readPlainDirEntries(dir);
+	if (!entries) return [];
 	const foreignActive = hasForeignLiveActiveLock(dir);
-	const results: SettledSession[] = [];
-	for (const entry of entries) {
-		if (entry.isSymbolicLink()) continue;
+	const settled = await Promise.all(entries.map(async (entry): Promise<SettledSession | undefined> => {
+		if (entry.isSymbolicLink()) return undefined;
 		const path = join(dir, entry.name);
-		if (entry.isDirectory() && entry.name.startsWith("pi-subagent-session-")) {
-			if (hasForeignLiveOwner(path)) continue;
+		if (entry.isDirectory() && entry.name.startsWith(SESSION_DIR_PREFIX)) {
+			if (hasForeignLiveOwner(path)) return undefined;
 			try {
 				// Pi appends the transcript in place, leaving the parent mtime
 				// unchanged. Settlement also refreshes the directory timestamp.
-				let mtimeMs = statSync(path).mtimeMs;
-				for (const file of readdirSync(path, { withFileTypes: true })) {
-					if (file.isFile()) mtimeMs = Math.max(mtimeMs, statSync(join(path, file.name)).mtimeMs);
-				}
-				results.push({ path, mtimeMs, isFile: false });
+				const [dirStat, children] = await Promise.all([
+					stat(path),
+					readdir(path, { withFileTypes: true }),
+				]);
+				const fileMtimes = await Promise.all(
+					children
+						.filter((file) => file.isFile())
+						.map((file) => stat(join(path, file.name)).then((st) => st.mtimeMs)),
+				);
+				let mtimeMs = dirStat.mtimeMs;
+				for (const mtime of fileMtimes) mtimeMs = Math.max(mtimeMs, mtime);
+				return { path, mtimeMs, isFile: false };
 			} catch {
-				/* ignore racing delete */
+				return undefined;
 			}
-			continue;
 		}
 		if (entry.isFile() && entry.name.endsWith(".jsonl") && !foreignActive) {
 			try {
-				results.push({ path, mtimeMs: statSync(path).mtimeMs, isFile: true });
+				return { path, mtimeMs: (await stat(path)).mtimeMs, isFile: true };
 			} catch {
-				/* ignore racing delete */
+				return undefined;
 			}
 		}
-	}
-	return results;
+		return undefined;
+	}));
+	return settled.filter((session): session is SettledSession => session !== undefined);
 }
 
-function removeSettledSession(session: SettledSession): number {
-	const bytes = session.isFile ? statSync(session.path).size : directoryBytes(session.path);
-	rmSync(session.path, session.isFile ? { force: true } : { recursive: true, force: true });
+async function removeSettledSessionAsync(session: SettledSession): Promise<number> {
+	const bytes = session.isFile ? (await stat(session.path)).size : await directoryBytesAsync(session.path);
+	await rm(session.path, session.isFile ? { force: true } : { recursive: true, force: true });
 	return bytes;
 }
 
-/** Reclaim expired sessions, then the oldest eligible sessions under budget
- * pressure. Avoids measuring full project bytes (including worktrees) unless
- * non-expired sessions remain eligible for budget eviction. */
-function reclaimSettledSessions(
-	projectPath: string,
-	keep: (path: string) => boolean,
-	now: number,
-	maxAgeMs: number,
-	budgetBytes: number,
-): number {
-	const ageLimit = Math.max(maxAgeMs, RECENT_SESSION_FLOOR_MS);
-	const candidates = settledSessions(projectPath)
-		.filter((session) => now - session.mtimeMs >= RECENT_SESSION_FLOOR_MS && !keep(session.path))
-		.sort((left, right) => left.mtimeMs - right.mtimeMs);
-	if (candidates.length === 0) return 0;
-	let freed = 0;
-	let projectBytes: number | undefined;
-	for (const session of candidates) {
-		const age = now - session.mtimeMs;
-		if (age < ageLimit) {
-			projectBytes ??= directoryBytes(projectPath);
-			if (projectBytes <= budgetBytes) break;
-		}
-		try {
-			const bytes = removeSettledSession(session);
-			freed += bytes;
-			if (projectBytes !== undefined) projectBytes = Math.max(0, projectBytes - bytes);
-		} catch {
-			/* a locked entry waits for the next pass */
-		}
-	}
-	return freed;
-}
-
-/** Enforce a global byte budget across all projects, evicting the oldest
- * unprotected settled sessions (past the recent floor) first. */
-function reclaimAcrossProjects(
+/** Reclaim expired sessions, then oldest eligible sessions per project and across
+ * all projects using a single per-pass project size cache. */
+async function reclaimWithinBudgets(
 	root: string,
 	keep: (path: string) => boolean,
 	now: number,
+	projectBudgetBytes: number,
 	totalBudgetBytes: number,
-): number {
+): Promise<number> {
 	const projects = listProjectDirs(root);
 	if (projects.length === 0) return 0;
-	const candidates = projects
-		.flatMap((projectPath) => settledSessions(projectPath))
-		.filter((session) => now - session.mtimeMs >= RECENT_SESSION_FLOOR_MS && !keep(session.path))
-		.sort((left, right) => left.mtimeMs - right.mtimeMs);
-	if (candidates.length === 0) return 0;
-	let totalBytes = projects.reduce((sum, projectPath) => sum + directoryBytes(projectPath), 0);
-	if (totalBytes <= totalBudgetBytes) return 0;
+	const projectBytesCache = new Map<string, number>();
+	const getProjectBytes = async (projectPath: string): Promise<number> => {
+		let cached = projectBytesCache.get(projectPath);
+		if (cached === undefined) {
+			cached = await directoryBytesAsync(projectPath);
+			projectBytesCache.set(projectPath, cached);
+		}
+		return cached;
+	};
+	const ageLimit = Math.max(SETTLED_SESSION_MAX_AGE_MS, RECENT_SESSION_FLOOR_MS);
+	const sessionsPerProject = await Promise.all(projects.map(settledSessionsAsync));
 	let freed = 0;
-	for (const session of candidates) {
+	const survivingCandidates: SettledSession[] = [];
+
+	for (const [projectIndex, projectPath] of projects.entries()) {
+		const candidates = sessionsPerProject[projectIndex]!
+			.filter((session) => now - session.mtimeMs >= RECENT_SESSION_FLOOR_MS && !keep(session.path))
+			.sort((left, right) => left.mtimeMs - right.mtimeMs);
+		for (let i = 0; i < candidates.length; i++) {
+			const session = candidates[i]!;
+			const age = now - session.mtimeMs;
+			if (age < ageLimit && await getProjectBytes(projectPath) <= projectBudgetBytes) {
+				survivingCandidates.push(...candidates.slice(i));
+				break;
+			}
+			try {
+				const bytes = await removeSettledSessionAsync(session);
+				freed += bytes;
+				const cached = projectBytesCache.get(projectPath);
+				if (cached !== undefined) projectBytesCache.set(projectPath, Math.max(0, cached - bytes));
+			} catch {
+				/* a locked entry waits for the next pass */
+			}
+		}
+	}
+
+	if (survivingCandidates.length === 0) return freed;
+	survivingCandidates.sort((left, right) => left.mtimeMs - right.mtimeMs);
+	const projectSizes = await Promise.all(projects.map(getProjectBytes));
+	let totalBytes = projectSizes.reduce((sum, size) => sum + size, 0);
+	if (totalBytes <= totalBudgetBytes) return freed;
+	for (const session of survivingCandidates) {
 		if (totalBytes <= totalBudgetBytes) break;
 		try {
-			const bytes = removeSettledSession(session);
+			const bytes = await removeSettledSessionAsync(session);
 			freed += bytes;
 			totalBytes = Math.max(0, totalBytes - bytes);
 		} catch {
@@ -459,18 +527,9 @@ function reclaimAcrossProjects(
 function protectedSessionPaths(runtime: Pick<SubagentRuntime, "threads">, claimed: ReadonlySet<string>): string[] {
 	const protectedPaths = [...claimed];
 	for (const thread of runtime.threads.values()) {
-		const activeOrParked = thread.lifecycleOperation !== undefined
-			|| thread.state === "queued"
-			|| thread.state === "running"
-			|| thread.state === "interrupting"
-			|| thread.state === "parked";
-		if (!activeOrParked || !thread.sessionDir) continue;
-		if (isFlatSessionsContainer(thread.sessionDir)) {
-			const artifact = resolveSessionArtifactPath(thread.sessionDir, thread.sessionId);
-			if (artifact) protectedPaths.push(artifact);
-		} else {
-			protectedPaths.push(thread.sessionDir);
-		}
+		if (!isActiveOrParkedThread(thread) || !thread.sessionDir) continue;
+		const artifact = resolveSessionArtifactPath(thread.sessionDir, thread.sessionId);
+		if (artifact) protectedPaths.push(artifact);
 	}
 	return protectedPaths;
 }
@@ -478,13 +537,7 @@ function protectedSessionPaths(runtime: Pick<SubagentRuntime, "threads">, claime
 export function activeProjectDirs(configPath: string, runtime: Pick<SubagentRuntime, "threads">): Set<string> {
 	const active = new Set<string>();
 	for (const thread of runtime.threads.values()) {
-		if (
-			thread.lifecycleOperation !== undefined ||
-			thread.state === "queued" ||
-			thread.state === "running" ||
-			thread.state === "interrupting" ||
-			thread.state === "parked"
-		) {
+		if (isActiveOrParkedThread(thread)) {
 			active.add(getProjectRoot(configPath, thread.cwd));
 		}
 	}
@@ -492,14 +545,14 @@ export function activeProjectDirs(configPath: string, runtime: Pick<SubagentRunt
 }
 
 function createPathProtector(protectedPaths: readonly string[]): (path: string) => boolean {
-	return (path: string) => protectedPaths.some((kept) => isPathInside(path, kept) || isPathInside(kept, path));
+	return (path: string) => overlapsAnyPath(path, protectedPaths);
 }
 
 /** Reclaim what nothing references, then keep each project and the total root
  * inside budget and remove stale/empty directories. Safe to call at any time:
  * live runs, parked recovery work and recently settled sessions are protected. */
 export async function runAutomaticCleanup(
-	runtime: Pick<SubagentRuntime, "configPath" | "threads">,
+	runtime: Pick<SubagentRuntime, "configPath" | "threads"> & Partial<Pick<SubagentRuntime, "resultFiles">>,
 	options: AutomaticCleanupOptions = {},
 ): Promise<{ freedBytes: number; skipped: boolean }> {
 	const now = options.now ?? Date.now();
@@ -514,31 +567,22 @@ export async function runAutomaticCleanup(
 		return { freedBytes: 0, skipped: true };
 	}
 	const keep = createPathProtector(protectedSessionPaths(runtime, claimed));
+	const keepResults = (path: string) => keep(path) || runtime.resultFiles?.has(path) === true;
 
 	let freedBytes = 0;
-	const trackRemoval = {
-		measureBeforeRemove: directoryBytes,
-		onRemoved: (bytes: number) => { freedBytes += bytes; },
-	};
-	sweepProjectTempDirs(root, { now, ...trackRemoval });
-	sweepProjectDurableDirs(root, { keep, now, ...trackRemoval });
-	freedBytes += sweepProjectResultArtifacts(root, { now });
-	for (const projectPath of listProjectDirs(root)) {
-		freedBytes += reclaimSettledSessions(
-			projectPath,
-			keep,
-			now,
-			SETTLED_SESSION_MAX_AGE_MS,
-			options.budgetBytes ?? PROJECT_BUDGET_BYTES,
-		);
-	}
-	freedBytes += reclaimAcrossProjects(root, keep, now, options.totalBudgetBytes ?? TOTAL_STORAGE_BUDGET_BYTES);
+	sweepProjectTempDirs(root, { now });
+	sweepProjectDurableDirs(root, { keep, now });
+	freedBytes += sweepProjectResultArtifacts(root, { now, keep: keepResults });
+	freedBytes += await reclaimWithinBudgets(
+		root,
+		keep,
+		now,
+		options.budgetBytes ?? PROJECT_BUDGET_BYTES,
+		options.totalBudgetBytes ?? TOTAL_STORAGE_BUDGET_BYTES,
+	);
 	const activeProjects = activeProjectDirs(runtime.configPath, runtime);
-	const staleReferenced = new Set([...claimed, ...activeProjects]);
-	const beforeStale = directoryBytes(root);
-	await pruneStaleProjectRoots(runtime.configPath, { now, referenced: staleReferenced }).catch(() => undefined);
-	freedBytes += Math.max(0, beforeStale - directoryBytes(root));
-	pruneEmptyProjectDirs(root, { keepProject: (dir) => activeProjects.has(dir) });
+	const autoReferenced = runtime.resultFiles?.size ? new Set([...claimed, ...runtime.resultFiles]) : claimed;
+	await pruneInactiveProjects(runtime.configPath, root, autoReferenced, activeProjects, now);
 	freedBytes += cleanupLegacySubagentsRoot(runtime.configPath, now);
 	return { freedBytes: Math.max(0, freedBytes), skipped: false };
 }
@@ -547,9 +591,4 @@ export async function runAutomaticCleanup(
  * window avoids repeating it immediately on the first user turn. */
 export function noteAutomaticCleanupRun(now = Date.now()): void {
 	lastAutomaticCleanupAt = now;
-}
-
-/** Reset the pacing clock so the next settlement performs a real pass. */
-export function resetAutomaticCleanupClock(): void {
-	lastAutomaticCleanupAt = 0;
 }

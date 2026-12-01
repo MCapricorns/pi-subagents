@@ -182,38 +182,50 @@ describe("background task ownership", () => {
 });
 
 describe("completion delivery ownership", () => {
-	it("steers completions before the next parent model call and delivers an awaited result once", () => {
+	it("steers completions before the next parent model call and delivers an awaited result once", async () => {
 		const sent: Array<{ message: any; options: any }> = [];
-		const runtime = createRuntime(fakePi(sent), join(tmpdir(), "pi-subagents-test-config.json"));
+		const configPath = join(tmpdir(), "pi-subagents-test-config.json");
+		const runtime = createRuntime(fakePi(sent), configPath);
+		try {
+			runtime.claimRunDelivery(1, "await");
+			runtime.publishRunCompletion(1, completion("researcher"), false);
+			assert.equal(sent.length, 0);
+			runtime.completeAwaitDelivery([1]);
+			assert.equal(sent.length, 0);
 
-		runtime.claimRunDelivery(1, "await");
-		runtime.publishRunCompletion(1, completion("researcher"), false);
-		assert.equal(sent.length, 0);
-		runtime.completeAwaitDelivery([1]);
-		assert.equal(sent.length, 0);
-
-		runtime.claimRunDelivery(2, "background");
-		runtime.publishRunCompletion(2, completion("worker"), false);
-		runtime.completionBatcher.flush();
-		assert.equal(sent.length, 1);
-		assert.deepEqual(sent[0]?.options, { deliverAs: "steer", triggerTurn: true });
+			runtime.claimRunDelivery(2, "background");
+			runtime.publishRunCompletion(2, completion("worker"), false);
+			runtime.completionBatcher.flush();
+			assert.equal(sent.length, 1);
+			assert.deepEqual(sent[0]?.options, { deliverAs: "steer", triggerTurn: true });
+		} finally {
+			await runtime.shutdown();
+			monitor.clear();
+			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
+		}
 	});
 
-	it("flushes held successes before an immediate failure", () => {
+	it("flushes held successes before an immediate failure", async () => {
 		const sent: Array<{ message: any; options: any }> = [];
-		const runtime = createRuntime(fakePi(sent), join(tmpdir(), "pi-subagents-test-config.json"));
+		const configPath = join(tmpdir(), "pi-subagents-test-config.json");
+		const runtime = createRuntime(fakePi(sent), configPath);
+		try {
+			runtime.claimRunDelivery(1, "background");
+			runtime.publishRunCompletion(1, completion("researcher"), false);
+			runtime.claimRunDelivery(2, "background");
+			runtime.publishRunCompletion(2, completion("worker"), true);
 
-		runtime.claimRunDelivery(1, "background");
-		runtime.publishRunCompletion(1, completion("researcher"), false);
-		runtime.claimRunDelivery(2, "background");
-		runtime.publishRunCompletion(2, completion("worker"), true);
-
-		assert.equal(sent.length, 2);
-		assert.match(sent[0]?.message.content, /researcher completed/);
-		assert.match(sent[1]?.message.content, /worker completed/);
+			assert.equal(sent.length, 2);
+			assert.match(sent[0]?.message.content, /researcher completed/);
+			assert.match(sent[1]?.message.content, /worker completed/);
+		} finally {
+			await runtime.shutdown();
+			monitor.clear();
+			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
+		}
 	});
 
-	it("preserves chronological order when deferring compaction-held and debounced completions", () => {
+	it("preserves chronological order when deferring compaction-held and debounced completions", async () => {
 		const sent: Array<{ message: any; options: any }> = [];
 		const handlers = new Map<string, () => void>();
 		const pi = {
@@ -222,15 +234,22 @@ describe("completion delivery ownership", () => {
 			on: (event: string, cb: () => void) => handlers.set(event, cb),
 			sendMessage: (message: unknown, options: unknown) => sent.push({ message, options }),
 		} as unknown as ExtensionAPI;
-		const runtime = createRuntime(pi, join(tmpdir(), "pi-subagents-order-config.json"));
-		handlers.get("session_before_compact")?.();
-		runtime.sendCompletionGroup([completion("earlier")]);
-		runtime.completionBatcher.push(completion("later"));
-		assert.equal(runtime.deferPendingCompletions(), 2);
-		assert.equal(sent.length, 1);
-		assert.deepEqual(sent[0]?.options, { deliverAs: "nextTurn", triggerTurn: false });
-		const content = sent[0]!.message.content as string;
-		assert.ok(content.indexOf("earlier completed") < content.indexOf("later completed"));
+		const configPath = join(tmpdir(), "pi-subagents-order-config.json");
+		const runtime = createRuntime(pi, configPath);
+		try {
+			handlers.get("session_before_compact")?.();
+			runtime.sendCompletionGroup([completion("earlier")]);
+			runtime.completionBatcher.push(completion("later"));
+			assert.equal(runtime.deferPendingCompletions(), 2);
+			assert.equal(sent.length, 1);
+			assert.deepEqual(sent[0]?.options, { deliverAs: "nextTurn", triggerTurn: false });
+			const content = sent[0]!.message.content as string;
+			assert.ok(content.indexOf("earlier completed") < content.indexOf("later completed"));
+		} finally {
+			await runtime.shutdown();
+			monitor.clear();
+			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
+		}
 	});
 });
 

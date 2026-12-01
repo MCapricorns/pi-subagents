@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -101,11 +101,12 @@ describe("cancellation during settlement", () => {
 			assert.equal(h.runtime.settledRuns.get(h.thread.id)?.exitCode, 0);
 			const results = h.sent.filter(({ message }) => message.customType === "subagent-result");
 			assert.equal(results.length, 1);
-			assert.match(results[0]!.message.content, /finished work/u);
+			assert.match(results[0]!.message.content, /^✓ #1 worker · Finish then integrate · result: /u);
+			assert.match(await readFile(results[0]!.message.details.resultFiles[0], "utf8"), /finished work/u);
 			assert.doesNotMatch(results[0]!.message.content, /aborted|cancelled/iu);
 			assert.deepEqual(results[0]!.options, { deliverAs: "nextTurn", triggerTurn: false });
 			assert.equal(h.notices.length, 2);
-			assert.match(h.notices[1]!, /^✓ #\d+ worker · fixture\/bench.*↑33 ↓7 \$0\.0003/u);
+			assert.match(h.notices[1]!, /^✓ #\d+ worker · Finish then integrate · fixture\/bench.*↑33 ↓7 \$0\.0003/u);
 		} finally { await h.cleanup(); }
 	});
 
@@ -124,7 +125,11 @@ describe("cancellation during settlement", () => {
 			assert.equal(sent.length, 1);
 			assert.match(sent[0]!.message.content, /held success/u);
 			assert.deepEqual(sent[0]!.options, { deliverAs: "nextTurn", triggerTurn: false });
-		} finally { await runtime.shutdown(); await rm(root, { recursive: true, force: true }); }
+		} finally {
+			await runtime.shutdown();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
+			await rm(root, { recursive: true, force: true });
+		}
 	});
 
 	it("stop-all leaves a settling run alone", { timeout: 15_000 }, async () => {

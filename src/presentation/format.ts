@@ -5,9 +5,15 @@
 
 import { readFileSync } from "node:fs";
 import { stripVTControlCharacters } from "node:util";
-import { errorMessage } from "../configuration/config.ts";
+import { DEFAULT_MAX_RESULT_LINES, errorMessage } from "../configuration/config.ts";
 import type { AgentConfig } from "../delegation/agents.ts";
-import { formatUsageCompact, runLabel, shrinkRunLabel } from "./monitor.ts";
+import {
+	formatTaskSummary,
+	formatUsageCompact,
+	formatWorktreeStatus,
+	runLabel,
+	shrinkRunLabel,
+} from "./monitor.ts";
 import { emptyUsage } from "../execution/run-control.ts";
 import {
 	getResultError,
@@ -71,18 +77,21 @@ export function formatExpandedBrief(task: string): string {
 }
 
 interface CompletionFormatOptions {
-	/** Project-scoped directory the full result is written to when the output
-	 * is truncated: <projectRoot>/results. */
+	/** Project-scoped directory where the full result file is written: <projectRoot>/results. */
 	resultRoot?: string;
-	/** Called whenever an overflow result artifact is created or reused. */
+	/** Called whenever a result artifact is created or reused. */
 	onArtifact?: (path: string) => void;
+	/** Prevent pruning result artifacts still held by the active session. */
+	keepResultFile?: (path: string) => boolean;
+	/** Line cap used only when saving the result file fails. */
+	fallbackMaxLines?: number;
 }
 
 /** Display width of the task-derived label folded into the completion heading:
  * tight enough to stay a hint rather than a second copy of the task. */
 const COMPLETION_LABEL_MAX = 24;
 
-/** Characters of one full line in the inline budget of a completion block. */
+/** Characters of one full line in the inline fallback budget of a completion block. */
 export const RESULT_LINE_CHARS = 100;
 
 /** The result's existing artifact when it already holds exactly this output.
@@ -97,21 +106,8 @@ function reusableArtifact(result: SingleResult, output: string): string | undefi
 	}
 }
 
-/** How an answer exceeds the inline budget of `maxLines` lines and the
- * characters of that many full lines; undefined when it fits. Long prose lines
- * fit, so only an oversized answer moves to its result file. */
-function inlineOverflow(output: string, maxLines: number): string | undefined {
-	const lineCount = output.split("\n").length;
-	const maxChars = maxLines * RESULT_LINE_CHARS;
-	const overflow = [
-		lineCount > maxLines ? `${lineCount} lines` : undefined,
-		output.length > maxChars ? `${output.length} characters` : undefined,
-	].filter(Boolean);
-	return overflow.length > 0 ? overflow.join(" · ") : undefined;
-}
-
-/** Bounded head of an oversized output for inline fallback when no artifact file
- * is available: at most `maxLines` lines and `maxLines * RESULT_LINE_CHARS` chars. */
+/** Bounded head of an output for inline fallback when no artifact file is
+ * available: at most `maxLines` lines and `maxLines * RESULT_LINE_CHARS` chars. */
 function truncateHead(output: string, maxLines: number): string {
 	const lineLimit = Math.max(0, maxLines);
 	if (lineLimit === 0) return "";
@@ -123,103 +119,75 @@ function truncateHead(output: string, maxLines: number): string {
 
 export function formatCompletionBlock(
 	result: SingleResult,
-	maxResultLines: number,
 	options: CompletionFormatOptions = {},
 ): string {
 	const failed = isFailedResult(result);
 	const failedTools = result.failedTools ?? [];
-	const status = failed ? "failed" : "completed";
-	const usage = formatUsage(result.usage);
 	const output = getResultOutput(result);
-	const overflow = inlineOverflow(output, maxResultLines);
-	const runNote = result.runId !== undefined ? ` · run #${result.runId}` : "";
-	// A short task-derived label, not the task itself: the parent authored the
-	// task and still has it in context, but a wide fan-out of same-agent runs
-	// needs more than a run id to tell completions apart.
-	const label = shrinkRunLabel(runLabel(result.task), COMPLETION_LABEL_MAX);
-	const lines = [
-		`### [${result.agent}${label ? `·${label}` : ""}] ${status}${usage ? ` (${usage})` : ""}${runNote}`,
-		"",
-	];
-	if (result.isolation === "worktree") {
-		const isolation =
-			result.integrationStatus === "integrated"
-				? "worktree · changes integrated into the original working tree"
-				: result.integrationStatus === "no_changes"
-					? "worktree · no changes; temporary worktree removed"
-					: result.integrationStatus === "retained"
-						? result.integrationApplied
-							? "worktree · changes applied, but cleanup failed; recovery artifacts retained"
-							: "worktree · integration failed; recovery artifacts retained"
-						: "worktree · isolated";
-		lines.push(`Isolation: ${isolation}`);
-		if (result.integrationWorktreePath) lines.push(`Retained worktree: ${result.integrationWorktreePath}`);
-		if (result.integrationPatchPath) lines.push(`Retained patch: ${result.integrationPatchPath}`);
-		if (result.integrationError) lines.push(`Integration error: ${result.integrationError}`);
-		lines.push("");
-	}
-	if (result.isolationNote) lines.push(`Isolation: ${result.isolationNote}`, "");
-	if (!overflow) lines.push(output);
-	// Failed-tool diagnostics ride along only when the run itself failed: they
-	// explain the failure, while on a successful run a transient failed call
-	// (no-match grep, rejected edit) is noise the agent already worked around.
-	if (failed && failedTools.length > 0) {
-		lines.push(
+	const artifactText = failed && failedTools.length > 0
+		? [
+			output,
 			"",
 			`⚠ ${failedTools.length} failed tool call${failedTools.length === 1 ? "" : "s"}:`,
 			...failedTools.map((tool) => `- ${tool.toolName}: ${tool.error.trim() || "(no output)"}`),
+		].join("\n")
+		: output;
+
+	let artifact = reusableArtifact(result, artifactText);
+	let saveFailure: string | undefined;
+	if (!artifact) {
+		if (!options.resultRoot) {
+			saveFailure = "result root unavailable";
+		} else {
+			try {
+				artifact = writeResultArtifact(artifactText, result.agent, options.resultRoot, {
+					keep: options.keepResultFile,
+				});
+				result.resultFile = artifact;
+			} catch (error) {
+				saveFailure = errorMessage(error);
+			}
+		}
+	}
+	if (artifact) {
+		options.onArtifact?.(artifact);
+	} else {
+		delete result.resultFile;
+	}
+
+	const icon = failed ? "✗" : "✓";
+	const identity = result.runId !== undefined ? `#${result.runId} ${result.agent}` : result.agent;
+	const label = shrinkRunLabel(runLabel(result.task), COMPLETION_LABEL_MAX);
+	const worktreePart = result.isolation === "worktree"
+		? formatWorktreeStatus(result.integrationStatus, result.integrationApplied)
+		: undefined;
+	const failurePart = failed
+		? formatTaskSummary(getResultError(result) ?? "unknown error", 240, false)
+			+ (isModelLevelFailure(result) ? " (model failure — check partial work in main; do not re-run the same brief)" : "")
+		: undefined;
+	const summary = [
+		`${icon} ${identity}`,
+		label || undefined,
+		worktreePart,
+		failurePart ? `failed: ${failurePart}` : undefined,
+		artifact ? `result: ${artifact}` : undefined,
+	].filter(Boolean).join(" · ");
+
+	const lines = [summary];
+	if (result.isolationNote) lines.push(`Isolation: ${result.isolationNote}`);
+	if (result.integrationWorktreePath) lines.push(`Retained worktree: ${result.integrationWorktreePath}`);
+	if (result.integrationPatchPath) lines.push(`Retained patch: ${result.integrationPatchPath}`);
+	if (result.integrationError) lines.push(`Integration error: ${result.integrationError}`);
+
+	if (!artifact) {
+		const fallbackMaxLines = options.fallbackMaxLines ?? DEFAULT_MAX_RESULT_LINES;
+		const head = truncateHead(artifactText, fallbackMaxLines);
+		if (head) lines.push("", head);
+		const truncated = head.length < artifactText.length;
+		lines.push(
+			"",
+			`⚠ Result could not be saved (${saveFailure ?? "unknown error"})${truncated ? "; truncated above" : ""}.`,
 		);
 	}
-	if (overflow) {
-		// No inline copy when the full output is saved to a file: a truncated
-		// dump reads as complete while hiding the rest, and the parent re-reads
-		// the full text from the file anyway. Fall back to a bounded head only
-		// when the artifact cannot be written or no result root is available.
-		let artifact = reusableArtifact(result, output);
-		let saveFailure: string | undefined;
-		if (!artifact) {
-			if (!options.resultRoot) {
-				saveFailure = "result root unavailable";
-			} else {
-				try {
-					artifact = writeResultArtifact(output, result.agent, options.resultRoot);
-					result.resultFile = artifact;
-				} catch (error) {
-					saveFailure = errorMessage(error);
-				}
-			}
-		}
-		if (artifact) {
-			options.onArtifact?.(artifact);
-			lines.push(
-				"",
-				`⚠ The child's answer (${overflow}) is not inlined here, so it is delivered exactly once. Read the complete result file \`${artifact}\`; it holds the full, untruncated output.`,
-			);
-		} else {
-			delete result.resultFile;
-			const head = truncateHead(output, maxResultLines);
-			if (head) {
-				if (lines[lines.length - 1] !== "") lines.push("");
-				lines.push(head);
-			}
-			lines.push(
-				"",
-				`⚠ The child's answer (${overflow}) was truncated above because the full result could not be saved (${saveFailure ?? "unknown error"}).`,
-			);
-		}
-	}
-	if (failed && isModelLevelFailure(result)) lines.push("", modelLevelTakeoverNote(result));
-	if (!failed && result.agent === "worker") {
-		lines.push("", "Review handoff: main. Worker completion is not review approval. Inspect the actual diff, affected callers, acceptance criteria, and check evidence — do not re-do the worker's steps or re-run passing checks when integrated code is unchanged. Send confirmed corrections to the owning worker with subagent_message; main owns acceptance and release.");
-	} else if (!failed && result.agent === "researcher") {
-		lines.push("", "Evidence handoff: reuse these cited findings directly; inspect files in main only to resolve a reported gap or ambiguity.");
-	}
 	return lines.join("\n");
-}
-
-/** A terminal model failure hands the unfinished task to main, not another run. */
-function modelLevelTakeoverNote(result: SingleResult): string {
-	const cause = getResultError(result) ?? "its model was unavailable or failed";
-	const role = result.agent || "subagent";
-	return `The ${role} could not complete this task: ${cause}. No automatic model upgrade was attempted. Earlier edits and retained result/session artifacts remain available. Main must inspect that work and decide how to proceed; do not repeat this failed phase automatically.`;
 }

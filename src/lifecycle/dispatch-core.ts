@@ -79,9 +79,9 @@ export function createDispatchCore(runtime: SubagentRuntime): DispatchCore {
 	// "read src/index.ts", ...), never a raw args blob. The live handler
 	// only updates monitor state; the queue task owns terminal removal,
 	// notification, and lifecycle decisions.
-	const makeLiveHandler = (runId: number, generation?: number) => {
+	const makeLiveHandler = (runId: number, generation: number) => {
 		return (e: SubagentLiveEvent): void => {
-			if (generation !== undefined && runtime.threads.get(runId)?.generation !== generation) return;
+			if (runtime.threads.get(runId)?.generation !== generation) return;
 			switch (e.kind) {
 				case "status":
 					monitor.setStatus(runId, e.status);

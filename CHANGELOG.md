@@ -1,5 +1,34 @@
 # Changelog
 
+## 7.0.18
+
+- Preserve unknown-version or invalid `thinking` configs instead of resetting
+  them on startup, report config paths and invalid values on load errors, ask
+  for confirmation before resetting both roles in `/subagents-setup`, and
+  surface `/scoped-models` vs missing credentials in unavailable-model hints.
+- Deliver every finished run through a saved result file (`result: <path>`),
+  with collapsed summaries and `Ctrl+O` full-output expansion in
+  `subagent-result` messages, `Totals:` kept in message metadata/UI, protected
+  current-session result files, and a `100` file / `32 MB` project cap.
+- Show `queued` and `waiting for a free slot (N running)` when runs wait for
+  free slots, normalize `stopping` and human-readable worktree status labels,
+  include run task labels in toasts and Escape summaries, toast shared fallback
+  once per directory, add `/subagents-stop [id|all]`, and notify users when
+  `/tree` stops active runs.
+- Fix stale recovery notifications by dropping expired `#id` labels and adding
+  `git apply` / cleanup steps, omit `<subagents>` prompt sections when the
+  `subagent` tool is inactive, remove repo-local push audit instructions from
+  shared prompts, focus workers on brief-named/targeted checks, and refresh
+  `README.md`.
+- Reduce background latency and blocking I/O across cleanup (`directoryBytesAsync`,
+  `settledSessionsAsync`, `isIdleSinceAsync`, single-pass size cache), worktree
+  setup (`rev-parse` consolidation, pre-lock `check-ignore`), `bootstrapDurableState`
+  repository root caching, `waitForWriteOwners` single-listener wakeup,
+  `cli-run`, `stopThreads`, `pruneThreadRecords`, `restoreDurableThreads`, and
+  `shutdown` parallelization.
+- Upgrade `typescript` to `^7.0.2` and `knip` to `6.49.0`, and consolidate
+  duplicate manifest, git, path, and lease helpers.
+
 ## 7.0.17
 
 - Stop making main rewrite briefs after a write-scope or capacity conflict

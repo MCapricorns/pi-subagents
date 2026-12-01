@@ -15,14 +15,15 @@ describe("formatCompletionMessage group totals", () => {
 		assert.equal(formatCompletionMessage([item("researcher")]), "researcher done");
 	});
 
-	it("splits totals per model instead of summing across models", () => {
-		const message = formatCompletionMessage([
+	it("formats multiple blocks concisely without Totals lines in LLM content while keeping perModelTotals separate", () => {
+		const items = [
 			item("researcher", "zhipu/glm-4.7", 0.02, 100),
 			item("worker", "anthropic/claude-sonnet-4", 1.5, 4_000),
 			item("steward", "zhipu/glm-4.7", 0.03, 200),
-		]);
-		assert.match(message, /^### Subagents completed \(3\): researcher, worker, steward\n\n/u);
-		const totals = message.split("Totals: ")[1]!;
+		];
+		const message = formatCompletionMessage(items);
+		assert.equal(message, "researcher done\nworker done\nsteward done");
+		const totals = perModelTotals(items);
 		assert.match(totals, /zhipu\/glm-4\.7: ↓300 \$0\.0500/u);
 		assert.match(totals, /anthropic\/claude-sonnet-4: ↓4\.0k \$1\.5000/u);
 		assert.ok(!totals.includes("$1.55"), "models must not be summed into one cost");

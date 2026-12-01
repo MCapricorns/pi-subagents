@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { rm } from "node:fs/promises";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SubagentsConfig } from "../src/configuration/config.ts";
 import { loadBuiltinAgents, type AgentConfig } from "../src/delegation/agents.ts";
@@ -26,7 +26,7 @@ function settledSource(partial: Partial<PhaseLeaseSource> = {}): PhaseLeaseSourc
 	return source({ state: "completed", ...partial });
 }
 
-function dispatcher(threads: PhaseLeaseSource[]) {
+function dispatcher(t: TestContext, threads: PhaseLeaseSource[]) {
 	const pi = {
 		on: () => undefined,
 		getActiveTools: () => ["read", "write"],
@@ -34,6 +34,12 @@ function dispatcher(threads: PhaseLeaseSource[]) {
 		sendMessage: () => undefined,
 	} as unknown as ExtensionAPI;
 	const runtime = createRuntime(pi, `${process.cwd()}/.pi-test/config.json`);
+	t.after(async () => {
+		runtime.threads.clear();
+		await runtime.shutdown();
+		monitor.clear();
+		await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
+	});
 	for (const thread of threads) runtime.threads.set(thread.id, thread as unknown as SubagentThread);
 	const worker: AgentConfig = {
 		name: "worker",
@@ -82,6 +88,7 @@ describe("fresh write capability", () => {
 		} finally {
 			await runtime.shutdown();
 			monitor.clear();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 		}
 	});
 });
@@ -142,8 +149,8 @@ describe("duplicate dispatch", () => {
 		assert.equal(duplicate?.source.id, 42);
 	});
 
-	it("rejects the fresh duplicate of an active run before allocating another", async () => {
-		const { runtime, start } = dispatcher([source()]);
+	it("rejects the fresh duplicate of an active run before allocating another", async (t) => {
+		const { runtime, start } = dispatcher(t, [source()]);
 		const result = await start("worker", " Trace   dispatch ownership ", `${process.cwd()}/child/..`);
 		assert.equal(result.exitCode, 1);
 		assert.match(result.errorMessage ?? "", /Run #41 \(researcher\).*phase \(running\)/u);
@@ -151,8 +158,8 @@ describe("duplicate dispatch", () => {
 		assert.equal(runtime.backgroundQueue.activeCount, 0);
 	});
 
-	it("rejects re-running a finished brief and points at the retained thread", async () => {
-		const { runtime, start } = dispatcher([settledSource()]);
+	it("rejects re-running a finished brief and points at the retained thread", async (t) => {
+		const { runtime, start } = dispatcher(t, [settledSource()]);
 		const result = await start("worker", "Trace dispatch ownership", process.cwd());
 		assert.equal(result.exitCode, 1);
 		assert.match(result.errorMessage ?? "", /Run #41 \(researcher\).*phase \(completed\)/u);
@@ -162,16 +169,16 @@ describe("duplicate dispatch", () => {
 		assert.equal(runtime.backgroundQueue.activeCount, 0);
 	});
 
-	it("tells callers to wait for a stopping owner instead of stopping it again", async () => {
-		const { start } = dispatcher([source({ state: "stopped", retired: true, lifecycleOperation: "stop" })]);
+	it("tells callers to wait for a stopping owner instead of stopping it again", async (t) => {
+		const { start } = dispatcher(t, [source({ state: "stopped", retired: true, lifecycleOperation: "stop" })]);
 		const result = await start("worker", "Trace dispatch ownership", process.cwd(), "shared");
 		assert.equal(result.exitCode, 1);
 		assert.match(result.errorMessage ?? "", /still stopping; dispatch the phase again after the stop finishes/u);
 		assert.doesNotMatch(result.errorMessage ?? "", /subagent_stop/u);
 	});
 
-	it("gives interrupted owners a schema-valid retirement command", async () => {
-		const { start } = dispatcher([source({ state: "parked" })]);
+	it("gives interrupted owners a schema-valid retirement command", async (t) => {
+		const { start } = dispatcher(t, [source({ state: "parked" })]);
 		const result = await start("worker", "Trace dispatch ownership", process.cwd(), "shared");
 		assert.equal(result.exitCode, 1);
 		const remedy = result.errorMessage ?? "";
@@ -207,6 +214,7 @@ describe("duplicate dispatch", () => {
 		} finally {
 			await runtime.shutdown();
 			monitor.clear();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 		}
 	});
 
@@ -245,6 +253,7 @@ describe("duplicate dispatch", () => {
 		} finally {
 			await runtime.shutdown();
 			monitor.clear();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 		}
 	});
 
@@ -277,6 +286,7 @@ describe("duplicate dispatch", () => {
 		} finally {
 			await runtime.shutdown();
 			monitor.clear();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
 		}
 	});
 

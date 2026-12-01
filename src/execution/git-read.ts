@@ -8,7 +8,14 @@
 
 import { stat } from "node:fs/promises";
 import { errorMessage } from "../configuration/config.ts";
-import { runCommand, type CommandResult, type CommandRunner } from "../isolation/git-command.ts";
+import {
+	commandOutputExcerpt,
+	PLATFORM_GIT_CONFIG,
+	runCommand,
+	SANITIZED_GIT_ENV,
+	type CommandResult,
+	type CommandRunner,
+} from "../isolation/git-command.ts";
 
 export const RESEARCHER_GIT_TOOL_NAME = "git_read";
 
@@ -16,21 +23,11 @@ const GIT_READ_TIMEOUT_MS = 30_000;
 const GIT_READ_MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
 const GIT_READ_MAX_LINES = 2_000;
 const GIT_READ_MAX_BYTES = 50 * 1024;
-const GIT_READ_ERROR_MAX_CHARS = 8_000;
 
 const SANITIZED_READ_GIT_ENV: Readonly<Record<string, string | undefined>> = {
-	GIT_DIR: undefined,
-	GIT_WORK_TREE: undefined,
-	GIT_INDEX_FILE: undefined,
-	GIT_COMMON_DIR: undefined,
-	GIT_OBJECT_DIRECTORY: undefined,
-	GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
-	GIT_PREFIX: undefined,
-	GIT_DIFF_OPTS: undefined,
-	GIT_EXTERNAL_DIFF: undefined,
+	...SANITIZED_GIT_ENV,
 	GIT_PAGER: "cat",
 	PAGER: "cat",
-	GIT_TERMINAL_PROMPT: "0",
 };
 
 const DIFF_CAPABLE_SUBCOMMANDS = new Set([
@@ -248,7 +245,7 @@ export function buildReadOnlyGitArgs(args: readonly string[]): string[] {
 		"-c", "diff.external=",
 		"-c", "core.pager=cat",
 		"-c", "color.ui=false",
-		...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
+		...PLATFORM_GIT_CONFIG,
 	];
 	const subcommandHardening =
 		DIFF_CAPABLE_SUBCOMMANDS.has(subcommand) || (subcommand === "stash" && rest[0] === "show")
@@ -283,12 +280,6 @@ export function formatGitReadOutput(raw: string): string {
 	return `${kept.join("\n")}\n\n[Output truncated to ${kept.length} of ${lines.length} lines (${keptBytes} of ${totalBytes} bytes); narrow with pathspecs, --stat, or -n.]`;
 }
 
-function formatErrorOutput(result: CommandResult): string {
-	const raw = (result.stderr.length > 0 ? result.stderr : result.stdout).toString("utf8").trim();
-	if (raw.length <= GIT_READ_ERROR_MAX_CHARS) return raw;
-	return `${raw.slice(0, GIT_READ_ERROR_MAX_CHARS - 1)}…`;
-}
-
 export async function runReadOnlyGit(options: {
 	args: readonly string[];
 	cwd: string;
@@ -321,7 +312,7 @@ export async function runReadOnlyGit(options: {
 		throw new Error(`git_read failed: ${message}`);
 	}
 	if (result.code !== 0) {
-		const detail = formatErrorOutput(result);
+		const detail = commandOutputExcerpt(result);
 		throw new Error(`git ${options.args[0]} failed (exit ${result.code})${detail ? `: ${detail}` : "."}`);
 	}
 	return formatGitReadOutput(result.stdout.toString("utf8"));

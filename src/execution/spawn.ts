@@ -8,7 +8,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { type Dirent, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -30,7 +30,12 @@ import {
 	runCliAgentAttempt,
 	sessionExists,
 } from "./cli-run.ts";
-import { acquireDirectoryOccupancyLock, listProjectDirs, probeTrustedStorageRoot } from "../isolation/temp-hygiene.ts";
+import {
+	acquireDirectoryOccupancyLock,
+	listProjectDirs,
+	probeTrustedStorageRoot,
+	readPlainDirEntries,
+} from "../isolation/temp-hygiene.ts";
 
 export {
 	currentSubagentDepth,
@@ -67,7 +72,7 @@ function getFinalOutput(messages: Message[]): string {
 }
 
 const RESULT_ARTIFACT_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
-const RESULT_ARTIFACT_MAX_FILES_PER_PROJECT = 20;
+const RESULT_ARTIFACT_MAX_FILES_PER_PROJECT = 100;
 const RESULT_ARTIFACT_MAX_BYTES_PER_PROJECT = 32 * 1024 * 1024;
 // Explicit current prefix plus the strict timestamp/token convention used by 1.1.0.
 const RESULT_ARTIFACT_NAME = /^(?:pi-subagent-\d{13,}-[0-9a-f]{12}|\d{13,}-[a-z0-9]{6})-[\w.-]+\.md$/;
@@ -134,12 +139,14 @@ interface ResultArtifactRetentionOptions {
 	now?: number;
 	/** Skip projects whose results should not be touched (e.g. protected legacy projects). */
 	keepProject?: (projectDir: string) => boolean;
+	/** Keep result artifacts still referenced by the current active session. */
+	keep?: (path: string) => boolean;
 }
 
 /** Remove stale and overflowing Markdown result artifacts from one project's
  * results directory, newest kept first. Unknown files and symlinks are never
- * touched. The single newest non-expired file is exempt from the byte cap so a
- * freshly written large result is never deleted on write. */
+ * touched. Protected session artifacts and the single newest non-expired file
+ * are exempt from eviction. */
 function pruneResultArtifacts(
 	resultsDir: string,
 	options: ResultArtifactRetentionOptions = {},
@@ -148,13 +155,8 @@ function pruneResultArtifacts(
 	const maxAgeMs = RESULT_ARTIFACT_MAX_AGE_MS;
 	const maxFiles = RESULT_ARTIFACT_MAX_FILES_PER_PROJECT;
 	const maxBytes = RESULT_ARTIFACT_MAX_BYTES_PER_PROJECT;
-	let entries: Dirent[];
-	try {
-		if (!lstatSync(resultsDir).isDirectory()) return 0;
-		entries = readdirSync(resultsDir, { withFileTypes: true });
-	} catch {
-		return 0;
-	}
+	const entries = readPlainDirEntries(resultsDir);
+	if (!entries) return 0;
 	const artifacts = entries
 		.filter((entry) => entry.isFile() && !entry.isSymbolicLink() && RESULT_ARTIFACT_NAME.test(entry.name))
 		.flatMap((entry) => {
@@ -168,13 +170,20 @@ function pruneResultArtifacts(
 		})
 		.sort((left, right) => right.mtimeMs - left.mtimeMs);
 
+	let keptCount = 0;
 	let keptBytes = 0;
 	let freedBytes = 0;
-	for (const [index, artifact] of artifacts.entries()) {
+	for (const artifact of artifacts) {
+		if (options.keep?.(artifact.path)) {
+			keptCount++;
+			keptBytes += artifact.size;
+			continue;
+		}
 		const expired = now - artifact.mtimeMs > maxAgeMs;
-		const overCount = index >= maxFiles;
-		const overBytes = index > 0 && keptBytes + artifact.size > maxBytes;
+		const overCount = keptCount >= maxFiles;
+		const overBytes = keptCount > 0 && keptBytes + artifact.size > maxBytes;
 		if (!expired && !overCount && !overBytes) {
+			keptCount++;
 			keptBytes += artifact.size;
 			continue;
 		}
@@ -212,7 +221,12 @@ function resultArtifactProjectKey(cwd?: string): string {
 	return `${slug}-${digest}`;
 }
 
-export function writeResultArtifact(output: string, agentName: string, resultsRoot: string): string {
+export function writeResultArtifact(
+	output: string,
+	agentName: string,
+	resultsRoot: string,
+	options?: { keep?: (path: string) => boolean },
+): string {
 	const safeName = agentName.replace(/[^\w.-]+/g, "_") || "agent";
 	const unique = `pi-subagent-${Date.now()}-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
 	const filePath = join(resultsRoot, `${unique}-${safeName}.md`);
@@ -226,7 +240,7 @@ export function writeResultArtifact(output: string, agentName: string, resultsRo
 			throw error;
 		}
 	}
-	pruneResultArtifacts(resultsRoot);
+	pruneResultArtifacts(resultsRoot, options);
 	return filePath;
 }
 
@@ -322,18 +336,7 @@ interface RunSingleOptions {
 function controlledDisposition(options: RunSingleOptions, base?: SingleResult): SingleResult | undefined {
 	const control = options.control;
 	if (!control?.isStopRequested()) return undefined;
-	const result: SingleResult = base ?? {
-		agent: options.agentName,
-		task: control.getObjective(),
-		exitCode: 0,
-		messages: [],
-		stderr: "",
-		usage: emptyUsage(),
-		model: options.agent.model,
-		thinking: options.thinkingLevel,
-		sessionId: options.sessionId,
-		sessionDir: options.sessionDir,
-	};
+	const result = base ?? abortedBeforeLaunchResult(options);
 	result.task = control.getObjective();
 	result.exitCode = 1;
 	result.stopReason = "aborted";

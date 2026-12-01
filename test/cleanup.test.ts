@@ -4,7 +4,7 @@ import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/prom
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { cleanupLegacySubagentsRoot, formatBytes, measureDurableUsage, measureStorageUsage, resetAutomaticCleanupClock, runAutomaticCleanup, runStorageCleanup } from "../src/isolation/cleanup.ts";
+import { cleanupLegacySubagentsRoot, formatBytes, measureDurableUsage, measureStorageUsage, noteAutomaticCleanupRun, runAutomaticCleanup, runStorageCleanup } from "../src/isolation/cleanup.ts";
 import { acquireDirectoryOccupancyLock, sweepProjectTempDirs } from "../src/isolation/temp-hygiene.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
@@ -157,7 +157,9 @@ describe("automatic cleanup", () => {
 			const live = join(root, "pi-subagent-session-live");
 			for (const dir of [settled, parked, live]) {
 				await mkdir(dir, { recursive: true });
+				await writeFile(join(dir, "owner.json"), JSON.stringify({ pid: process.pid, createdAt: 1 }));
 				await writeFile(join(dir, "transcript.jsonl"), "x".repeat(2_048));
+				utimesSync(join(dir, "owner.json"), old, old);
 				utimesSync(join(dir, "transcript.jsonl"), old, old);
 				utimesSync(dir, old, old);
 			}
@@ -168,7 +170,7 @@ describe("automatic cleanup", () => {
 					[2, thread(2, "running", live)],
 				]),
 			};
-			resetAutomaticCleanupClock();
+			noteAutomaticCleanupRun(0);
 			const result = await runAutomaticCleanup(runtime, { force: true });
 			assert.equal(result.skipped, false);
 			assert.ok(result.freedBytes > 0, "the settled session is reclaimed");
@@ -239,7 +241,7 @@ describe("automatic cleanup", () => {
 	it("paces settlement-triggered passes instead of sweeping on every run", async () => {
 		await fixture(async (configPath) => {
 			const runtime = { configPath, threads: new Map<number, SubagentThread>() };
-			resetAutomaticCleanupClock();
+			noteAutomaticCleanupRun(0);
 			assert.equal((await runAutomaticCleanup(runtime)).skipped, false);
 			assert.equal((await runAutomaticCleanup(runtime)).skipped, true);
 		});
@@ -293,7 +295,7 @@ describe("automatic cleanup", () => {
 				usage: emptyUsage(),
 				projectCwd: cwd,
 			};
-			formatRuntimeCompletionBlock(runtime, result, 10, cwd);
+			formatRuntimeCompletionBlock(runtime, result, cwd);
 			assert.ok(result.resultFile && existsSync(result.resultFile));
 			assert.equal(runtime.resultFiles.size, 1);
 
@@ -469,7 +471,7 @@ describe("automatic cleanup", () => {
 			// Re-create expired flat session and confirm automatic cleanup reclaims only the unreferenced file.
 			await writeFile(expiredFile, "expired\n".repeat(100));
 			utimesSync(expiredFile, oldDate, oldDate);
-			resetAutomaticCleanupClock();
+			noteAutomaticCleanupRun(0);
 			const auto = await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true });
 			assert.equal(auto.skipped, false);
 			assert.equal(existsSync(parkedFile), true, "manifest-claimed flat session stays protected");
@@ -506,6 +508,44 @@ describe("automatic cleanup", () => {
 			assert.equal(existsSync(deadPrompt), false);
 			assert.equal(existsSync(deadLock), false);
 			assert.equal(existsSync(livePrompt), true);
+		});
+	});
+
+	it("protects current-session resultFiles across automatic sweeps, 100-file pruning, and manual cleanup of active runs", async () => {
+		await fixture(async (configPath, cwd) => {
+			const runtime = createRuntime({ getActiveTools: () => [], getAllTools: () => [], on: () => undefined } as unknown as ExtensionAPI, configPath);
+			const resultsRoot = join(getProjectRoot(configPath, cwd), "results");
+			const protectedResult = writeResultArtifact("protected session output\n", "worker", resultsRoot);
+			runtime.retainResultFile(protectedResult);
+			const staleUnreferenced = writeResultArtifact("old unreferenced output\n", "researcher", resultsRoot);
+
+			const future = Date.now() + PROJECT_ROOT_MAX_AGE_MS + 60_000;
+			noteAutomaticCleanupRun(0);
+			await runAutomaticCleanup(runtime, { force: true, now: future });
+			assert.equal(existsSync(protectedResult), true, "automatic cleanup preserves current-session resultFiles");
+			assert.equal(existsSync(staleUnreferenced), false, "automatic cleanup reclaims aged unreferenced results");
+
+			const overflowVictim = writeResultArtifact("overflow victim\n", "worker", resultsRoot);
+			for (let i = 0; i < 105; i++) {
+				writeResultArtifact(`burst-${i}\n`, "worker", resultsRoot, { keep: (path) => runtime.resultFiles.has(path) });
+			}
+			assert.equal(existsSync(protectedResult), true, "100-file cap must not evict current-session resultFiles");
+			assert.equal(existsSync(overflowVictim), false, "100-file cap still evicts older unprotected files");
+
+			const activeResult = writeResultArtifact("active thread result\n", "worker", resultsRoot);
+			const activeThread = thread(1, "running", join(getProjectRoot(configPath, cwd), "sessions", "pi-subagent-session-active"));
+			activeThread.cwd = cwd;
+			activeThread.lastResult = { agent: "worker", task: "active", exitCode: -1, messages: [], stderr: "", usage: emptyUsage(), resultFile: activeResult };
+			runtime.threads.set(1, activeThread);
+			const settledThread = thread(2, "completed", join(getProjectRoot(configPath, cwd), "sessions", "pi-subagent-session-done"));
+			settledThread.cwd = cwd;
+			settledThread.lastResult = { agent: "worker", task: "done", exitCode: 0, messages: [], stderr: "", usage: emptyUsage(), resultFile: protectedResult };
+			runtime.threads.set(2, settledThread);
+
+			await runStorageCleanup(configPath, { now: future, runtime });
+			assert.equal(existsSync(activeResult), true, "/subagents-cleanup keeps non-settled thread result files");
+			assert.equal(existsSync(protectedResult), false, "/subagents-cleanup reclaims settled thread result files");
+			await runtime.shutdown();
 		});
 	});
 });

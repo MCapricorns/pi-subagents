@@ -12,11 +12,7 @@ const MAX_WIDGET_LINES = 10;
 const SEPARATOR = " · ";
 
 function worktreeBadge(run: RunView): string | undefined {
-	if (run.isolation !== "worktree") return undefined;
-	const state = run.integrationStatus;
-	const suffix = state === "finalizing" ? "applying" : state === "integrated" ? "applied"
-		: state === "no_changes" ? "clean" : state === "retained" ? "retained" : undefined;
-	return "worktree:" + (run.worktreeId ?? "?") + (suffix ? " " + suffix : "");
+	return run.isolation === "worktree" && run.integrationStatus === "retained" ? "apply failed" : undefined;
 }
 
 /** Identity owns at least half the row. Drop telemetry before losing it. */
@@ -118,7 +114,7 @@ function renderBoard(rows: TaskRow[], theme: Theme, width: number, overview: str
 	}
 	const hiddenTasks = rows.length - ordered.length;
 	if (hiddenTasks > 0) {
-		lines.push(theme.fg("dim", "… +" + hiddenTasks + " tasks"));
+		lines.push(theme.fg("dim", "… +" + hiddenTasks + (hiddenTasks === 1 ? " task" : " tasks")));
 	}
 	return lines.map((line) => truncateToWidth(line, width, "…"));
 }
@@ -132,7 +128,7 @@ export function formatSubagentWidgetLines(
 	const rows = visible.map((run) => runRow(run, theme, width, now));
 	const states = new Map<string, number>();
 	for (const row of rows) states.set(row.state, (states.get(row.state) ?? 0) + 1);
-	const counts = ["failed", "interrupting", "running", "applying", "starting"]
+	const counts = ["failed", "stopping", "running", "applying", "starting", "queued"]
 		.filter((state) => states.has(state)).map((state) => states.get(state) + " " + state);
 	const overview = theme.bold("Subagents") + theme.fg("dim", "  " + counts.join(SEPARATOR));
 	return renderBoard(rows, theme, width, overview);

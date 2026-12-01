@@ -9,14 +9,15 @@
  * - Same-turn tool batches cannot collide across main tools and subagent dispatches.
  */
 
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ToolCallEvent, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
+import { normalizeTaskText } from "../delegation/prompt.ts";
 import { getSubagentsRoot } from "../execution/spawn.ts";
 import { comparablePath } from "../isolation/managed-paths.ts";
 import { isPathInside } from "../isolation/worktree.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
-import { statusDisplayState } from "./thread-shared.ts";
+import { isActiveOrParkedThread, isActiveThread, statusDisplayState } from "./thread-shared.ts";
 
 interface ExtractedTargets {
 	files: Set<string>;
@@ -37,11 +38,6 @@ interface PendingDispatchTask {
 	writeTargets: ExtractedTargets;
 }
 
-interface PendingDispatchEntry {
-	toolCallId: string;
-	tasks: PendingDispatchTask[];
-}
-
 interface TurnMainActivity {
 	readFiles: Set<string>;
 	writtenFiles: Set<string>;
@@ -55,7 +51,7 @@ interface InFlightMainAction {
 
 interface LeaseGuardState {
 	threadLeases: Map<number, LiveThreadLease>;
-	pendingDispatches: Map<string, PendingDispatchEntry>;
+	pendingDispatches: Map<string, PendingDispatchTask[]>;
 	mainActivity: TurnMainActivity;
 	inFlightMainActions: Map<string, InFlightMainAction>;
 }
@@ -82,10 +78,6 @@ function getState(runtime: SubagentRuntime): LeaseGuardState {
 
 function emptyTargets(): ExtractedTargets {
 	return { files: new Set(), dirs: new Set() };
-}
-
-function normalizedText(text: string): string {
-	return text.replace(/\s+/gu, " ").trim();
 }
 
 function isSameOrInside(parent: string, child: string): boolean {
@@ -163,6 +155,14 @@ function classifyPathToken(token: string, cwd: string): { path: string; kind: "f
 	const lastSegment = cleaned.split(/[\\/]/u).filter(Boolean).at(-1) ?? "";
 	const hasExtension = /\.[A-Za-z0-9]{1,10}$/u.test(lastSegment) && !lastSegment.startsWith(".");
 
+	const resolved = resolve(cwd, cleaned);
+	let existingStat: ReturnType<typeof statSync> | undefined;
+	try {
+		existingStat = statSync(resolved, { throwIfNoEntry: false });
+	} catch {
+		/* ignore stat errors */
+	}
+
 	if (hasSlash && !trailingSlash && !hasExtension) {
 		// Reject prose slash pairs such as TUI/RPC, read/write, 3/5 and single-segment
 		// slash commands/routes (/subagents-cleanup, /api) unless explicitly prefixed
@@ -170,29 +170,16 @@ function classifyPathToken(token: string, cwd: string): { path: string; kind: "f
 		const explicitRel = /^(?:\.{1,2}[\\/]|[A-Za-z]:[\\/])/u.test(cleaned);
 		const leadingSlash = cleaned.startsWith("/");
 		const segmentCount = cleaned.split(/[\\/]/u).filter(Boolean).length;
-		const resolved = resolve(cwd, cleaned);
-		if (existsSync(resolved)) {
-			try {
-				const st = statSync(resolved);
-				return { path: comparablePath(resolved), kind: st.isDirectory() ? "dir" : "file" };
-			} catch {
-				/* fall back to structural classification */
-			}
+		if (existingStat) {
+			return { path: comparablePath(resolved), kind: existingStat.isDirectory() ? "dir" : "file" };
 		}
 		if (leadingSlash && segmentCount < 2) return undefined;
 		if (!explicitRel && !leadingSlash && segmentCount < 3) return undefined;
 	}
 
-	const resolved = resolve(cwd, cleaned);
 	if (trailingSlash) return { path: comparablePath(resolved), kind: "dir" };
 	if (hasExtension) return { path: comparablePath(resolved), kind: "file" };
-	if (existsSync(resolved)) {
-		try {
-			if (statSync(resolved).isDirectory()) return { path: comparablePath(resolved), kind: "dir" };
-		} catch {
-			/* ignore stat errors */
-		}
-	}
+	if (existingStat?.isDirectory()) return { path: comparablePath(resolved), kind: "dir" };
 	return { path: comparablePath(resolved), kind: "file" };
 }
 
@@ -385,23 +372,20 @@ function extractBriefTargetsSingle(task: string, cwd: string, mode: "read" | "wr
 	const explicitOut = emptyTargets();
 	const fallbackSentences: string[] = [];
 
+	const collectRead = (text: string): void => {
+		const kept = stripNegativeTail(text);
+		if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
+	};
+	const collectSection = (kind: SectionKind, text: string): void => {
+		if (kind === "negative") return;
+		if (mode === "read") collectRead(text);
+		else if (kind === "explicit-write") collectExplicitWriteSegment(text, cwd, explicitOut);
+	};
+
 	const processSentence = (sentence: string): void => {
 		const inlineHeader = parseSectionHeader(sentence);
 		if (inlineHeader) {
-			if (inlineHeader.kind === "negative") return;
-			if (inlineHeader.kind === "non-write") {
-				if (mode === "read") {
-					const kept = stripNegativeTail(inlineHeader.remainder);
-					if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
-				}
-				return;
-			}
-			if (mode === "read") {
-				const kept = stripNegativeTail(inlineHeader.remainder);
-				if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
-			} else {
-				collectExplicitWriteSegment(inlineHeader.remainder, cwd, explicitOut);
-			}
+			collectSection(inlineHeader.kind, inlineHeader.remainder);
 			return;
 		}
 		const kept = stripNegativeTail(sentence);
@@ -447,17 +431,7 @@ function extractBriefTargetsSingle(task: string, cwd: string, mode: "read" | "wr
 					processSentence(part);
 					continue;
 				}
-				if (header.kind === "explicit-write") {
-					if (mode === "read") {
-						const kept = stripNegativeTail(part);
-						if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
-					} else {
-						collectExplicitWriteSegment(part, cwd, explicitOut);
-					}
-				} else if (header.kind === "non-write" && mode === "read") {
-					const kept = stripNegativeTail(part);
-					if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
-				}
+				collectSection(header.kind, part);
 			}
 			for (const extra of sentences.slice(1)) processSentence(extra);
 			activeSection = sentences.length <= 1 && !delegatedSemicolon
@@ -474,19 +448,7 @@ function extractBriefTargetsSingle(task: string, cwd: string, mode: "read" | "wr
 
 		if (activeSection) {
 			activeSection.hasItems = true;
-			if (activeSection.kind === "negative") continue;
-			if (activeSection.kind === "non-write") {
-				if (mode === "write") continue;
-				const kept = stripNegativeTail(trimmed);
-				if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
-				continue;
-			}
-			if (mode === "read") {
-				const kept = stripNegativeTail(trimmed);
-				if (kept) collectPathsFromSegment(kept, cwd, readOut, false, true);
-			} else {
-				collectExplicitWriteSegment(trimmed, cwd, explicitOut);
-			}
+			collectSection(activeSection.kind, trimmed);
 			continue;
 		}
 
@@ -554,7 +516,7 @@ function buildSearchSignature(toolName: string, resolvedPath: string, args: unkn
 	const record = args as Record<string, unknown>;
 	if (toolName === "ls") return `ls|${resolvedPath}`;
 	if (toolName === "grep" || toolName === "find") {
-		const pattern = typeof record.pattern === "string" ? normalizedText(record.pattern) : "";
+		const pattern = typeof record.pattern === "string" ? normalizeTaskText(record.pattern) : "";
 		return `${toolName}|${resolvedPath}|${pattern}`;
 	}
 	return undefined;
@@ -613,16 +575,11 @@ export function clearThreadLease(runtime: SubagentRuntime, runId: number): void 
 }
 
 function isLiveLeaseThread(thread: Pick<SubagentThread, "state" | "lifecycleOperation" | "retired">): boolean {
-	if (thread.retired) return false;
-	return thread.lifecycleOperation !== undefined
-		|| thread.state === "queued"
-		|| thread.state === "running"
-		|| thread.state === "interrupting";
+	return !thread.retired && isActiveThread(thread);
 }
 
 function isWriteConflictThread(thread: Pick<SubagentThread, "state" | "lifecycleOperation" | "retired">): boolean {
-	if (thread.retired) return false;
-	return isLiveLeaseThread(thread) || thread.state === "parked";
+	return !thread.retired && isActiveOrParkedThread(thread);
 }
 
 function targetSetOverlaps(left: ExtractedTargets, right: ExtractedTargets): string | undefined {
@@ -686,6 +643,10 @@ interface WriteScopeOwners {
 	blocked?: string;
 }
 
+function interruptedOwnerMessage(id: number, path: string): string {
+	return `Interrupted run #${id} (worker) still owns writes to ${path}. Inspect it with subagent_status, or retire it with subagent_stop({ id: "${id}" }) before another worker takes that path.`;
+}
+
 /** Find the workers a new worker brief must wait for. Rejection is reserved for
  * interrupted owners: waiting is cheaper than making main rewrite the brief.
  * Pass `beforeRunId` when re-checking from inside a queued run so only earlier
@@ -716,7 +677,7 @@ export function findWriteScopeOwners(
 		if (isLiveLeaseThread(thread)) {
 			owners.waitFor.push({ id: thread.id, path: label });
 		} else if (!owners.blocked) {
-			owners.blocked = `Interrupted run #${thread.id} (worker) still owns writes to ${label}. Inspect it with subagent_status, or retire it with subagent_stop({ id: "${thread.id}" }) before another worker takes that path.`;
+			owners.blocked = interruptedOwnerMessage(thread.id, label);
 		}
 	}
 	return owners;
@@ -746,7 +707,7 @@ export function findUnresolvedWriteOwner(
 		const owner = runtime.threads.get(id);
 		if (!owner) continue;
 		if (owner.state === "parked" && !owner.retired) {
-			return `Interrupted run #${owner.id} (worker) still owns writes to ${path}. Inspect it with subagent_status, or retire it with subagent_stop({ id: "${owner.id}" }) before another worker takes that path.`;
+			return interruptedOwnerMessage(owner.id, path);
 		}
 		if (owner.lastResult?.integrationStatus === "retained") {
 			return `Run #${owner.id} (worker) failed to integrate its worktree changes for ${path} (retained for recovery). Inspect it with subagent_status before another worker edits that path.`;
@@ -759,21 +720,6 @@ export function findUnresolvedWriteOwner(
  * have been replaced (stop, settlement) without a fresh resolution. */
 const WRITE_OWNER_RECHECK_MS = 2_000;
 
-function settledAbortedOrTimedOut(promise: Promise<unknown>, signal: AbortSignal, ms: number): Promise<void> {
-	if (signal.aborted) return Promise.resolve();
-	return new Promise<void>((resolve) => {
-		const done = (): void => {
-			clearTimeout(timer);
-			signal.removeEventListener("abort", done);
-			resolve();
-		};
-		const timer = setTimeout(done, ms);
-		timer.unref?.();
-		signal.addEventListener("abort", done, { once: true });
-		promise.then(done, done);
-	});
-}
-
 /** Wait until every owner has settled, including worktree integration, so the
  * waiting run starts from the integrated result. Owners always started before
  * the waiter, so waits never form a cycle. */
@@ -785,15 +731,56 @@ export async function waitForWriteOwners(
 	for (const id of ownerIds) {
 		const owner = runtime.threads.get(id);
 		if (!owner) continue;
+		let watched: Promise<void> | undefined;
+		let wake: (() => void) | undefined;
+		const notify = (): void => {
+			wake?.();
+		};
 		while (!signal.aborted && runtime.threads.get(id) === owner && (owner.lifecycleOperation !== undefined || isLiveLeaseThread(owner))) {
-			await settledAbortedOrTimedOut(owner.generationCompletion, signal, WRITE_OWNER_RECHECK_MS);
+			const completion = owner.generationCompletion;
+			if (completion !== watched) {
+				watched = completion;
+				completion.then(notify, notify);
+			}
+			await new Promise<void>((resolve) => {
+				const done = (): void => {
+					clearTimeout(timer);
+					signal.removeEventListener("abort", done);
+					if (wake === done) wake = undefined;
+					resolve();
+				};
+				wake = done;
+				const timer = setTimeout(done, WRITE_OWNER_RECHECK_MS);
+				timer.unref?.();
+				signal.addEventListener("abort", done, { once: true });
+			});
 		}
 	}
 }
 
-export function releasePendingDispatch(runtime: SubagentRuntime, toolCallId: string | undefined): void {
-	if (!toolCallId) return;
+export function releasePendingDispatch(runtime: SubagentRuntime, toolCallId: string): void {
 	guardStates.get(runtime)?.pendingDispatches.delete(toolCallId);
+}
+
+function runOwnerLabel(thread: Pick<SubagentThread, "id" | "agentName" | "state" | "lifecycleOperation" | "retired">): string {
+	return `Run #${thread.id} (${thread.agentName}, ${statusDisplayState(thread)})`;
+}
+
+function findPendingOwner(
+	state: LeaseGuardState,
+	targetPath: string,
+	workersOnly: boolean,
+): { ownerLabel: string } | undefined {
+	for (const tasks of state.pendingDispatches.values()) {
+		for (const item of tasks) {
+			if (workersOnly && item.agent !== "worker") continue;
+			const targets = item.agent === "worker" ? item.writeTargets : item.readTargets;
+			if (targetCoversPath(targets, targetPath)) {
+				return { ownerLabel: `A pending ${item.agent} dispatch in this turn` };
+			}
+		}
+	}
+	return undefined;
 }
 
 function findThreadWriteOwner(
@@ -805,17 +792,10 @@ function findThreadWriteOwner(
 		if (thread.agentName !== "worker" || !isLiveLeaseThread(thread)) continue;
 		const live = state.threadLeases.get(thread.id);
 		if (live?.writtenFiles.has(targetPath) || targetCoversPath(extractBriefTargets(thread.task, thread.cwd, "write"), targetPath)) {
-			return { ownerLabel: `Run #${thread.id} (worker, ${statusDisplayState(thread)})` };
+			return { ownerLabel: runOwnerLabel(thread) };
 		}
 	}
-	for (const pending of state.pendingDispatches.values()) {
-		for (const item of pending.tasks) {
-			if (item.agent === "worker" && targetCoversPath(item.writeTargets, targetPath)) {
-				return { ownerLabel: "A pending worker dispatch in this turn" };
-			}
-		}
-	}
-	return undefined;
+	return findPendingOwner(state, targetPath, true);
 }
 
 function findThreadReadOwner(
@@ -831,18 +811,10 @@ function findThreadReadOwner(
 		const ownedByResearcher = thread.agentName !== "worker"
 			&& (live?.inspectedFiles.has(targetPath) || targetCoversPath(extractBriefTargets(thread.task, thread.cwd, "read"), targetPath));
 		if (ownedByWorker || ownedByResearcher) {
-			return { ownerLabel: `Run #${thread.id} (${thread.agentName}, ${statusDisplayState(thread)})` };
+			return { ownerLabel: runOwnerLabel(thread) };
 		}
 	}
-	for (const pending of state.pendingDispatches.values()) {
-		for (const item of pending.tasks) {
-			const targets = item.agent === "worker" ? item.writeTargets : item.readTargets;
-			if (targetCoversPath(targets, targetPath)) {
-				return { ownerLabel: `A pending ${item.agent} dispatch in this turn` };
-			}
-		}
-	}
-	return undefined;
+	return findPendingOwner(state, targetPath, false);
 }
 
 function patternMatchesTask(task: string, pattern: string): boolean {
@@ -863,7 +835,7 @@ function findThreadSearchOwner(
 		if (!isLiveLeaseThread(thread)) continue;
 		const live = state.threadLeases.get(thread.id);
 		if (signature && live?.searchSignatures.has(signature)) {
-			return { ownerLabel: `Run #${thread.id} (${thread.agentName}, ${statusDisplayState(thread)})` };
+			return { ownerLabel: runOwnerLabel(thread) };
 		}
 		if (
 			thread.agentName !== "worker"
@@ -871,26 +843,26 @@ function findThreadSearchOwner(
 			&& isSameOrInside(thread.cwd, resolvedPath)
 			&& patternMatchesTask(thread.task, pattern)
 		) {
-			return { ownerLabel: `Run #${thread.id} (${thread.agentName}, ${statusDisplayState(thread)})` };
+			return { ownerLabel: runOwnerLabel(thread) };
 		}
 		if (explicitSubPath) {
 			const targets = extractBriefTargets(thread.task, thread.cwd, thread.agentName === "worker" ? "write" : "read");
 			if (targetCoversPath(targets, resolvedPath)) {
-				return { ownerLabel: `Run #${thread.id} (${thread.agentName}, ${statusDisplayState(thread)})` };
+				return { ownerLabel: runOwnerLabel(thread) };
 			}
 		}
 	}
-	if (explicitSubPath) {
-		for (const pending of state.pendingDispatches.values()) {
-			for (const item of pending.tasks) {
-				const targets = item.agent === "worker" ? item.writeTargets : item.readTargets;
-				if (targetCoversPath(targets, resolvedPath)) {
-					return { ownerLabel: `A pending ${item.agent} dispatch in this turn` };
-				}
-			}
-		}
-	}
-	return undefined;
+	return explicitSubPath ? findPendingOwner(state, resolvedPath, false) : undefined;
+}
+
+function pendingTask(agent: string, task: string, cwd: string): PendingDispatchTask {
+	return {
+		agent,
+		task,
+		cwd,
+		readTargets: extractBriefTargets(task, cwd, "read"),
+		writeTargets: agent === "worker" ? extractBriefTargets(task, cwd, "write") : emptyTargets(),
+	};
 }
 
 function extractSubagentCandidates(
@@ -904,25 +876,12 @@ function extractSubagentCandidates(
 			if (!raw || typeof raw !== "object") return undefined;
 			const item = raw as Record<string, unknown>;
 			if (typeof item.agent !== "string" || typeof item.task !== "string" || !item.task.trim()) return undefined;
-			const taskCwd = resolve(baseCwd, typeof item.cwd === "string" ? item.cwd : ".");
-			tasks.push({
-				agent: item.agent,
-				task: item.task,
-				cwd: taskCwd,
-				readTargets: extractBriefTargets(item.task, taskCwd, "read"),
-				writeTargets: item.agent === "worker" ? extractBriefTargets(item.task, taskCwd, "write") : emptyTargets(),
-			});
+			tasks.push(pendingTask(item.agent, item.task, resolve(baseCwd, typeof item.cwd === "string" ? item.cwd : ".")));
 		}
 		return tasks;
 	}
 	if (typeof input.agent === "string" && typeof input.task === "string" && input.task.trim()) {
-		return [{
-			agent: input.agent,
-			task: input.task,
-			cwd: baseCwd,
-			readTargets: extractBriefTargets(input.task, baseCwd, "read"),
-			writeTargets: input.agent === "worker" ? extractBriefTargets(input.task, baseCwd, "write") : emptyTargets(),
-		}];
+		return [pendingTask(input.agent, input.task, baseCwd)];
 	}
 	return undefined;
 }
@@ -938,13 +897,13 @@ function evaluateSubagentCall(
 	if (!candidates) return undefined;
 
 	for (const candidate of candidates) {
-		const taskKey = normalizedText(candidate.task);
+		const taskKey = normalizeTaskText(candidate.task);
 		const cwdKey = comparablePath(candidate.cwd);
 
-		for (const [pendingId, pending] of state.pendingDispatches.entries()) {
+		for (const [pendingId, pendingTasks] of state.pendingDispatches.entries()) {
 			if (pendingId === event.toolCallId) continue;
-			for (const other of pending.tasks) {
-				if (comparablePath(other.cwd) === cwdKey && normalizedText(other.task) === taskKey) {
+			for (const other of pendingTasks) {
+				if (comparablePath(other.cwd) === cwdKey && normalizeTaskText(other.task) === taskKey) {
 					return {
 						block: true,
 						reason: "Another subagent call in this same turn already dispatches this exact phase. Avoid duplicate dispatches.",
@@ -976,10 +935,7 @@ function evaluateSubagentCall(
 		}
 	}
 
-	state.pendingDispatches.set(event.toolCallId, {
-		toolCallId: event.toolCallId,
-		tasks: candidates,
-	});
+	state.pendingDispatches.set(event.toolCallId, candidates);
 	return undefined;
 }
 
@@ -1011,7 +967,7 @@ export function evaluateMainToolCall(
 
 	if (event.toolName === "subagent_message") {
 		const id = typeof event.input.id === "number" ? event.input.id : undefined;
-		const message = typeof event.input.message === "string" ? normalizedText(event.input.message) : "";
+		const message = typeof event.input.message === "string" ? normalizeTaskText(event.input.message) : "";
 		if (id !== undefined && message) {
 			const key = `${id}|${message}`;
 			if (state.mainActivity.pendingSteers.has(key)) {
@@ -1070,7 +1026,7 @@ export function evaluateMainToolCall(
 		const explicitSubPath = effectivePath.length > 0 && resolved !== comparablePath(resolve(cwd));
 		const signature = buildSearchSignature(event.toolName, resolved, event.input);
 		const inputRecord = event.input as Record<string, unknown>;
-		const pattern = typeof inputRecord.pattern === "string" ? normalizedText(inputRecord.pattern) : "";
+		const pattern = typeof inputRecord.pattern === "string" ? normalizeTaskText(inputRecord.pattern) : "";
 		const owner = findThreadSearchOwner(runtime, state, resolved, signature, pattern, explicitSubPath);
 		if (owner) {
 			return {
