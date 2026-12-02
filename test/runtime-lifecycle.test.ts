@@ -198,6 +198,14 @@ describe("completion delivery ownership", () => {
 			runtime.completionBatcher.flush();
 			assert.equal(sent.length, 1);
 			assert.deepEqual(sent[0]?.options, { deliverAs: "steer", triggerTurn: true });
+
+			// Releasing an unsettled awaited run to background delivers it when it later finishes.
+			runtime.claimRunDelivery(3, "await");
+			runtime.releaseAwaitToBackground([3]);
+			runtime.publishRunCompletion(3, completion("researcher"), false);
+			runtime.completionBatcher.flush();
+			assert.equal(sent.length, 2);
+			assert.match(sent[1]?.message.content, /researcher completed/);
 		} finally {
 			await runtime.shutdown();
 			monitor.clear();

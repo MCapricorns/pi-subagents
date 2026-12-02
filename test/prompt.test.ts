@@ -55,7 +55,7 @@ describe("renderSections", () => {
 		assert.match(directive, /Don't split tightly coupled edits across workers, and don't dispatch when writing the brief costs more than doing the step/u);
 		assert.match(directive, /Questions and review-only requests authorize research, not edits/u);
 		assert.match(directive, /Main owns the plan, review, final checks, and the answer/u);
-		assert.match(directive, /Read each run's result file; treat worker "done" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence/u);
+		assert.match(directive, /Read each run's result file as soon as it arrives — don't wait for siblings; treat worker "done" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence/u);
 		assert.match(directive, /Never sleep or poll; call delegation tools directly, outside `codemode`/u);
 		assert.match(directive, /Default to one `subagent\(\{ agent, task \}\)` run; use `subagent\(\{ tasks \}\)` \(5 max\) only for genuinely independent phases/u);
 		assert.match(directive, /disjoint files.*keep related edits with their tests in one worker/u);
@@ -63,7 +63,7 @@ describe("renderSections", () => {
 		assert.match(directive, /Reuse child findings and passing checks.*never redo or re-delegate finished work/u);
 		assert.match(directive, /Children see none of this conversation and may run on smaller models/u);
 		assert.match(directive, /Research: question, sources, evidence, and what the answer will decide\. Implementation: `Owned paths:`/u);
-		assert.match(directive, /Use `wait: true` only when the next step needs the result/u);
+		assert.match(directive, /Omit `wait` for concurrent runs \(use `wait: true` only for one blocking run when nothing else is left\)/u);
 		assert.match(directive, /Prefer `subagent_message` to steer a running child or send fixes to a completed run/u);
 		assert.doesNotMatch(directive, /Before an authorized push/u);
 		assert.doesNotMatch(directive, /workflow/iu);
@@ -142,6 +142,7 @@ describe("renderSections", () => {
 		assert.doesNotMatch(single, /#18|#19|#20/u);
 		assert.match(single, /Do only work that touches none of these runs' files/u);
 		assert.match(single, /end your turn now with no tool calls and no polling/u);
+		assert.match(single, /Each result arrives as soon as its run finishes; read it right away\./u);
 		assert.doesNotMatch(single, /never blocks|dispatch more|keep working/u);
 	});
 

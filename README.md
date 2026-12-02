@@ -114,9 +114,10 @@ flowchart LR
    `subagent({ tasks })` only for genuinely independent tasks on separate files.
    Main keeps working on unrelated files or ends its turn.
 3. **Review.** Each finished run writes its full output to a file and sends a
-   short summary back to main after any worktree diff is applied. Main reads
-   the result file and checks the real diff, callers, and check results. A
-   worker's "done" is a handoff, not approval.
+   short summary back to main as soon as it finishes (after any worktree diff
+   is applied). Main reads each result file right away instead of waiting for
+   other running siblings, and checks the real diff, callers, and check
+   results. A worker's "done" is a handoff, not approval.
 4. **Correct or accept.** Fixes go back to the same worker via its saved
    session. Main owns final checks, commits, and the answer.
 
@@ -153,7 +154,11 @@ subagent({
 | `subagent_stop({ id })` / `subagent_stop({ all: true })` | Stop one run or all active runs in this session |
 
 - `wait` is off by default in interactive sessions (runs work in the background
-  and wake main when finished) and on in print/JSON sessions.
+  and each completion wakes main as soon as it finishes) and on in print/JSON
+  sessions. In interactive sessions, passing `wait: true` across concurrent runs
+  returns as soon as the first run finishes and leaves remaining runs in the
+  background so main can read each result right away; print/JSON sessions still
+  wait for the full batch before exiting.
 - The same task in the same directory cannot be dispatched twice while a run
   owns it; reuse its result or continue it with `subagent_message`.
 - Write locks come from explicit `Owned paths:` lines in the brief (otherwise

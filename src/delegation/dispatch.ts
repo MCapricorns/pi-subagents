@@ -218,12 +218,18 @@ async function mergeOverlappingWorkers(tasks: PreparedDispatchTask[]): Promise<M
 	return { tasks: result, notes };
 }
 
-function formatResultRow(result: SingleResult, theme: Theme, awaited = false): string {
+function formatResultRow(
+	result: SingleResult,
+	theme: Theme,
+	awaited = false,
+	backgroundIds?: ReadonlySet<number>,
+): string {
 	const pending = result.exitCode === -1;
+	const handedOff = pending && result.runId !== undefined && backgroundIds?.has(result.runId) === true;
 	const failed = !pending && isFailedResult(result);
-	const status = pending ? (awaited ? "incomplete" : "accepted")
+	const status = pending ? (handedOff ? "running in background" : awaited ? "incomplete" : "accepted")
 		: failed ? (result.runId === undefined ? "not started" : "failed") : "done";
-	const icon = statusIcon(pending ? (awaited ? "parked" : "queued") : failed ? "failed" : "done", theme);
+	const icon = statusIcon(pending ? (handedOff ? "running" : awaited ? "parked" : "queued") : failed ? "failed" : "done", theme);
 	const identity = result.runId === undefined ? result.agent : `#${result.runId} ${result.agent}`;
 	const error = getResultError(result);
 	const isolation = result.isolation === "worktree" ? formatWorktreeStatus(result.integrationStatus, result.integrationApplied) : undefined;
@@ -248,7 +254,7 @@ export function registerSubagentTool(
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
-		description: `Start researcher (read-only lookups) or worker (edits, tests, checks) runs in the background on their own models. Pass { agent, task } for one run (the default) or { tasks } for up to ${MAX_CONCURRENT_SUBAGENTS} independent runs. Workers edit a temporary Git worktree; the diff is applied to your checkout when the run ends. Unless wait is true, the call returns a receipt and each result arrives later as a message.`,
+		description: `Start researcher (read-only lookups) or worker (edits, tests, checks) runs in the background on their own models. Pass { agent, task } for one run (the default) or { tasks } for up to ${MAX_CONCURRENT_SUBAGENTS} independent runs. Workers edit a temporary Git worktree; the diff is applied to your checkout when the run ends. By default in interactive sessions, the call returns a receipt and each result arrives as soon as that run finishes; in interactive mode wait: true returns once the first run settles and leaves others in the background.`,
 		promptSnippet: "Delegate multi-step research (researcher) and bounded implementation/tests (worker, auto Git worktree) to background subagents on their own models",
 		promptGuidelines: [
 			"Prefer subagent over doing multi-file exploration, bounded implementation, test/doc writing, or check-fixing in main; default to a single subagent({ agent, task }) run.",
@@ -326,13 +332,24 @@ export function registerSubagentTool(
 				const details = makeDetails(mode)(results);
 				if (!wait) return { content: [{ type: "text", text: formatPhaseLeaseReceipt(ids, runtime.threads) + mergeNotes + failureNotes }], details };
 
-				const blocks = await awaitRunResultsAndFinalize(runtime, ids, signal, ctx.cwd, ctx, onUpdate
-					? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined);
+				const awaited = await awaitRunResultsAndFinalize(runtime, ids, signal, ctx.cwd, ctx, {
+					mode: ctx.hasUI === false ? "all" : "first",
+					onProgress: onUpdate ? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined,
+				});
+				const backgroundSet = new Set(awaited.backgroundIds);
 				const settled = results.map((result) => result.runId === undefined ? result : runtime.settledRuns.get(result.runId) ?? result);
+				const hasFailure = settled.some((result) =>
+					!(result.exitCode === -1 && result.runId !== undefined && backgroundSet.has(result.runId))
+					&& isFailedResult(result),
+				);
 				return {
-					content: [{ type: "text", text: blocks + mergeNotes + failureNotes }],
-					details: { ...makeDetails(mode)(settled), awaited: true },
-					...(signal?.aborted || settled.some(isFailedResult) ? { isError: true } : {}),
+					content: [{ type: "text", text: awaited.text + mergeNotes + failureNotes }],
+					details: {
+						...makeDetails(mode)(settled),
+						awaited: true,
+						...(awaited.backgroundIds.length > 0 ? { backgroundIds: awaited.backgroundIds } : {}),
+					},
+					...(signal?.aborted || hasFailure ? { isError: true } : {}),
 				};
 			} finally {
 				releasePendingDispatch(runtime, toolCallId);
@@ -375,7 +392,8 @@ export function registerSubagentTool(
 				const text = stripVTControlCharacters(result.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"));
 				return new Text(options.isPartial ? theme.fg("muted", text) : text, 0, 0);
 			}
-			return new Text(details.results.map((run) => formatResultRow(run, theme, details.awaited)).join("\n"), 0, 0);
+			const backgroundIds = details.backgroundIds?.length ? new Set(details.backgroundIds) : undefined;
+			return new Text(details.results.map((run) => formatResultRow(run, theme, details.awaited, backgroundIds)).join("\n"), 0, 0);
 		},
 	});
 }

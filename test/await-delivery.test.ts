@@ -38,6 +38,13 @@ async function harness(unavailableTask?: string) {
 	const runtime = createRuntime(pi, configPath);
 	const ids: number[] = [];
 	const routes: string[] = [];
+	const startWaiters: Array<() => void> = [];
+	const waitForStarts = (count: number): Promise<void> => ids.length >= count
+		? Promise.resolve()
+		: new Promise<void>((resolve) => {
+			const check = () => { if (ids.length >= count) resolve(); else startWaiters.push(check); };
+			startWaiters.push(check);
+		});
 	let stops = 0;
 	const thread = (id: number, task: string, state: "running" | "completed", cwd = root): SubagentThread => ({
 		id, generation: 1, agentName: "researcher", task, cwd, executionCwd: cwd,
@@ -62,12 +69,13 @@ async function harness(unavailableTask?: string) {
 			runtime.threads.set(id, current);
 			monitor.setStatus(id, "running");
 			started.resolve();
+			for (const notify of startWaiters.splice(0)) notify();
 			return { agent, task, runId: id, exitCode: -1, messages: [], stderr: "", usage: emptyUsage() };
 		},
 	} as unknown as DispatchCore;
 	registerSubagentTool(pi, runtime, core);
 	registerLookupTools(pi, runtime, core);
-	const finish = (id: number, failed = false) => {
+	const finish = (id: number, failed = false, immediate = true) => {
 		const current = runtime.threads.get(id)!;
 		const result: RunResult = {
 			agent: current.agentName, task: current.task, runId: id, exitCode: failed ? 1 : 0,
@@ -79,7 +87,7 @@ async function harness(unavailableTask?: string) {
 		current.control.markSettled();
 		runtime.registerRunResult(id, result);
 		monitor.setStatus(id, failed ? "failed" : "done");
-		runtime.publishRunCompletion(id, { agent: current.agentName, block: "Verified caller evidence" }, true);
+		runtime.publishRunCompletion(id, { runId: id, agent: current.agentName, block: "Verified caller evidence" }, immediate);
 	};
 	const invoke = (name: string, params: Record<string, unknown>, hasUI: boolean, signal = new AbortController().signal, updates: any[] = []) => {
 		const task = name === "subagent" ? { agent: "researcher", task: "Verify caller evidence" } : { id: 900, message: "Verify caller evidence", context: "summary" };
@@ -88,7 +96,7 @@ async function harness(unavailableTask?: string) {
 		});
 	};
 	return {
-		root, runtime, messages, stopSummaries, ids, routes, started, finish, invoke, stops: () => stops,
+		root, runtime, messages, stopSummaries, ids, routes, started, waitForStarts, finish, invoke, stops: () => stops,
 		renderDispatchResult: (result: unknown, options: { expanded: boolean; isPartial: boolean }) =>
 			tools.get("subagent").renderResult(result, options, theme).render(120).join("\n"),
 		renderDispatchCall: (params: unknown, expanded = false, width = Math.max(120, root.length + 80)) =>
@@ -103,7 +111,40 @@ async function harness(unavailableTask?: string) {
 	};
 }
 
-it("returns final states and failure evidence for an awaited parallel batch", async () => {
+it("returns final states and failure evidence for an awaited parallel batch in print/JSON", async () => {
+	const h = await harness();
+	try {
+		const updates: unknown[] = [];
+		const pending = h.invoke("subagent", { agent: undefined, task: undefined, tasks: [
+			{ agent: "researcher", task: "Inspect first caller" },
+			{ agent: "researcher", task: "Inspect second caller" },
+		] }, false, undefined, updates);
+		await h.started.promise;
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(h.ids.length, 2);
+		monitor.setIsolation(h.ids[0]!, "worktree", "finalizing");
+		const progress = h.renderDispatchResult(updates.at(-1), { expanded: false, isPartial: true });
+		assert.match(progress, /Waiting in-turn on 2 runs.*#\d+ applying.*#\d+ running/u);
+		monitor.setStatus(h.ids[0]!, "interrupting");
+		assert.match(h.renderDispatchResult(updates.at(-1), { expanded: false, isPartial: true }), /#\d+ stopping.*#\d+ running/u);
+		h.finish(h.ids[0]!);
+		let settled = false;
+		void pending.then(() => { settled = true; });
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(settled, false, "print/JSON batch must wait for every run before exiting");
+		h.finish(h.ids[1]!, true);
+		const result = await pending;
+		assert.equal(result.isError, true);
+		assert.deepEqual(result.details.results.map((entry: RunResult) => entry.exitCode), [0, 1]);
+		assert.match(result.content[0].text, /Caller verification failed/u);
+		assert.match(h.renderDispatchResult(result, { expanded: false, isPartial: false }), /failed · Caller verification failed/u);
+		assert.match(h.renderDispatchResult(result, { expanded: true, isPartial: false }), /result: /u);
+		assert.equal(readFileSync(h.runtime.settledRuns.get(h.ids[0]!)!.resultFile!, "utf8"), "Verified caller evidence");
+		assert.equal(h.messages.length, 0);
+	} finally { await h.cleanup(); }
+});
+
+it("returns on the first finished run for interactive wait: true batches and streams remaining runs via background delivery", async () => {
 	const h = await harness();
 	try {
 		const updates: unknown[] = [];
@@ -114,21 +155,143 @@ it("returns final states and failure evidence for an awaited parallel batch", as
 		await h.started.promise;
 		await new Promise<void>((resolve) => setImmediate(resolve));
 		assert.equal(h.ids.length, 2);
-		monitor.setIsolation(h.ids[0]!, "worktree", "finalizing");
 		const progress = h.renderDispatchResult(updates.at(-1), { expanded: false, isPartial: true });
-		assert.match(progress, /Waiting in-turn on 2 runs.*#\d+ applying.*#\d+ running/u);
-		monitor.setStatus(h.ids[0]!, "interrupting");
-		assert.match(h.renderDispatchResult(updates.at(-1), { expanded: false, isPartial: true }), /#\d+ stopping.*#\d+ running/u);
+		assert.match(progress, /Waiting for first of 2 runs.*#\d+ running.*#\d+ running/u);
+
+		h.finish(h.ids[0]!);
+		const result = await pending;
+		assert.equal(result.isError, undefined, "remaining background runs are not failures");
+		assert.deepEqual(result.details.backgroundIds, [h.ids[1]!]);
+		assert.match(result.content[0].text, new RegExp(`✓ #${h.ids[0]!} researcher.*result: `, "u"));
+		assert.match(result.content[0].text, new RegExp(`Still running: #${h.ids[1]!} researcher.*Read finished result files now; remaining runs arrive on their own\\.`, "u"));
+		assert.equal(readFileSync(h.runtime.settledRuns.get(h.ids[0]!)!.resultFile!, "utf8"), "Verified caller evidence");
+		const rendered = h.renderDispatchResult(result, { expanded: false, isPartial: false });
+		assert.match(rendered, new RegExp(`#${h.ids[0]!} researcher · done`, "u"));
+		assert.match(rendered, new RegExp(`#${h.ids[1]!} researcher · running in background`, "u"));
+		assert.doesNotMatch(rendered, /incomplete/u);
+		assert.equal(h.messages.length, 0);
+
+		h.finish(h.ids[1]!);
+		const delivered = h.messages.filter((message) => message.customType === "subagent-result");
+		assert.equal(delivered.length, 1);
+		assert.match(delivered[0].content, /Verified caller evidence/u);
+		assert.equal(h.runtime.settledListeners.size, 0);
+		assert.equal(h.runtime.anySettledListeners.size, 0);
+	} finally { await h.cleanup(); }
+});
+
+it("returns all runs settled in the same tick without duplicate background messages in interactive wait: true", async () => {
+	const h = await harness();
+	try {
+		const pending = h.invoke("subagent", { agent: undefined, task: undefined, wait: true, tasks: [
+			{ agent: "researcher", task: "Inspect first caller" },
+			{ agent: "researcher", task: "Inspect second caller" },
+		] }, true);
+		await h.started.promise;
+		await new Promise<void>((resolve) => setImmediate(resolve));
 		h.finish(h.ids[0]!);
 		h.finish(h.ids[1]!, true);
 		const result = await pending;
 		assert.equal(result.isError, true);
+		assert.equal(result.details.backgroundIds, undefined);
 		assert.deepEqual(result.details.results.map((entry: RunResult) => entry.exitCode), [0, 1]);
 		assert.match(result.content[0].text, /Caller verification failed/u);
-		assert.match(h.renderDispatchResult(result, { expanded: false, isPartial: false }), /failed · Caller verification failed/u);
-		assert.match(h.renderDispatchResult(result, { expanded: true, isPartial: false }), /result: /u);
-		assert.equal(readFileSync(h.runtime.settledRuns.get(h.ids[0]!)!.resultFile!, "utf8"), "Verified caller evidence");
 		assert.equal(h.messages.length, 0);
+	} finally { await h.cleanup(); }
+});
+
+it("unblocks parallel interactive wait: true calls as soon as one finishes and hands off the others", async () => {
+	const h = await harness();
+	try {
+		const first = h.invoke("subagent", { agent: "researcher", task: "Inspect first module", wait: true }, true);
+		const second = h.invoke("subagent", { agent: "researcher", task: "Inspect second module", wait: true }, true);
+		await h.waitForStarts(2);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(h.ids.length, 2);
+
+		h.finish(h.ids[0]!);
+		const [firstResult, secondResult] = await Promise.all([first, second]);
+		const finishedResult = firstResult.details.results[0].runId === h.ids[0] ? firstResult : secondResult;
+		const handedOffResult = finishedResult === firstResult ? secondResult : firstResult;
+		assert.equal(finishedResult.isError, undefined);
+		assert.equal(handedOffResult.isError, undefined);
+		assert.match(finishedResult.content[0].text, new RegExp(`✓ #${h.ids[0]!} researcher.*result: `, "u"));
+		assert.match(finishedResult.content[0].text, new RegExp(`Still running: #${h.ids[1]!} researcher.*Read finished result files now`, "u"));
+		assert.deepEqual(handedOffResult.details.backgroundIds, [h.ids[1]!]);
+		assert.match(handedOffResult.content[0].text, new RegExp(`Run #${h.ids[0]!} finished; continuing #${h.ids[1]!} researcher in the background`, "u"));
+		assert.match(h.renderDispatchResult(handedOffResult, { expanded: false, isPartial: false }), /running in background/u);
+		assert.equal(h.messages.length, 0);
+
+		h.finish(h.ids[1]!);
+		assert.equal(h.messages.filter((message) => message.customType === "subagent-result").length, 1);
+		assert.equal(h.runtime.anySettledListeners.size, 0);
+	} finally { await h.cleanup(); }
+});
+
+it("cancels all runs when an interactive wait: true batch is aborted", async () => {
+	const h = await harness();
+	const abort = new AbortController();
+	try {
+		const pending = h.invoke("subagent", { agent: undefined, task: undefined, wait: true, tasks: [
+			{ agent: "researcher", task: "Inspect first caller" },
+			{ agent: "researcher", task: "Inspect second caller" },
+		] }, true, abort.signal);
+		await h.waitForStarts(2);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		abort.abort();
+		const result = await pending;
+		assert.equal(result.isError, true);
+		assert.equal(result.details.backgroundIds, undefined);
+		assert.equal(h.stops(), 2);
+		assert.equal(h.runtime.settledListeners.size, 0);
+		assert.equal(h.runtime.anySettledListeners.size, 0);
+		assert.equal(h.messages.filter((message) => message.customType === "subagent-result").length, 0);
+		const rendered = h.renderDispatchResult(result, { expanded: false, isPartial: false });
+		assert.match(rendered, new RegExp(`#${h.ids[0]!} researcher · failed · Parent run was cancelled\\.`, "u"));
+		assert.match(rendered, new RegExp(`#${h.ids[1]!} researcher · failed · Parent run was cancelled\\.`, "u"));
+	} finally { await h.cleanup(); }
+});
+
+it("flushes an earlier background run completion and unblocks an interactive wait: true call", async () => {
+	const h = await harness();
+	try {
+		await h.invoke("subagent", { agent: "researcher", task: "Background inspection" }, true);
+		const followUp = h.invoke("subagent_message", { message: "Check follow-up caller", wait: true }, true);
+		await h.waitForStarts(2);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(h.ids.length, 2);
+
+		// Finish the background run through the debounced path (immediate = false).
+		h.finish(h.ids[0]!, false, false);
+		const result = await followUp;
+		assert.equal(result.isError, undefined);
+		assert.match(result.content[0].text, new RegExp(`Run #${h.ids[0]!} finished; continuing #${h.ids[1]!} researcher in the background`, "u"));
+		// The debounced background completion must already be flushed to Pi as a steer message.
+		assert.equal(h.messages.filter((message) => message.customType === "subagent-result").length, 1);
+		assert.match(h.messages[0].content, new RegExp(`Still running: #${h.ids[1]!} researcher.*Read finished result files now`, "u"));
+
+		h.finish(h.ids[1]!, false, false);
+		h.runtime.completionBatcher.flush();
+		assert.equal(h.messages.filter((message) => message.customType === "subagent-result").length, 2);
+		assert.equal(h.runtime.anySettledListeners.size, 0);
+	} finally { await h.cleanup(); }
+});
+
+it("unblocks an interactive wait: true call when a previously debounced completion flushes", async () => {
+	const h = await harness();
+	try {
+		await h.invoke("subagent", { agent: "researcher", task: "Already-debounced background run" }, true);
+		// Enqueue into the 150ms debounce window before the wait: true call starts.
+		h.finish(h.ids[0]!, false, false);
+		const pending = h.invoke("subagent", { agent: "researcher", task: "New awaited run", wait: true }, true);
+		await h.waitForStarts(2);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		h.runtime.completionBatcher.flush();
+		const result = await pending;
+		assert.equal(result.isError, undefined);
+		assert.deepEqual(result.details.backgroundIds, [h.ids[1]!]);
+		assert.match(result.content[0].text, new RegExp(`Run #${h.ids[0]!} finished; continuing #${h.ids[1]!} researcher in the background`, "u"));
+		assert.equal(h.messages.filter((message) => message.customType === "subagent-result").length, 1);
 	} finally { await h.cleanup(); }
 });
 

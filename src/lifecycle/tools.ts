@@ -272,12 +272,15 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				const receipt = `Follow-up #${result.runId} from #${thread.id} with ${contextNote}${fallbackReason ? ` (${fallbackReason})` : ""}`;
 				const details = { id: result.runId, sourceId: thread.id, context: selectedContext, ...(fallbackReason ? { fallbackReason } : {}) };
 				if (wait) {
-					const blocks = await awaitRunResultsAndFinalize(runtime, [result.runId], signal, thread.cwd, ctx, onUpdate
-						? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined);
+					const awaited = await awaitRunResultsAndFinalize(runtime, [result.runId], signal, thread.cwd, ctx, {
+						mode: ctx.hasUI === false ? "all" : "first",
+						onProgress: onUpdate ? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined,
+					});
+					const handedOff = awaited.backgroundIds.includes(result.runId);
 					const settled = runtime.settledRuns.get(result.runId);
 					return {
-						content: [{ type: "text" as const, text: `${receipt}\n\n${blocks}` }], details,
-						...(signal?.aborted || !settled || isFailedResult(settled) ? { isError: true } : {}),
+						content: [{ type: "text" as const, text: `${receipt}\n\n${awaited.text}` }], details,
+						...(signal?.aborted || (!handedOff && (!settled || isFailedResult(settled))) ? { isError: true } : {}),
 					};
 				}
 				const { available } = dispatchCapacity(runtime.threads.values());
@@ -359,6 +362,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			runtime.sendCompletionGroup(completionResults.map((result) => {
 				const block = formatRuntimeCompletionBlock(runtime, result, ctx.cwd);
 				return {
+					runId: result.runId,
 					agent: result.agent,
 					block,
 					resultFile: result.resultFile,

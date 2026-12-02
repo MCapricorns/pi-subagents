@@ -56,6 +56,8 @@ export interface SubagentDetails {
 	results: SingleResult[];
 	/** Present on final tool results that waited for settlement. */
 	awaited?: boolean;
+	/** Run ids handed off to background delivery after an earlier run settled. */
+	backgroundIds?: number[];
 }
 
 /** Text of the newest assistant message that has any. A final answer may be

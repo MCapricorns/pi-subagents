@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { formatCompletionMessage, perModelTotals, type CompletionMessageItem } from "../src/lifecycle/completion.ts";
+import { formatActiveRunsFooter, formatCompletionMessage, perModelTotals, type CompletionMessageItem } from "../src/lifecycle/completion.ts";
 import { emptyUsage } from "../src/execution/run-control.ts";
 
 function item(agent: string, model?: string, cost = 0, output = 0): CompletionMessageItem {
@@ -40,5 +40,25 @@ describe("formatCompletionMessage group totals", () => {
 			"unknown model: $0.0000",
 		);
 		assert.equal(perModelTotals([{ agent: "worker", block: "x" }]), "");
+	});
+});
+
+describe("formatActiveRunsFooter", () => {
+	it("returns empty text when no sibling runs remain", () => {
+		assert.equal(formatActiveRunsFooter([]), "");
+	});
+
+	it("lists remaining runs and instructs main to read finished result files immediately", () => {
+		const footer = formatActiveRunsFooter([
+			{ id: 2, agent: "researcher", label: "auth" },
+			{ id: 3, agent: "worker", queued: true },
+			{ id: 4, agent: "worker", starting: true },
+			{ id: 5, agent: "researcher" },
+			{ id: 6, agent: "researcher" },
+		]);
+		assert.equal(
+			footer,
+			"\nStill running: #2 researcher·auth, #3 worker (queued), #4 worker (starting), #5 researcher, +1 more. Read finished result files now; remaining runs arrive on their own.",
+		);
 	});
 });

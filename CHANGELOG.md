@@ -1,5 +1,22 @@
 # Changelog
 
+## 7.0.19
+
+- Stream concurrent subagent completions back to main one by one instead of
+  blocking until every run finishes:
+  - In interactive sessions, `wait: true` now returns as soon as the first run
+    settles (across both `subagent({ tasks })` batches and parallel
+    `subagent` / `subagent_message` tool calls), hands unfinished siblings off
+    to background delivery, and flushes any newly finished background run so
+    main can read it right away. Print/JSON sessions still await every run in
+    the call before exiting.
+  - Render handed-off runs as `running in background` on collapsed tool cards
+    instead of `incomplete` or an error.
+  - Update the `Still running:` footer, background receipts, tool schemas,
+    `<subagents>` prompt directive, and `README.md` so main omits `wait` for
+    concurrent runs and reads each finished result file immediately instead of
+    waiting for still-running siblings.
+
 ## 7.0.18
 
 - Preserve unknown-version or invalid `thinking` configs instead of resetting

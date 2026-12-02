@@ -239,6 +239,7 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 				runtime.publishRunCompletion(runId, () => {
 					const block = formatRuntimeCompletionBlock(runtime, result, originalCwd);
 					return {
+						runId,
 						agent: result.agent,
 						block,
 						resultFile: result.resultFile,

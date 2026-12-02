@@ -135,7 +135,7 @@ function formatActivePhaseLeases(sources: Iterable<PhaseLeaseSource>, slotOwners
 }
 
 export const BACKGROUND_RECEIPT_TAIL =
-	"Do only work that touches none of these runs' files, or end your turn now with no tool calls and no polling. Results arrive on their own.";
+	"Do only work that touches none of these runs' files, or end your turn now with no tool calls and no polling. Each result arrives as soon as its run finishes; read it right away.";
 
 /** Launch receipt listing every run the call started, so each id stays
  * addressable for steering, status, and stop. */
@@ -177,10 +177,10 @@ function delegationBody(agents: AgentConfig[]): string {
 		`Default to one \`subagent({ agent, task })\` run; use \`subagent({ tasks })\` (${MAX_CONCURRENT_SUBAGENTS} max) only for genuinely independent phases (separate research questions or writers on disjoint files). Sequence dependent steps and keep related edits with their tests in one worker.`,
 		"Children see none of this conversation and may run on smaller models. They already load project instruction files; don't repeat them. Lead with the outcome and verified facts (paths, symbols, constraints); cite files instead of pasting code. Research: question, sources, evidence, and what the answer will decide. Implementation: `Owned paths:` (the runtime reserves exactly these files), out-of-scope boundaries, acceptance criteria, checks.",
 		...(hasWorker ? ["Workers edit separate Git worktrees; each diff lands in your checkout when that worker finishes."] : []),
-		"After dispatching, only do work that touches none of the runs' files, or end your turn without tool calls; results arrive on their own. Use `wait: true` only when the next step needs the result and nothing else is left. Never sleep or poll; call delegation tools directly, outside `codemode`.",
+		"After dispatching, only do disjoint work (untouched files) or end your turn without tool calls; results arrive as each run finishes. Omit `wait` for concurrent runs (use `wait: true` only for one blocking run when nothing else is left). Never sleep or poll; call delegation tools directly, outside `codemode`.",
 	];
 	const review = [
-		"Main owns the plan, review, final checks, and the answer. Read each run's result file; treat worker \"done\" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence. Reuse child findings and passing checks when code is unchanged; never redo or re-delegate finished work.",
+		"Main owns the plan, review, final checks, and the answer. Read each run's result file as soon as it arrives — don't wait for siblings; treat worker \"done\" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence. Reuse child findings and passing checks when code is unchanged; never redo or re-delegate finished work.",
 		"Prefer `subagent_message` to steer a running child or send fixes to a completed run (reuses its session) instead of restarting. Check failures with `subagent_status` before re-briefing or taking over.",
 	];
 

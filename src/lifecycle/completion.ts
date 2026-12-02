@@ -76,6 +76,7 @@ export function createCompletionBatcher<T>(options: CompletionBatcherOptions<T>)
 }
 
 export interface CompletionMessageItem {
+	runId?: number;
 	agent: string;
 	block: string;
 	/** Full-result artifact path for UI inspection. */
@@ -130,8 +131,8 @@ interface ActiveRunFoot {
 }
 
 /**
- * Compact footer appended when other runs are still active so main knows
- * which siblings remain without repeating boilerplate instructions.
+ * Compact footer appended when other runs are still active so main reads
+ * finished result files right away instead of waiting for siblings.
  */
 export function formatActiveRunsFooter(runs: readonly ActiveRunFoot[]): string {
 	if (runs.length === 0) return "";
@@ -140,5 +141,5 @@ export function formatActiveRunsFooter(runs: readonly ActiveRunFoot[]): string {
 		.map((run) => `#${run.id} ${run.agent}${run.label ? `·${run.label}` : ""}${run.queued ? " (queued)" : run.starting ? " (starting)" : ""}`)
 		.join(", ");
 	const more = runs.length > listed.length ? `, +${runs.length - listed.length} more` : "";
-	return `\nStill running: ${items}${more}.`;
+	return `\nStill running: ${items}${more}. Read finished result files now; remaining runs arrive on their own.`;
 }

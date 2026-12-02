@@ -126,12 +126,17 @@ export interface SubagentRuntime {
 	) => void;
 	/** Mark awaited results as returned in the tool response. */
 	completeAwaitDelivery: (runIds: readonly number[]) => void;
+	/** Hand still-running awaited runs back to background delivery after an earlier run finishes. */
+	releaseAwaitToBackground: (runIds: readonly number[]) => void;
 	completionBatcher: CompletionBatcher<CompletionMessageItem>;
 	/** Final results keyed by run id, so a dispatch with wait: true can hand the
 	 * model the actual result in-turn instead of it sleeping/polling for a
 	 * wake-up message. */
 	settledRuns: Map<number, SingleResult>;
 	settledListeners: Map<number, Set<(result: SingleResult) => void>>;
+	/** Notified whenever any non-suppressed, non-deferred run publishes a completion,
+	 * so concurrent interactive waiters unblock as soon as the first run finishes. */
+	anySettledListeners: Set<(runId: number | undefined) => void>;
 	registerRunResult: (runId: number, result: SingleResult) => void;
 	/** Logical threads outlive process attempts and completed generations. */
 	threads: Map<number, SubagentThread>;
@@ -151,6 +156,23 @@ export interface SubagentRuntime {
 	retireThreadSession: (thread: SubagentThread) => void;
 	/** Flip sessionActive off and release all session-scoped resources. */
 	shutdown: () => Promise<void>;
+}
+
+/** Build the active-runs footer from current monitor state at delivery time. */
+export function formatLiveActiveRunsFooter(): string {
+	const active = monitor
+		.getRuns()
+		.filter((run) => isRunActiveStatus(run.status))
+		.map((run) => {
+			const label = statusLabel(run);
+			return {
+				id: run.id,
+				agent: run.agent,
+				label: run.label,
+				...(label === "queued" ? { queued: true } : label === "starting" ? { starting: true } : {}),
+			};
+		});
+	return formatActiveRunsFooter(active);
 }
 
 export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRuntime {
@@ -173,6 +195,12 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 		return totals || resultFiles.length > 0
 			? { ...(totals ? { totals } : {}), ...(resultFiles.length > 0 ? { resultFiles } : {}) }
 			: undefined;
+	};
+	const notifyAnySettled = (runId: number | undefined): void => {
+		if (runtime.anySettledListeners.size === 0) return;
+		for (const listener of [...runtime.anySettledListeners]) {
+			try { listener(runId); } catch { /* listener errors must never break delivery */ }
+		}
 	};
 	const sendNextTurn = (items: CompletionMessageItem[]): void => {
 		if (!runtime.sessionActive || items.length === 0) return;
@@ -248,23 +276,11 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			// A result arriving for one run does not mean sibling runs are done.
 			// Computing this at delivery (emit) time — not when the item was
 			// pushed — reflects the current monitor state, since finishing runs
-			// are removed from the monitor before their completion is pushed.
-			const active = monitor
-				.getRuns()
-				.filter((run) => isRunActiveStatus(run.status))
-				.map((run) => {
-					const label = statusLabel(run);
-					return {
-						id: run.id,
-						agent: run.agent,
-						label: run.label,
-						...(label === "queued" ? { queued: true } : label === "starting" ? { starting: true } : {}),
-					};
-				});
+			// are stamped terminal before their completion is pushed.
 			const details = resultDetails(items);
 			const message = {
 				customType: "subagent-result",
-				content: formatCompletionMessage(items) + formatActiveRunsFooter(active),
+				content: formatCompletionMessage(items) + formatLiveActiveRunsFooter(),
 				display: true,
 				...(details ? { details } : {}),
 			};
@@ -272,6 +288,9 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			// the next model call. A follow-up would wait for the whole parent run to
 			// settle, allowing completions and stop results to arrive after its final reply.
 			pi.sendMessage(message, { deliverAs: "steer", triggerTurn: true });
+			// Wake any interactive waiter that started after an earlier completion
+			// entered the debounce batcher so the steered result reaches main now.
+			notifyAnySettled(items.find((entry) => entry.runId !== undefined)?.runId);
 		},
 		claimRunDelivery: (runId, route) => {
 			runDeliveries.set(runId, route);
@@ -284,13 +303,17 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 				return;
 			}
 			if (runtime.suppressCompletions) { runDeliveries.delete(runId); return; }
-			if (runDeliveries.get(runId) === "await") return;
+			if (runDeliveries.get(runId) === "await") {
+				notifyAnySettled(runId);
+				return;
+			}
 			runDeliveries.delete(runId);
 			const resolved = materialize();
 			if (immediate) {
 				runtime.sendCompletionGroup([resolved]);
 			} else {
 				runtime.completionBatcher.push(resolved);
+				notifyAnySettled(runId);
 			}
 		},
 		completeAwaitDelivery: (runIds) => {
@@ -298,10 +321,18 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 				if (runDeliveries.get(runId) === "await") runDeliveries.delete(runId);
 			}
 		},
+		releaseAwaitToBackground: (runIds) => {
+			for (const runId of runIds) {
+				if (runDeliveries.get(runId) === "await" && !runtime.settledRuns.has(runId)) {
+					runDeliveries.set(runId, "background");
+				}
+			}
+		},
 
 		completionBatcher: undefined as unknown as CompletionBatcher<CompletionMessageItem>,
 		settledRuns: new Map<number, SingleResult>(),
 		settledListeners: new Map<number, Set<(result: SingleResult) => void>>(),
+		anySettledListeners: new Set<(runId: number | undefined) => void>(),
 		threads: new Map<number, SubagentThread>(),
 		shutdownHooks: [],
 		sessionDirs: new Set<string>(),
@@ -496,6 +527,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			pruneEmptyProjectDirs(getSubagentsRoot(runtime.configPath));
 			runtime.settledRuns.clear();
 			runtime.settledListeners.clear();
+			runtime.anySettledListeners.clear();
 			runDeliveries.clear();
 			deferredRuns.clear();
 			// sessionDirs entries still referenced by records stay owned by the
