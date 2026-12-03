@@ -20,7 +20,7 @@ export function parseExactRunId(raw: string | undefined): number | undefined {
 	return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
-export async function stopThreads(runtime: SubagentRuntime, targets: readonly number[], reason?: string) {
+export async function stopThreads(runtime: SubagentRuntime, targets: readonly number[], reason: string) {
 	const claimed: Array<{
 		runId: number;
 		thread: SubagentThread;
@@ -34,7 +34,6 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		completion: Promise<void>;
 		releaseQuiescence: () => void;
 		stopVersion: number;
-		stopMessage: string;
 	}> = [];
 	for (const runId of targets) {
 		const thread = runtime.threads.get(runId);
@@ -56,17 +55,12 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		// Ownership lasts through finalization even if the bounded control call
 		// has already returned a partial result.
 		thread.generationCompletion = Promise.allSettled([completion, stopCompletion]).then(() => undefined);
-		const stopMessage = reason ?? (wasQueued
-			? "Stopped by subagent_stop before the run started."
-			: wasActive ? "Stopped by subagent_stop."
-				: previousState === "parked" ? "Stopped by subagent_stop from an interrupted checkpoint."
-					: "Retired by subagent_stop.");
 		claimed.push({
 			runId, thread, run: monitor.findRun(runId), previousState, wasQueued, wasActive, wasSettling,
 			generation: thread.generation,
 			controller: thread.queueController,
 			completion, releaseQuiescence,
-			stopVersion, stopMessage,
+			stopVersion,
 		});
 	}
 
@@ -74,8 +68,8 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 	// An isolated stop may need the repository worktree lock for final integration;
 	// cancelling all holders first prevents stop-all from waiting behind a
 	// later run that this same operation has not interrupted yet.
-	const interruptions = claimed.map(({ runId, thread, stopMessage, controller, completion, wasSettling }) => {
-		const stopping = thread.control.stop(stopMessage).catch(() => undefined);
+	const interruptions = claimed.map(({ runId, thread, controller, completion, wasSettling }) => {
+		const stopping = thread.control.stop(reason).catch(() => undefined);
 		runtime.backgroundQueue.cancel(controller);
 		const childFinished = Promise.allSettled([stopping, completion]);
 		const ready = wasSettling ? Promise.resolve(true) : quiesced(childFinished);
@@ -101,7 +95,6 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 			completion,
 			releaseQuiescence,
 			stopVersion,
-			stopMessage,
 		} = claim;
 		// Every wait here is bounded: the queue task can sit for minutes in
 		// worktree finalization or behind the repository worktree lock, and an
@@ -136,7 +129,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 					...prior,
 					exitCode: 1,
 					stopReason: "aborted",
-					errorMessage: stopMessage,
+					errorMessage: reason,
 					runId,
 				}
 				: {
@@ -144,13 +137,13 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 					task: thread.task,
 					exitCode: 1,
 					messages: [],
-					stderr: stopMessage,
+					stderr: reason,
 					usage: run?.usage ?? emptyUsage(),
 					model: run?.model,
 					thinking: run?.thinking,
 					projectCwd: thread.cwd,
 					stopReason: "aborted",
-					errorMessage: stopMessage,
+					errorMessage: reason,
 					runId,
 					isolation: thread.isolation,
 				};
@@ -198,7 +191,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		monitor.removeRun(runId);
 		if (ready) runtime.retireThreadSession(thread);
 		// The destructive retire removes the durable record with the session;
-		// an id never resurrects after subagent_stop.
+		// a stopped run id never resurrects.
 		if (thread.durableId) await removeThreadRecord(runtime.configPath, thread.durableId, thread.cwd).catch(() => undefined);
 		// Returning from a bounded stop retires context, but cannot release a
 		// writer or phase lease while a child or Git tail can still change files.

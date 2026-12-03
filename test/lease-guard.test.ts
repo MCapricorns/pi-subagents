@@ -329,7 +329,7 @@ describe("runtime lease guard", () => {
 
 			const editClaimed = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t1", toolName: "edit", input: { path: "src/cache.ts", oldText: "a", newText: "b" } }, root);
 			assert.equal(editClaimed?.block, true);
-			assert.match(editClaimed?.reason ?? "", /Run #1 \(worker, running\) already owns edits/u);
+			assert.match(editClaimed?.reason ?? "", /Run #1 \(worker, running\) already owns edits to src\/cache\.ts\. Leave leased work to its owner; wait for its automatic result or steer it with subagent_message\./u);
 
 			const writeObserved = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t2", toolName: "write", input: { path: "src/helper.ts", content: "x" } }, root);
 			assert.equal(writeObserved?.block, true);
@@ -369,7 +369,7 @@ describe("runtime lease guard", () => {
 
 			const dupRead = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r1", parentToolCallId: "codemode-1", toolName: "read", input: { path: "src/delegation/dispatch.ts" } }, root);
 			assert.equal(dupRead?.block, true);
-			assert.match(dupRead?.reason ?? "", /Run #2 \(researcher, running\) already owns/u);
+			assert.match(dupRead?.reason ?? "", /Run #2 \(researcher, running\) already owns src\/delegation\/dispatch\.ts\. Do not duplicate leased work in main; wait for its automatic result \(end your turn if no disjoint work remains\)\./u);
 
 			const dupGrepObserved = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r2", toolName: "grep", input: { path: "src", pattern: "dispatchCapacity" } }, root);
 			assert.equal(dupGrepObserved?.block, true);
@@ -432,14 +432,24 @@ describe("runtime lease guard", () => {
 			assert.equal(dupSteer?.block, true);
 
 			// Calling model-only delegation tools via tools.* inside codemode is blocked with direct-call guidance.
-			const badCodemodeStop = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-1", toolName: "codemode", input: { code: "await tools.subagent_stop({ all: true })" } });
-			assert.equal(badCodemodeStop?.block, true);
-			assert.match(badCodemodeStop?.reason ?? "", /subagent_stop is a direct model-only tool.*Call subagent_stop directly/u);
+			const badCodemodeDispatch = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-1", toolName: "codemode", input: { code: 'await tools.subagent({ agent: "researcher", task: "Inspect" })' } });
+			assert.equal(badCodemodeDispatch?.block, true);
+			assert.match(badCodemodeDispatch?.reason ?? "", /subagent is a direct model-only tool.*Call subagent directly/u);
 			const badCodemodeBracket = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-2", toolName: "codemode", input: { code: 'await tools["subagent_status"]({})' } });
 			assert.equal(badCodemodeBracket?.block, true);
 			assert.match(badCodemodeBracket?.reason ?? "", /subagent_status is a direct model-only tool/u);
-			const badCodemodeOptional = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-2b", toolName: "codemode", input: { code: "await tools?.subagent_stop({ id: '1' })" } });
+			const badCodemodeOptional = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-2b", toolName: "codemode", input: { code: "await tools?.subagent_message({ id: 1, message: 'Continue' })" } });
 			assert.equal(badCodemodeOptional?.block, true);
+			assert.match(badCodemodeOptional?.reason ?? "", /subagent_message is a direct model-only tool/u);
+			const badCodemodeSwarm = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-sw1", toolName: "codemode", input: { code: 'await tools.swarm({ action: "status" })' } });
+			assert.equal(badCodemodeSwarm?.block, true);
+			assert.match(badCodemodeSwarm?.reason ?? "", /swarm is a direct model-only tool.*Call swarm directly/u);
+			const badCodemodeSwarmPost = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-sw2", toolName: "codemode", input: { code: 'await tools["swarm_post"]({ text: "hi" })' } });
+			assert.equal(badCodemodeSwarmPost?.block, true);
+			assert.match(badCodemodeSwarmPost?.reason ?? "", /swarm_post is a direct model-only tool/u);
+			const badCodemodeSwarmBoard = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-sw3", toolName: "codemode", input: { code: "await tools?.swarm_board({})" } });
+			assert.equal(badCodemodeSwarmBoard?.block, true);
+			assert.match(badCodemodeSwarmBoard?.reason ?? "", /swarm_board is a direct model-only tool/u);
 			const okCodemode = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-3", toolName: "codemode", input: { code: 'await tools.read({ path: "src/ok.ts" })' } });
 			assert.equal(okCodemode, undefined);
 		} finally { await h.cleanup(); }
@@ -587,7 +597,7 @@ describe("runtime lease guard", () => {
 			h.runtime.threads.set(52, makeThread(52, "worker", "Edit src/p.ts", root, "parked"));
 			await assert.rejects(
 				subagent.execute("s1", { agent: "worker", task: "Refactor src/p.ts" }, new AbortController().signal, undefined, ctx),
-				/Interrupted run #52 \(worker\) still owns writes to src\/p\.ts/u,
+				/Interrupted run #52 \(worker\) still owns writes to src\/p\.ts\. Inspect it with subagent_status, finish from that evidence, or ask the user to retire it with \/subagents-stop 52 before another worker takes that path\./u,
 			);
 			await assert.rejects(
 				subagent.execute("b3", { tasks: [{ agent: "worker", task: "Refactor src/p.ts" }, { agent: "worker", task: "Edit src/q.ts" }] }, new AbortController().signal, undefined, ctx),

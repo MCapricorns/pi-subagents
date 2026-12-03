@@ -22,7 +22,7 @@ import {
 } from "../presentation/monitor.ts";
 import { duplicateDispatchRemedy, findDuplicateDispatch, formatPhaseLeaseReceipt } from "./prompt.ts";
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
-import { awaitRunResultsAndFinalize, WaitSchema } from "../lifecycle/await-results.ts";
+import { awaitRunResultsAndFinalize, SubagentWaitSchema } from "../lifecycle/await-results.ts";
 import { createDispatchCore, type DispatchCore } from "../lifecycle/dispatch-core.ts";
 import { findBatchWriteOverlaps, findWriteScopeOwners, formatMergedWorkerTask, releasePendingDispatch } from "../lifecycle/lease-guard.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
@@ -38,39 +38,36 @@ import { isWorktreeAvailable, type IsolationMode } from "../isolation/worktree.t
 
 const NON_BLANK_TASK_OPTIONS = { minLength: 1, pattern: "\\S" } as const;
 
-const ISOLATION_DESCRIPTION =
-	"Usually omit. Worker defaults to a Git worktree (or the checkout when there is no commit yet); researcher always reads the checkout. worktree = require isolation (worker only); shared = edit the checkout directly. Not a sandbox.";
-
-const TASK_BRIEF_DESCRIPTION =
-	"Self-contained brief; the child sees nothing else. Follow the brief format in <subagents>.";
-
 const agentSchema = (description: string) => stringEnum(BUILTIN_AGENT_NAMES, { description });
 
 const TaskItem = Type.Object({
-	agent: agentSchema("Role that runs this task"),
+	agent: agentSchema("Role for this task."),
 	task: Type.String({
 		...NON_BLANK_TASK_OPTIONS,
-		description: TASK_BRIEF_DESCRIPTION,
+		description: "Self-contained brief for this task; the child sees none of this conversation.",
 	}),
-	cwd: Type.Optional(Type.String({ description: "Working directory for this task. Relative paths resolve from the batch cwd." })),
-	isolation: Type.Optional(stringEnum(["shared", "worktree"] as const, { description: "Overrides the batch isolation for this task." })),
+	cwd: Type.Optional(Type.String({ description: "Working directory for this task, relative to batch cwd." })),
+	isolation: Type.Optional(stringEnum(["shared", "worktree"] as const, { description: "Overrides batch isolation for this task." })),
 });
 
 const SubagentParams = Type.Object({
-	agent: Type.Optional(agentSchema("Role that runs the task (default single-run mode)")),
+	agent: Type.Optional(agentSchema("Role for a single run (default mode).")),
 	task: Type.Optional(
-		Type.String({ ...NON_BLANK_TASK_OPTIONS, description: `${TASK_BRIEF_DESCRIPTION} (default single-run mode)` }),
+		Type.String({
+			...NON_BLANK_TASK_OPTIONS,
+			description: "Self-contained brief for a single run; the child sees none of this conversation.",
+		}),
 	),
 	tasks: Type.Optional(Type.Array(TaskItem, {
 		minItems: 1,
 		maxItems: MAX_CONCURRENT_SUBAGENTS,
-		description: `Up to ${MAX_CONCURRENT_SUBAGENTS} independent runs: separate research questions, or workers with disjoint files. Related edits belong in one top-level { agent, task } run.`,
+		description: `Up to ${MAX_CONCURRENT_SUBAGENTS} independent runs (separate research questions or disjoint files); omit top-level \`agent\` and \`task\`.`,
 	})),
-	cwd: Type.Optional(Type.String({ description: "Working directory for a single run or base directory for a batch. Relative to the parent session cwd." })),
+	cwd: Type.Optional(Type.String({ description: "Working directory (or batch base directory), relative to session cwd." })),
 	isolation: Type.Optional(stringEnum(["shared", "worktree"] as const, {
-		description: `${ISOLATION_DESCRIPTION} In parallel mode this is the default for tasks that omit their own isolation.`,
+		description: "Usually omit. Workers default to a temporary Git worktree (applied back to your checkout on finish; falls back to checkout if no commit yet); researchers always read the checkout. worktree = require isolation (worker only); shared = edit checkout directly. Not a sandbox. Default for tasks in a batch.",
 	})),
-	wait: WaitSchema,
+	wait: SubagentWaitSchema,
 });
 
 /** Explicit overrides win. Implementation uses a worktree even for a single
@@ -254,11 +251,11 @@ export function registerSubagentTool(
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
-		description: `Start researcher (read-only lookups) or worker (edits, tests, checks) runs in the background on their own models. Pass { agent, task } for one run (the default) or { tasks } for up to ${MAX_CONCURRENT_SUBAGENTS} independent runs. Workers edit a temporary Git worktree; the diff is applied to your checkout when the run ends. By default in interactive sessions, the call returns a receipt and each result arrives as soon as that run finishes; in interactive mode wait: true returns once the first run settles and leaves others in the background.`,
-		promptSnippet: "Delegate multi-step research (researcher) and bounded implementation/tests (worker, auto Git worktree) to background subagents on their own models",
+		description: `Start background \`researcher\` or \`worker\` runs on their own models. Pass \`{ agent, task }\` for one run (default) or \`{ tasks }\` for up to ${MAX_CONCURRENT_SUBAGENTS} independent runs. In interactive sessions this returns a receipt immediately and delivers each result as it finishes.`,
+		promptSnippet: "Delegate research (researcher) or bounded edits/checks (worker, auto worktree) to background subagents",
 		promptGuidelines: [
-			"Prefer subagent over doing multi-file exploration, bounded implementation, test/doc writing, or check-fixing in main; default to a single subagent({ agent, task }) run.",
-			"Do not overuse subagent: handle direct answers, reading 1–2 known files, or a 1–2 edit tweak in main.",
+			"Prefer subagent over main-agent tools for multi-file exploration, bounded implementation, tests/docs, or check fixes; default to a single { agent, task } run.",
+			"Do not overuse subagent: handle direct answers, reading 1–2 known files, quick 1–2 edit tweaks, and tightly coupled changes in main.",
 		],
 		// Admission and lease reservation finish synchronously before child startup.
 		// Awaited runs must not block unrelated dispatch calls.

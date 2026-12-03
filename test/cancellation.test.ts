@@ -7,7 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { emptyUsage, RunControl } from "../src/execution/run-control.ts";
 import { getSubagentsRoot } from "../src/execution/spawn.ts";
 import { CANCELLATION_STATS_ENTRY, createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
-import { registerLookupTools } from "../src/lifecycle/tools.ts";
+import { stopThreads } from "../src/lifecycle/stop.ts";
 import { cancelActiveWork, registerCancellationHooks } from "../src/lifecycle/cancellation.ts";
 import { monitor } from "../src/presentation/monitor.ts";
 
@@ -84,7 +84,7 @@ describe("parent cancellation", () => {
 				if (event === "agent_settled") {
 					assert.equal(h.sent[0]!.message.customType, "subagent-cancelled");
 					assert.equal(h.sent[0]!.message.display, true, "the non-TUI receipt stays visible");
-					assert.match(h.sent[0]!.message.content, /already cancelled; no further subagent_stop is needed/u);
+					assert.match(h.sent[0]!.message.content, /Parent cancellation stopped runs #\d+\. Do not restart cancelled work unless the user requests it\./u);
 					assert.deepEqual(h.sent[0]!.message.details.runIds, [h.thread.id]);
 					assert.deepEqual(h.sent[0]!.options, { deliverAs: "nextTurn", triggerTurn: false });
 					await h.events.get(event)!({ aborted: true });
@@ -141,7 +141,7 @@ describe("parent cancellation", () => {
 			h.cleanupRelease.resolve();
 			await cancelActiveWork(h.runtime, "Parent run was cancelled.", { context: h.tui });
 			assert.equal(h.sent.length, 1);
-			assert.match(h.sent[0]!.message.content, /no further subagent_stop is needed/u);
+			assert.match(h.sent[0]!.message.content, /Parent cancellation stopped runs #\d+\. Do not restart cancelled work unless the user requests it\./u);
 			assert.equal(h.entries[0]?.stats[0], "Stopped 1 subagent run");
 			await h.events.get("agent_settled")!({ aborted: true }, h.tui);
 			assert.equal(h.sent.length, 1, "the settled hook must not lose or duplicate the receipt");
@@ -158,9 +158,7 @@ describe("parent cancellation", () => {
 			const token = control.beginAttempt();
 			control.attach(token, { stop: async () => { stoppedWriter = true; h.cleanupRelease.resolve(); } });
 			h.runtime.threads.set(id, { id, generation: 1, agentName: "worker", task: "Unrelated shared writer", cwd: h.root, executionCwd: h.root, isolation: "shared", state: "running", control, lifecycleVersion: 0, elapsedMs: 0, generationCompletion: Promise.resolve(), finalizeIsolation: async () => undefined });
-			let stopTool: any;
-			registerLookupTools({ ...h.pi, registerTool: (tool: any) => { if (tool.name === "subagent_stop") stopTool = tool; } } as ExtensionAPI, h.runtime);
-			await stopTool.execute("stop-all", { all: true }, undefined, undefined, { cwd: h.root });
+			await stopThreads(h.runtime, [...h.runtime.threads.keys()], "Stopped by /subagents-stop.");
 			assert.equal(stoppedWriter, true);
 			assert.equal(h.finalized(), true);
 		} finally { await h.cleanup(); }
@@ -181,7 +179,7 @@ describe("run control stop", () => {
 	it("stays stopped when the child spawns after a stop found no attempt", async () => {
 		const phases: string[] = [];
 		const control = new RunControl("Late spawn", (phase) => phases.push(phase));
-		await control.stop("Stopped by subagent_stop.");
+		await control.stop("Stopped by /subagents-stop.");
 		// The cli-run sequence for a child spawned during its pre-spawn awaits.
 		const token = control.beginAttempt();
 		const attempt = { stop: async () => { control.updateAttemptPhase(token, "interrupting"); } };

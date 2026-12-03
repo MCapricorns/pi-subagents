@@ -126,7 +126,7 @@ const FALLBACK_SUBCLAUSE_SPLIT_RE =
 const STRIP_LINE_PREFIX_RE = /^\s*(?:#{1,6}\s+|(?:[-*•]|\d+[.)])\s+)+/u;
 const BULLET_OR_INDENTED_RE = /^(?:\s*(?:[-*•]|\d+[.)])\s+|(?:\t| {2,})\S)/u;
 const PATH_LIST_CONNECTOR_RE = /^(?:and|&|or|、|和|以及)$/iu;
-const CODEMODE_SUBAGENT_TOOL_RE = /\btools\s*(?:\??\.\s*|\[\s*["'`])(subagent(?:_(?:status|message|stop))?)\b/u;
+const CODEMODE_SUBAGENT_TOOL_RE = /\btools\s*(?:\??\.\s*|\[\s*["'`])(subagent(?:_(?:status|message))?|swarm(?:_(?:post|board))?)\b/u;
 
 type SectionKind = "explicit-write" | "negative" | "non-write";
 
@@ -644,7 +644,7 @@ interface WriteScopeOwners {
 }
 
 function interruptedOwnerMessage(id: number, path: string): string {
-	return `Interrupted run #${id} (worker) still owns writes to ${path}. Inspect it with subagent_status, or retire it with subagent_stop({ id: "${id}" }) before another worker takes that path.`;
+	return `Interrupted run #${id} (worker) still owns writes to ${path}. Inspect it with subagent_status, finish from that evidence, or ask the user to retire it with /subagents-stop ${id} before another worker takes that path.`;
 }
 
 /** Find the workers a new worker brief must wait for. Rejection is reserved for
@@ -991,7 +991,7 @@ export function evaluateMainToolCall(
 		if (owner) {
 			return {
 				block: true,
-				reason: `${owner.ownerLabel} already owns edits to ${displayRelativePath(resolved, cwd)}. Leave leased work to its owner; wait for its automatic result, steer it with subagent_message, or stop it with subagent_stop first.`,
+				reason: `${owner.ownerLabel} already owns edits to ${displayRelativePath(resolved, cwd)}. Leave leased work to its owner; wait for its automatic result or steer it with ${runtime.swarmProjects.size > 0 ? "swarm_post" : "subagent_message"}.`,
 			};
 		}
 		state.mainActivity.writtenFiles.add(resolved);
@@ -1008,7 +1008,7 @@ export function evaluateMainToolCall(
 		if (owner) {
 			return {
 				block: true,
-				reason: `${owner.ownerLabel} already owns ${displayRelativePath(resolved, cwd)}. Do not duplicate leased work in main; wait for its automatic result (end your turn if no disjoint work remains) or stop it with subagent_stop first.`,
+				reason: `${owner.ownerLabel} already owns ${displayRelativePath(resolved, cwd)}. Do not duplicate leased work in main; wait for its automatic result (end your turn if no disjoint work remains).`,
 			};
 		}
 		if (event.input.offset === undefined && event.input.limit === undefined) {

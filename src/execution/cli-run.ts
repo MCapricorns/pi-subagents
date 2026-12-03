@@ -194,6 +194,8 @@ interface ChildLaunchOptions {
 	promptPath?: string;
 	/** Extra extensions to load in the child (such as researcher's read-only Git tool). */
 	extraExtensions?: readonly string[];
+	/** Extra child-owned tool names to allow through --exclude-tools (e.g. swarm_post, swarm_board). */
+	extraToolNames?: readonly string[];
 	/** Activate researcher's approved indirect tools after they register. */
 	toolActivationPath?: string;
 }
@@ -205,7 +207,8 @@ interface ChildLaunchOptions {
  * Exclude all MCP names when the parent supplied none to keep the boundary. */
 export function buildChildLaunchArgs(options: ChildLaunchOptions): string[] {
 	const { agent, thinkingLevel } = options;
-	const excludedTools: string[] = [...SUBAGENT_TOOL_NAMES];
+	const extraToolSet = new Set(options.extraToolNames ?? []);
+	const excludedTools: string[] = SUBAGENT_TOOL_NAMES.filter((name) => !extraToolSet.has(name));
 	const args: string[] = ["--mode", "rpc"];
 	if (options.sessionDir && options.sessionId) {
 		args.push("--session-dir", options.sessionDir);
@@ -250,6 +253,8 @@ interface RunCliAttemptOptions {
 	env?: NodeJS.ProcessEnv;
 	control?: RunControl;
 	startupTimeoutMs?: number;
+	extraExtensions?: readonly string[];
+	extraToolNames?: readonly string[];
 }
 
 export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise<RunResult> {
@@ -274,10 +279,19 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 		if (signal?.aborted || control?.isStopRequested()) {
 			return abortedResult();
 		}
+		const extraToolNames = options.extraToolNames ? [...new Set(options.extraToolNames)] : [];
 		const activateResearcherTools = agent.name === "researcher" && !!agent.tools?.length;
-		const launchTools = activateResearcherTools && !agent.tools!.includes(RESEARCHER_GIT_TOOL_NAME)
-			? [...agent.tools!, RESEARCHER_GIT_TOOL_NAME]
-			: agent.tools;
+		let launchTools = agent.tools;
+		if (launchTools) {
+			const combined = [...launchTools];
+			if (activateResearcherTools && !combined.includes(RESEARCHER_GIT_TOOL_NAME)) {
+				combined.push(RESEARCHER_GIT_TOOL_NAME);
+			}
+			for (const extraTool of extraToolNames) {
+				if (!combined.includes(extraTool)) combined.push(extraTool);
+			}
+			if (combined.length !== launchTools.length) launchTools = combined;
+		}
 		const launchAgent = launchTools === agent.tools ? agent : { ...agent, tools: launchTools };
 		if (agent.systemPrompt.trim() || activateResearcherTools) {
 			scratchLock = acquireDirectoryOccupancyLock(options.scratchRoot, `.active-${process.pid}-attempt-${attemptToken}.lock`);
@@ -293,6 +307,7 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 export default function (pi) {
  const approved = new Set(${JSON.stringify(launchTools)});
  const builtins = new Set(${JSON.stringify(BUILTIN_READ_ONLY_TOOL_NAMES)});
+ const trustedExtra = new Set(${JSON.stringify(extraToolNames)});
  const activate = () => {
   const active = new Set(pi.getActiveTools());
   const registered = new Map(pi.getAllTools().map(tool => [tool.name, tool]));
@@ -300,6 +315,7 @@ export default function (pi) {
   for (const name of approved) {
    const tool = registered.get(name);
    if (!tool || tool.reachesTools || tool.annotations?.destructiveHint) continue;
+   if (trustedExtra.has(name)) { next.push(name); continue; }
    const readOnly = tool.annotations?.readOnlyHint ?? (builtins.has(name) && tool.sourceInfo?.source === "builtin");
    if (readOnly && (active.has(name) || tool.exposure === "codemode" || tool.exposure === "deferred")) next.push(name);
   }
@@ -329,11 +345,16 @@ export default function (pi) {
 		const sessionFile = options.sessionDir && options.sessionId
 			? findSessionFile(options.sessionDir, options.sessionId) : undefined;
 		if (sessionFile) await prepareSessionCwd(sessionFile, options.sessionId!, executionCwd);
+		const combinedExtensions = [
+			...(activateResearcherTools ? [RESEARCHER_GIT_EXTENSION_PATH] : []),
+			...(options.extraExtensions ?? []),
+		];
 		const args = buildChildLaunchArgs({
 			agent: launchAgent, thinkingLevel: options.thinkingLevel,
 			sessionDir: options.sessionDir, sessionId: options.sessionId,
 			resumeExistingSession: sessionFile !== undefined,
-			extraExtensions: activateResearcherTools ? [RESEARCHER_GIT_EXTENSION_PATH] : undefined,
+			extraExtensions: combinedExtensions.length > 0 ? combinedExtensions : undefined,
+			extraToolNames: extraToolNames.length > 0 ? extraToolNames : undefined,
 			promptPath: promptFilePath, toolActivationPath,
 		});
 		const invocation = getPiInvocation(args);

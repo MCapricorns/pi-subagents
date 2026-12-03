@@ -1,5 +1,36 @@
 # Changelog
 
+## 7.0.20
+
+- Add native **Swarm mode** for heavy multi-stream work: a shared message
+  board (`board.jsonl`, cross-process atomic appends), named long-lived
+  members in their own Git worktrees, read-only `researcher` verifiers
+  ("verifier reports, author fixes"), `@name` / `@#channel` / `@all` wakeups,
+  channels, sharded `tasks`, warm `fork`, in-place `model` switching, and a
+  deterministic zero-token `[stall]` detector. Start it manually with
+  `/swarm <goal>` or `/skill:swarm`, or let main escalate via
+  `swarm({ action: "start" })` when a task spans 3+ independent streams. Swarm state
+  lives in an owner-marked temp directory under `<project>/swarm/` and is
+  cleaned up on `/swarm end`, `/tree`, and shutdown (before runs are
+  persisted as parked recovery threads).
+- Ship a bundled progressive-disclosure `skills/swarm/SKILL.md` coordinator guide
+  (`pi.skills` in `package.json`) with explicit difficulty and
+  negative triggers so routine work stays on normal `subagent` runs.
+- Add a unified keyboard-driven panel (`Alt+S`, `/subagents`, `/swarm board`):
+  `↑`/`↓` or `j`/`k` navigate, `Enter` opens a run's full brief,
+  activity trail, errors, recovery paths, and saved result output (or a board
+  post / swarm member detail), and `Esc` steps back or closes.
+- Cap the active-runs widget at 4 complete runs (main row plus `↳` detail line) and
+  collapse the 5th and later runs into `… +X tasks` so no row is ever half-clipped.
+- Remove the `subagent_stop` tool interface. Stopping stays available to the user
+  via `/subagents-stop [id|all]`, Escape, and `/tree`; model-facing hints now
+  ask the user to retire interrupted runs.
+- Streamline the delegation prompts against Pi's system prompt: `<subagents>` drops from
+  ~2,870 to ~2,150 characters with no duplicated `<rules>` or tool-schema text,
+  `codemode` guidance is emitted only while `codemode` is active, the Swarm
+  escalation line only while the `swarm` tool is active, and `wait` schemas
+  now describe `subagent` and `subagent_message` semantics separately.
+
 ## 7.0.19
 
 - Stream concurrent subagent completions back to main one by one instead of

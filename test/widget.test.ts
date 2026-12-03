@@ -4,7 +4,7 @@ import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { emptyUsage } from "../src/execution/run-control.ts";
 import { MonitorStore, monitor, type RunView } from "../src/presentation/monitor.ts";
-import { formatSubagentWidgetLines, installActiveRunsWidget } from "../src/presentation/widget.ts";
+import { formatSubagentWidgetLines, installActiveRunsWidget, MAX_VISIBLE_WIDGET_TASKS } from "../src/presentation/widget.ts";
 
 const plainTheme = {
 	fg: (_color: string, text: string) => text,
@@ -50,19 +50,35 @@ describe("widget layout priorities", () => {
 			usage: emptyUsage(), elapsedMs: 0, activeSince: 1_000, startedAt: 1_000 };
 	}
 
-	it("keeps sibling identities before allocating detail lines", () => {
-		const lines = formatSubagentWidgetLines(Array.from({ length: 8 }, (_, i) => run(i + 1)), plainTheme, 100, 10_000);
-		assert.equal(lines.length, 10);
-		for (let id = 1; id <= 8; id++) assert.match(lines.join("\n"), new RegExp("#" + id + " "));
-		assert.match(lines[0]!, /Subagents.*8 running/u);
+	it("caps visible runs at 4 full rows and collapses 5+ runs into +X task(s)", () => {
+		assert.equal(MAX_VISIBLE_WIDGET_TASKS, 4);
+		const fourLines = formatSubagentWidgetLines(Array.from({ length: 4 }, (_, i) => run(i + 1)), plainTheme, 100, 10_000);
+		assert.equal(fourLines.length, 9, "1 overview + 4 runs * 2 lines each");
+		assert.match(fourLines[0]!, /Subagents.*4 running · Alt\+S$/u);
+		assert.equal(fourLines.filter((line) => line.includes("↳ read src/feature.ts")).length, 4);
+		assert.doesNotMatch(fourLines.at(-1)!, /\+\d+ task/u);
+
+		const fiveLines = formatSubagentWidgetLines(Array.from({ length: 5 }, (_, i) => run(i + 1)), plainTheme, 100, 10_000);
+		assert.equal(fiveLines.length, 10, "1 overview + 4 complete runs + overflow line");
+		assert.match(fiveLines[0]!, /Subagents.*5 running/u);
+		for (let id = 1; id <= 4; id++) assert.match(fiveLines.join("\n"), new RegExp("#" + id + " "));
+		assert.doesNotMatch(fiveLines.join("\n"), /#5 /u);
+		assert.equal(fiveLines.filter((line) => line.includes("↳ read src/feature.ts")).length, 4, "every shown run keeps its detail line");
+		assert.match(fiveLines.at(-1)!, /… \+1 task$/u);
+
+		const eightLines = formatSubagentWidgetLines(Array.from({ length: 8 }, (_, i) => run(i + 1)), plainTheme, 100, 10_000);
+		assert.equal(eightLines.length, 10);
+		assert.match(eightLines[0]!, /Subagents.*8 running/u);
+		assert.equal(eightLines.filter((line) => line.includes("↳ read src/feature.ts")).length, 4);
+		assert.match(eightLines.at(-1)!, /… \+4 tasks$/u);
 	});
 
 	it("shows a late failed task ahead of a full running batch", () => {
 		const runs = [...Array.from({ length: 14 }, (_, i) => run(i + 1)), run(99, "failed")];
 		const lines = formatSubagentWidgetLines(runs, plainTheme, 80, 10_000);
 		assert.match(lines[1]!, /#99.*failed/u);
-		assert.match(lines.at(-1)!, /tasks/u);
-		assert.ok(lines.length <= 10);
+		assert.match(lines.at(-1)!, /… \+11 tasks$/u);
+		assert.equal(lines.length, 10);
 	});
 
 	it("reserves elapsed time and truthful queue state in a narrow row", () => {

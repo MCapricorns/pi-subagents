@@ -2,11 +2,12 @@
 
 import { utimesSync } from "node:fs";
 import { join } from "node:path";
+import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "../delegation/agents.ts";
 import { BUILTIN_AGENT_NAMES, type AgentName, type SubagentsConfig, type ThinkingLevel } from "../configuration/config.ts";
 import { removeThreadRecord, threadRecordFromThread, upsertThreadRecord } from "./durable.ts";
-import { resolveRoleModel, unavailableModelHint } from "../configuration/models.ts";
+import { availableModelsInScope, findModelByRef, resolveRoleModel, unavailableModelHint } from "../configuration/models.ts";
 import { monitor } from "../presentation/monitor.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
@@ -149,6 +150,26 @@ export interface StartBackgroundOptions {
 	baselineCache?: Map<string, string>;
 	/** Chosen by the tool call before the queue can start a fast child. */
 	deliveryRoute?: "background" | "await";
+	/** Optional prompt text appended after role & worktree instructions. */
+	systemPromptSuffix?: string;
+	/** Extra extensions to load inside the child process. */
+	extraExtensions?: readonly string[];
+	/** Extra child-owned tool names permitted through --exclude-tools and activation. */
+	extraToolNames?: readonly string[];
+	/** Extra environment variables merged onto process.env for the child. */
+	env?: NodeJS.ProcessEnv;
+	/** Per-run model override (provider/model-id) validated against available models. */
+	modelOverride?: string;
+	/** Per-run thinking override clamped to the effective model's capabilities. */
+	thinkingOverride?: ThinkingLevel;
+	/** Skip normal duplicate-phase conflict checks (e.g. swarm board-driven wakeups). */
+	skipDuplicateCheck?: boolean;
+	/** Skip pushing raw single-run completion blocks to the parent runtime. */
+	suppressParentDelivery?: boolean;
+	/** Explicit display label in the monitor/widget (e.g. "@parser"). */
+	label?: string;
+	/** Optional hook invoked after settlement releases locks and leases. */
+	onSettled?: (result: SingleResult) => void;
 }
 
 export type StartBackgroundInternal = (
@@ -174,12 +195,34 @@ export function resolveDispatchModelRoute(
 	agent: AgentConfig,
 	config: SubagentsConfig,
 	ctx: ExtensionContext,
+	override?: { model?: string; thinking?: ThinkingLevel },
 ): DispatchModelRoute {
 	if (!(BUILTIN_AGENT_NAMES as readonly string[]).includes(agent.name)) throw new Error(`Unknown subagent role: ${agent.name}`);
-	const resolved = resolveRoleModel(config, agent.name as AgentName, ctx);
+	const role = agent.name as AgentName;
+	const modelOverride = override?.model?.trim();
+	if (modelOverride) {
+		const models = availableModelsInScope(ctx);
+		const found = findModelByRef(models, modelOverride);
+		const preferred = override?.thinking ?? config[role].thinking;
+		if (!found) {
+			return {
+				agent: { ...agent, model: modelOverride },
+				thinkingLevel: preferred,
+				error: `${agent.name} model ${modelOverride} is unavailable in this session. Dispatch paused; ${unavailableModelHint(modelOverride, ctx)} No main-model ${agent.name} was started.`,
+			};
+		}
+		return {
+			agent: { ...agent, model: `${found.provider}/${found.id}` },
+			thinkingLevel: clampThinkingLevel(found, preferred) as ThinkingLevel,
+		};
+	}
+	const resolved = resolveRoleModel(config, role, ctx);
+	const thinkingLevel = !resolved.unavailableSelectedRef && override?.thinking
+		? (resolved.model ? (clampThinkingLevel(resolved.model, override.thinking) as ThinkingLevel) : override.thinking)
+		: resolved.thinkingLevel;
 	return {
 		agent: { ...agent, model: resolved.ref },
-		thinkingLevel: resolved.thinkingLevel,
+		thinkingLevel,
 		...(resolved.unavailableSelectedRef
 			? {
 				error: `${agent.name} model ${resolved.unavailableSelectedRef} is unavailable in this session. Dispatch paused; ${unavailableModelHint(resolved.unavailableSelectedRef, ctx)} No main-model ${agent.name} was started.`,

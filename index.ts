@@ -19,7 +19,6 @@
  * runaway recursion and keeps child context windows clean.
  */
 
-import { readFileSync } from "node:fs";
 import { stripVTControlCharacters } from "node:util";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -40,31 +39,20 @@ import { formatRuntimeCompletionBlock, isActiveThread, statusDisplayState } from
 import { registerLookupTools } from "./src/lifecycle/tools.ts";
 import { registerAnnouncements } from "./src/presentation/announcements.ts";
 import { monitor } from "./src/presentation/monitor.ts";
-import { clearActiveRunsWidget } from "./src/presentation/widget.ts";
+import { openSubagentsPanel, readResultPreview } from "./src/presentation/panel-ui.ts";
+import { clearActiveRunsWidget, setSwarmWidgetSource } from "./src/presentation/widget.ts";
 import { formatBytes, measureStorageUsage, runStorageCleanup } from "./src/isolation/cleanup.ts";
+import { openSwarmBoardOverlay } from "./src/swarm/board-ui.ts";
+import { createSwarmController } from "./src/swarm/controller.ts";
+import { installSwarmSections, SWARM_SECTION } from "./src/swarm/prompt.ts";
+import { registerSwarmTools } from "./src/swarm/tools.ts";
 
 /** Periodic safety net for long-lived or idle Pi sessions; unref'd so it never
  * keeps the process alive and cleared on session shutdown. */
 const PERIODIC_CLEANUP_INTERVAL_MS = 15 * 60 * 1_000;
 
-const EXPANDED_RESULT_MAX_BYTES = 64 * 1024;
-
 function plural(count: number, noun: string): string {
 	return `${count} ${noun}${count === 1 ? "" : "s"}`;
-}
-
-function readResultPreview(path: string): string {
-	try {
-		const raw = stripVTControlCharacters(readFileSync(path, "utf8")).trimEnd();
-		if (!raw) return "(empty result file)";
-		const buf = Buffer.from(raw, "utf8");
-		if (buf.length <= EXPANDED_RESULT_MAX_BYTES) return raw;
-		let end = EXPANDED_RESULT_MAX_BYTES;
-		while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
-		return `${buf.subarray(0, end).toString("utf8")}\n… (truncated at 64 KiB; open ${path} for full output)`;
-	} catch {
-		return `(result file no longer on disk: ${path})`;
-	}
 }
 
 export default function (pi: ExtensionAPI): void {
@@ -103,22 +91,66 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	const dispatchCore = createDispatchCore(runtime);
+	const swarmController = createSwarmController(pi, runtime, dispatchCore);
 	registerSubagentTool(pi, runtime, dispatchCore);
 	registerLookupTools(pi, runtime, dispatchCore);
+	registerSwarmTools(pi, swarmController);
+	setSwarmWidgetSource(swarmController);
 	registerCancellationHooks(pi, runtime);
 	registerLeaseGuardHooks(pi, runtime);
+
+	pi.registerMessageRenderer("swarm-wake", (message, _options, theme) => {
+		const body = stripVTControlCharacters(String(message.content ?? "")).trimEnd();
+		const lines = [theme.fg("toolTitle", theme.bold("swarm board"))];
+		if (body) lines.push(body);
+		return new Text(lines.join("\n"), 0, 0);
+	});
+
+	pi.registerMessageRenderer("swarm-stall", (message, _options, theme) => {
+		const body = stripVTControlCharacters(String(message.content ?? "")).trimEnd();
+		const lines = [theme.fg("warning", theme.bold("swarm alert"))];
+		if (body) lines.push(body);
+		return new Text(lines.join("\n"), 0, 0);
+	});
 
 	// Sweep finished/failed widget rows when the user starts a new turn, rather
 	// than on tool calls (where rejected or sibling dispatches must keep failures visible).
 	// Also run a paced storage cleanup so long sessions without new subagents still reclaim expired artifacts.
-	pi.on("input", () => {
+	pi.on("input", async (event, ctx) => {
 		monitor.beginTurn();
 		dispatchCore.scheduleCleanup();
+		const trimmed = event.text.trim();
+		if (/^\/skill:swarm(?:\s|$)/u.test(trimmed) && !swarmController.isActive()) {
+			const goal = trimmed.replace(/^\/skill:swarm\s*/u, "").trim() || undefined;
+			await swarmController.start(ctx, { goal });
+		}
+	});
+
+	pi.on("session_before_tree", async () => {
+		await swarmController.end("Parent navigated to another conversation branch.");
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
+		// End Swarm mode first while the session is still active, so member runs are
+		// retired instead of being persisted as parked recovery threads by shutdown.
+		await swarmController.end("Parent session shut down.");
+		setSwarmWidgetSource(undefined);
 		clearActiveRunsWidget(ctx);
 		await runtime.shutdown();
+	});
+
+	pi.registerCommand("subagents", {
+		description: "Open the interactive subagents / swarm panel (↑/↓ select, Enter details, Esc back/close)",
+		handler: async (_args, ctx) => {
+			await openSubagentsPanel(ctx, runtime, swarmController);
+		},
+	});
+
+	pi.registerShortcut?.("alt+s", {
+		description: "Open the interactive subagents / swarm panel",
+		handler: async (ctx) => {
+			await openSubagentsPanel(ctx, runtime, swarmController);
+		},
 	});
 
 	pi.registerCommand("subagents-setup", {
@@ -238,6 +270,45 @@ export default function (pi: ExtensionAPI): void {
 		},
 	});
 
+	pi.registerCommand("swarm", {
+		description: "Start or control Swarm mode (/swarm <goal>, /swarm board, /swarm status, /swarm end)",
+		handler: async (args, ctx) => {
+			const trimmed = args.trim();
+			const lower = trimmed.toLowerCase();
+			if (!trimmed) {
+				if (swarmController.isActive()) {
+					await openSwarmBoardOverlay(ctx, runtime, swarmController);
+				} else {
+					ctx.ui.notify("Swarm mode is inactive. Usage: /swarm <goal> to start · /swarm board · /swarm status · /swarm end", "info");
+				}
+				return;
+			}
+			if (lower === "board") {
+				await openSwarmBoardOverlay(ctx, runtime, swarmController);
+				return;
+			}
+			if (lower === "status") {
+				ctx.ui.notify(swarmController.formatCompactStatus(), "info");
+				return;
+			}
+			if (lower === "end" || lower === "off" || lower === "stop") {
+				if (!swarmController.isActive()) {
+					ctx.ui.notify("Swarm mode is not active.", "info");
+					return;
+				}
+				await swarmController.end("Stopped by /swarm end.");
+				ctx.ui.notify("Swarm mode ended; normal subagent tools restored.", "info");
+				return;
+			}
+			const snap = await swarmController.start(ctx, { goal: trimmed });
+			ctx.ui.notify(`Swarm mode started: ${snap.title}. Use /swarm board to inspect or /swarm end to finish.`, "info");
+			pi.sendUserMessage(
+				`Swarm mode is active for the following goal. Set the title/plan with swarm({ action: "title", ... }), add lean disjoint workers and a read-only researcher verifier, coordinate over the board, post [done] <summary> when verified, and call swarm({ action: "end" }).\n\nGoal: ${trimmed}`,
+				{ deliverAs: "followUp" },
+			);
+		},
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		// Wait only for pruning + local thread restore so startup UI/widget setup
 		// is never blocked behind cross-project disk sweeps; serialize and drain the sweep on shutdown.
@@ -253,7 +324,27 @@ export default function (pi: ExtensionAPI): void {
 	// Install the routing contract as replaceable prompt sections.
 	// A full systemPrompt return forces an opaque prompt and invalidates the cache.
 	pi.on("before_agent_start", async (event, ctx) => {
-		if (!pi.getActiveTools().includes("subagent")) {
+		const activeTools = pi.getActiveTools();
+		if (swarmController.isActive()) {
+			swarmController.setContext(ctx);
+			const [, configResult] = await Promise.all([
+				runtime.durableRestore,
+				loadConfig(configPath).then(
+					(config) => ({ ok: true as const, config }),
+					(error) => ({ ok: false as const, error }),
+				),
+			]);
+			const orchestration = configResult.ok
+				? buildOrchestrationSection(configResult.config, ctx)
+				: "Subagent dispatch is paused because settings could not be loaded: " + errorMessage(configResult.error)
+					+ " Only the user can repair the settings or run /subagents-setup. Do not substitute main-model subagents.";
+			installSwarmSections(event.systemPromptOptions.sections, swarmController.getSnapshot(), orchestration, {
+				codemodeActive: activeTools.includes("codemode"),
+			});
+			return;
+		}
+		delete event.systemPromptOptions.sections[SWARM_SECTION];
+		if (!activeTools.includes("subagent")) {
 			await runtime.durableRestore;
 			installDelegationSections(event.systemPromptOptions.sections, [], [...runtime.threads.values()], "");
 			return;
@@ -271,6 +362,9 @@ export default function (pi: ExtensionAPI): void {
 			? buildOrchestrationSection(configResult.config, ctx)
 			: "Subagent dispatch is paused because settings could not be loaded: " + errorMessage(configResult.error)
 				+ " Only the user can repair the settings or run /subagents-setup. Do not substitute main-model subagents.";
-		installDelegationSections(event.systemPromptOptions.sections, agents, sources, orchestration);
+		installDelegationSections(event.systemPromptOptions.sections, agents, sources, orchestration, {
+			codemodeActive: activeTools.includes("codemode"),
+			swarmAvailable: activeTools.includes("swarm"),
+		});
 	});
 }

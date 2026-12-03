@@ -121,9 +121,15 @@ describe("resolveAgentTools", () => {
 
 	it("lets worker run checks through the active tools while keeping it a leaf", () => {
 		const agent = loadBuiltinAgents().find((entry) => entry.name === "worker");
-		assert.ok(agent);
-		assert.deepEqual(resolveAgentTools(agent, ["read", "powershell", "codemode", "edit", "subagent", "subagent_status", "subagent_message", "subagent_stop"], [CODEMODE]).tools,
+		const researcher = loadBuiltinAgents().find((entry) => entry.name === "researcher");
+		assert.ok(agent && researcher);
+		assert.deepEqual(resolveAgentTools(agent, ["read", "powershell", "codemode", "edit", "subagent", "subagent_status", "subagent_message", "swarm", "swarm_post", "swarm_board"], [CODEMODE]).tools,
 			["read", "powershell", "codemode", "edit", "grep", "find", "ls"]);
+		assert.deepEqual(resolveAgentTools(researcher, ["read", "swarm", "swarm_post", "swarm_board"], [
+			tool("swarm", { readOnlyHint: true }),
+			tool("swarm_board", { readOnlyHint: true }),
+			tool("swarm_post", { readOnlyHint: false }),
+		]).tools, ["read", "grep", "find", "ls"]);
 	});
 
 	it("hands a read-only role the script-only read-only tools the session can reach", () => {

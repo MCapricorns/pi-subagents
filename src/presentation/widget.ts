@@ -6,10 +6,30 @@ import {
 	formatElapsed, formatTaskSummary,
 	isRunActiveStatus, monitor, statusIcon, statusLabel, type RunView,
 } from "./monitor.ts";
+import { formatSwarmWidgetSummary } from "../swarm/board-ui.ts";
+import type { SwarmSnapshot } from "../swarm/controller.ts";
 
 const SUBAGENTS_WIDGET_ID = "pi-subagents";
 const MAX_WIDGET_LINES = 10;
+export const MAX_VISIBLE_WIDGET_TASKS = 4;
 const SEPARATOR = " · ";
+
+interface SwarmWidgetSource {
+	getSnapshot(): SwarmSnapshot;
+	subscribe(cb: () => void): () => void;
+}
+
+let swarmWidgetSource: SwarmWidgetSource | undefined;
+const swarmSourceListeners = new Set<() => void>();
+
+/** Attach or clear the active session's Swarm controller so the widget header
+ * reflects live Swarm state without changing `installActiveRunsWidget` callers. */
+export function setSwarmWidgetSource(source: SwarmWidgetSource | undefined): void {
+	swarmWidgetSource = source;
+	for (const listener of [...swarmSourceListeners]) {
+		try { listener(); } catch { /* ignore listener errors */ }
+	}
+}
 
 function worktreeBadge(run: RunView): string | undefined {
 	return run.isolation === "worktree" && run.integrationStatus === "retained" ? "apply failed" : undefined;
@@ -26,8 +46,6 @@ function splitLine(left: string, right: string, theme: Theme, width: number): st
 interface TaskRow {
 	primary: string;
 	detail?: string;
-	/** A failure must carry its explanation when available. */
-	requiredDetail?: boolean;
 	priority: number;
 	state: string;
 }
@@ -82,55 +100,47 @@ function runRow(run: RunView, theme: Theme, width: number, now: number): TaskRow
 	const primary = splitLine(identity, primaryRightBlock(run, state, elapsed, width), theme, width);
 	return {
 		primary, detail: detailLine(run, theme, width),
-		requiredDetail: run.status === "failed" && Boolean(run.activity),
 		priority: run.status === "failed" ? 0 : run.status === "interrupting" ? 1 : run.status === "running" ? 2 : 3,
 		state,
 	};
 }
 
-function rowCost(row: TaskRow): number { return 1 + Number(Boolean(row.requiredDetail && row.detail)); }
-
-/** Select identities before optional details. Overflow describes only hidden work. */
+/** Cap visible runs at MAX_VISIBLE_WIDGET_TASKS so every shown run keeps both
+ * its primary row and optional detail line without exceeding MAX_WIDGET_LINES. */
 function renderBoard(rows: TaskRow[], theme: Theme, width: number, overview: string): string[] {
-	const totalCost = rows.reduce((cost, row) => cost + rowCost(row), 0);
 	const lines = [overview];
-	const capacity = MAX_WIDGET_LINES - lines.length - Number(totalCost + lines.length > MAX_WIDGET_LINES);
-	const ordered: TaskRow[] = [];
-	let used = 0;
-	const candidates = rows.map((row, index) => ({ row, index })).sort((a, b) => a.row.priority - b.row.priority || a.index - b.index);
-	for (const { row } of candidates) {
-		const cost = rowCost(row);
-		if (used + cost > capacity) continue;
-		ordered.push(row);
-		used += cost;
-	}
-	let detailBudget = capacity - used;
+	const ordered = rows
+		.map((row, index) => ({ row, index }))
+		.sort((a, b) => a.row.priority - b.row.priority || a.index - b.index)
+		.slice(0, MAX_VISIBLE_WIDGET_TASKS)
+		.map(({ row }) => row);
 	for (const row of ordered) {
 		lines.push(row.primary);
-		if (row.detail && (row.requiredDetail || detailBudget > 0)) {
-			lines.push(row.detail);
-			if (!row.requiredDetail) detailBudget--;
-		}
+		if (row.detail) lines.push(row.detail);
 	}
 	const hiddenTasks = rows.length - ordered.length;
 	if (hiddenTasks > 0) {
 		lines.push(theme.fg("dim", "… +" + hiddenTasks + (hiddenTasks === 1 ? " task" : " tasks")));
 	}
-	return lines.map((line) => truncateToWidth(line, width, "…"));
+	return lines.slice(0, MAX_WIDGET_LINES).map((line) => truncateToWidth(line, width, "…"));
 }
 
 export function formatSubagentWidgetLines(
-	runs: readonly RunView[], theme: Theme, width: number, now = Date.now(),
+	runs: readonly RunView[], theme: Theme, width: number, now = Date.now(), swarmSnapshot?: SwarmSnapshot,
 ): string[] {
 	if (width <= 0) return [];
 	const visible = runs.filter((run) => isRunActiveStatus(run.status) || run.status === "failed");
-	if (!visible.length) return [];
+	const swarmHeader = swarmSnapshot?.active ? formatSwarmWidgetSummary(swarmSnapshot, theme, width) : undefined;
+	if (!visible.length) return swarmHeader ? [swarmHeader] : [];
 	const rows = visible.map((run) => runRow(run, theme, width, now));
+	if (swarmHeader) return renderBoard(rows, theme, width, swarmHeader);
 	const states = new Map<string, number>();
 	for (const row of rows) states.set(row.state, (states.get(row.state) ?? 0) + 1);
 	const counts = ["failed", "stopping", "running", "applying", "starting", "queued"]
 		.filter((state) => states.has(state)).map((state) => states.get(state) + " " + state);
-	const overview = theme.bold("Subagents") + theme.fg("dim", "  " + counts.join(SEPARATOR));
+	const baseOverview = theme.bold("Subagents") + theme.fg("dim", "  " + counts.join(SEPARATOR));
+	const hintedOverview = baseOverview + theme.fg("dim", SEPARATOR + "Alt+S");
+	const overview = visibleWidth(hintedOverview) <= width ? hintedOverview : baseOverview;
 	return renderBoard(rows, theme, width, overview);
 }
 
@@ -166,17 +176,27 @@ export function installActiveRunsWidget(ctx: Pick<ExtensionContext, "mode" | "ui
 				timer = undefined;
 			}
 		};
-		const unsubscribe = monitor.subscribe(() => {
+		const onUpdate = (): void => {
+			if (disposed) return;
 			invalidate();
 			syncTimer();
 			tui.requestRender();
-		});
+		};
+		const unsubscribe = monitor.subscribe(onUpdate);
+		let unsubscribeSwarm: (() => void) | undefined;
+		const bindSwarm = (): void => {
+			unsubscribeSwarm?.();
+			unsubscribeSwarm = swarmWidgetSource?.subscribe(onUpdate);
+			onUpdate();
+		};
+		swarmSourceListeners.add(bindSwarm);
+		unsubscribeSwarm = swarmWidgetSource?.subscribe(onUpdate);
 		syncTimer();
 		return {
 			render: (width: number) => {
 				if (cachedLines !== undefined && cachedWidth === width) return cachedLines;
 				cachedWidth = width;
-				cachedLines = formatSubagentWidgetLines(monitor.getRuns(), theme, width);
+				cachedLines = formatSubagentWidgetLines(monitor.getRuns(), theme, width, Date.now(), swarmWidgetSource?.getSnapshot());
 				return cachedLines;
 			},
 			invalidate,
@@ -184,6 +204,9 @@ export function installActiveRunsWidget(ctx: Pick<ExtensionContext, "mode" | "ui
 				disposed = true;
 				invalidate();
 				unsubscribe();
+				unsubscribeSwarm?.();
+				unsubscribeSwarm = undefined;
+				swarmSourceListeners.delete(bindSwarm);
 				if (timer) clearInterval(timer);
 				timer = undefined;
 			},

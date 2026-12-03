@@ -6,11 +6,12 @@ import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CONFIG } from "../src/configuration/config.ts";
 import { loadBuiltinAgents } from "../src/delegation/agents.ts";
-import { cancelActiveWork } from "../src/lifecycle/cancellation.ts";
+import { cancelActiveWork, isSettlingThread } from "../src/lifecycle/cancellation.ts";
 import { getSubagentsRoot } from "../src/execution/spawn.ts";
 import { createDispatchCore } from "../src/lifecycle/dispatch-core.ts";
 import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
-import { registerLookupTools } from "../src/lifecycle/tools.ts";
+import { stopThreads } from "../src/lifecycle/stop.ts";
+import { isActiveThread } from "../src/lifecycle/thread-shared.ts";
 import { monitor } from "../src/presentation/monitor.ts";
 
 const CHILD = `
@@ -132,14 +133,16 @@ describe("cancellation during settlement", () => {
 		}
 	});
 
-	it("stop-all leaves a settling run alone", { timeout: 15_000 }, async () => {
+	it("stop-all selection leaves a settling run alone", { timeout: 15_000 }, async () => {
 		const h = await settlingRun();
 		try {
 			await h.settling;
-			let stopTool: any;
-			registerLookupTools({ ...h.pi, registerTool: (tool: any) => { if (tool.name === "subagent_stop") stopTool = tool; } } as ExtensionAPI, h.runtime);
-			const response = await stopTool.execute("stop-all", { all: true }, undefined, undefined, { cwd: h.root });
-			assert.match(response.content[0].text, /No active subagent runs to stop/u);
+			const targets = [...h.runtime.threads.values()]
+				.filter((thread) => isActiveThread(thread) && !thread.retired && !isSettlingThread(thread))
+				.map((thread) => thread.id);
+			assert.deepEqual(targets, []);
+			const outcome = await stopThreads(h.runtime, targets, "Stopped by /subagents-stop.");
+			assert.deepEqual(outcome.stopped, []);
 			h.release();
 			await h.thread.generationCompletion;
 			assert.equal(h.thread.state, "completed");
@@ -150,12 +153,10 @@ describe("cancellation during settlement", () => {
 		const h = await settlingRun();
 		try {
 			await h.settling;
-			let stopTool: any;
-			registerLookupTools({ ...h.pi, registerTool: (tool: any) => { if (tool.name === "subagent_stop") stopTool = tool; } } as ExtensionAPI, h.runtime);
-			const stopping = stopTool.execute("stop-one", { id: String(h.thread.id) }, undefined, undefined, { cwd: h.root });
+			const stopping = stopThreads(h.runtime, [h.thread.id], "Stopped by /subagents-stop.");
 			h.release();
-			const response = await stopping;
-			assert.match(response.content[0].text, /already finished; result kept/u);
+			const outcome = await stopping;
+			assert.match(outcome.stopped.join(", "), /already finished; result kept/u);
 			const result = h.runtime.settledRuns.get(h.thread.id);
 			assert.equal(result?.exitCode, 0);
 			assert.notEqual(result?.stopReason, "aborted");

@@ -31,7 +31,9 @@ export const SUBAGENT_TOOL_NAMES = [
 	"subagent",
 	"subagent_status",
 	"subagent_message",
-	"subagent_stop",
+	"swarm",
+	"swarm_post",
+	"swarm_board",
 ] as const;
 const SUBAGENT_TOOL_NAME_SET = new Set<string>(SUBAGENT_TOOL_NAMES);
 

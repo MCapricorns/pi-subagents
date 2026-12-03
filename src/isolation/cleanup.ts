@@ -32,6 +32,7 @@ import {
 } from "./recovery.ts";
 import {
 	hasForeignLiveActiveLock,
+	hasLiveActiveLock,
 	isMissingPathError,
 	isTempOwnerAlive,
 	listProjectDirs,
@@ -40,6 +41,7 @@ import {
 	readPlainDirEntries,
 	readTempOwnerMarker,
 	SESSION_DIR_PREFIX,
+	SWARM_DIR_PREFIX,
 	sweepProjectDurableDirs,
 	sweepProjectTempDirs,
 	WORKTREE_DIR_PREFIX,
@@ -264,6 +266,20 @@ export function measureStorageUsage(configPath: string): CleanupUsage {
 	return summarizeUsage(roots.flatMap((root) => measureDurableUsage(root).projects));
 }
 
+function hasLiveSwarmDir(projectDir: string): boolean {
+	const swarmRoot = join(projectDir, "swarm");
+	const entries = readPlainDirEntries(swarmRoot);
+	if (!entries) return false;
+	for (const entry of entries) {
+		if (!entry.isDirectory() || entry.isSymbolicLink() || !entry.name.startsWith(SWARM_DIR_PREFIX)) continue;
+		const path = join(swarmRoot, entry.name);
+		if (hasLiveActiveLock(path)) return true;
+		const owner = readTempOwnerMarker(path);
+		if (owner && isTempOwnerAlive(owner)) return true;
+	}
+	return false;
+}
+
 async function pruneInactiveProjects(
 	configPath: string,
 	root: string,
@@ -271,9 +287,14 @@ async function pruneInactiveProjects(
 	activeProjects: ReadonlySet<string> | undefined,
 	now: number,
 ): Promise<{ staleRemoved: string[]; emptyRemoved: string[] }> {
-	const staleReferenced = activeProjects ? new Set([...claimed, ...activeProjects]) : claimed;
+	const liveSwarmProjects = listProjectDirs(root).filter(hasLiveSwarmDir);
+	const protectedProjects = new Set<string>([...(activeProjects ?? []), ...liveSwarmProjects]);
+	const staleReferenced = protectedProjects.size > 0 ? new Set([...claimed, ...protectedProjects]) : claimed;
 	const staleRemoved = await pruneStaleProjectRoots(configPath, { referenced: staleReferenced, now }).catch(() => [] as string[]);
-	const emptyRemoved = pruneEmptyProjectDirs(root, activeProjects ? { keepProject: (dir) => activeProjects.has(dir) } : undefined);
+	const emptyRemoved = pruneEmptyProjectDirs(
+		root,
+		protectedProjects.size > 0 ? { keepProject: (dir) => protectedProjects.has(dir) } : undefined,
+	);
 	return { staleRemoved, emptyRemoved };
 }
 
@@ -524,23 +545,34 @@ async function reclaimWithinBudgets(
 	return freed;
 }
 
-function protectedSessionPaths(runtime: Pick<SubagentRuntime, "threads">, claimed: ReadonlySet<string>): string[] {
+function protectedSessionPaths(
+	runtime: Pick<SubagentRuntime, "threads"> & Partial<Pick<SubagentRuntime, "sessionDirs">>,
+	claimed: ReadonlySet<string>,
+): string[] {
 	const protectedPaths = [...claimed];
 	for (const thread of runtime.threads.values()) {
 		if (!isActiveOrParkedThread(thread) || !thread.sessionDir) continue;
 		const artifact = resolveSessionArtifactPath(thread.sessionDir, thread.sessionId);
 		if (artifact) protectedPaths.push(artifact);
 	}
+	// Swarm members idle between board wakeups keep their retained sessions in
+	// `sessionDirs` (for warm forks and in-place model switches) while their
+	// last run is already settled; protect those too.
+	for (const sessionDir of runtime.sessionDirs ?? []) protectedPaths.push(sessionDir);
 	return protectedPaths;
 }
 
-export function activeProjectDirs(configPath: string, runtime: Pick<SubagentRuntime, "threads">): Set<string> {
+export function activeProjectDirs(
+	configPath: string,
+	runtime: Pick<SubagentRuntime, "threads"> & Partial<Pick<SubagentRuntime, "swarmProjects">>,
+): Set<string> {
 	const active = new Set<string>();
 	for (const thread of runtime.threads.values()) {
 		if (isActiveOrParkedThread(thread)) {
 			active.add(getProjectRoot(configPath, thread.cwd));
 		}
 	}
+	for (const cwd of runtime.swarmProjects ?? []) active.add(getProjectRoot(configPath, cwd));
 	return active;
 }
 

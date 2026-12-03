@@ -4,9 +4,10 @@
  *
  * Two classes live there and both are swept the same way. Transient per-run
  * files (child prompt copies) sit in `tmp/`;
- * retained child sessions and isolated worktrees sit in `sessions/` and
- * `worktrees/`, where they must outlive the process that made them for manual
- * recovery after reload. Every mkdtemp directory gets an owner marker with the
+ * retained child sessions, isolated worktrees, and ephemeral swarm boards sit in
+ * `sessions/`, `worktrees/`, and `swarm/`, while result excerpts live in
+ * `results/`. Retained sessions and worktrees must outlive the process that made
+ * them for manual recovery after reload. Every mkdtemp directory gets an owner marker with the
  * creating pid. At extension load, directories whose owner is dead are removed;
  * unmarked leftovers fall back to an age cap.
  *
@@ -119,6 +120,20 @@ export function readPlainDirEntries(dir: string): Dirent[] | undefined {
 	}
 }
 
+/** True when any live Pi process (current or sibling) holds an active occupancy lock in `dir`. */
+export function hasLiveActiveLock(dir: string): boolean {
+	const entries = readPlainDirEntries(dir);
+	if (!entries) return false;
+	for (const entry of entries) {
+		if (!entry.isFile() || entry.isSymbolicLink()) continue;
+		const match = ACTIVE_LOCK_FILE_RE.exec(entry.name);
+		if (!match) continue;
+		const pid = Number(match[1]);
+		if (isProcessAlive(pid)) return true;
+	}
+	return false;
+}
+
 /** True when another live Pi process holds an active occupancy lock in `dir`. */
 export function hasForeignLiveActiveLock(dir: string): boolean {
 	const entries = readPlainDirEntries(dir);
@@ -134,7 +149,7 @@ export function hasForeignLiveActiveLock(dir: string): boolean {
 }
 
 /** Managed container subdirectories inside each per-project durable root. */
-const PROJECT_SUBDIRS = ["tmp", "sessions", "worktrees", "results"] as const;
+const PROJECT_SUBDIRS = ["tmp", "sessions", "worktrees", "results", "swarm"] as const;
 export const PROJECT_SUBDIR_SET: ReadonlySet<string> = new Set(PROJECT_SUBDIRS);
 const WIN_RETRYABLE_MKDTEMP_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 
@@ -195,19 +210,20 @@ export function isSameBoot(recordedBootId: number | undefined, now = Date.now())
 
 export const SESSION_DIR_PREFIX = "pi-subagent-session-";
 export const WORKTREE_DIR_PREFIX = "pi-subagent-worktree-";
+export const SWARM_DIR_PREFIX = "pi-subagent-swarm-";
 
 /** Transient directories created under `<project>/tmp`: the child prompt
  * copies (`pi-subagents-*`). The singular `pi-subagent-` prefixes below belong
  * to the durable roots and are swept separately, under a reference guard. */
 const TEMP_DIR_PREFIXES = ["pi-subagents-"] as const;
 
-/** Durable directories created under `<project>/sessions` and
- * `<project>/worktrees`: retained child sessions and
- * isolated worktree groups. */
-const DURABLE_DIR_PREFIXES = [SESSION_DIR_PREFIX, WORKTREE_DIR_PREFIX] as const;
+/** Durable directories created under `<project>/sessions`,
+ * `<project>/worktrees`, and `<project>/swarm`: retained child sessions,
+ * isolated worktree groups, and swarm session directories. */
+const DURABLE_DIR_PREFIXES = [SESSION_DIR_PREFIX, WORKTREE_DIR_PREFIX, SWARM_DIR_PREFIX] as const;
 
 /** Durable subdirectories of a project root that hold owner-marked state. */
-const DURABLE_SUBDIRS = ["sessions", "worktrees"] as const;
+const DURABLE_SUBDIRS = ["sessions", "worktrees", "swarm"] as const;
 
 /** Unmarked directories (crash before the marker write) must outlive this age
  * before removal. One hour covers any transient disk stall while preventing
@@ -235,7 +251,7 @@ export async function createOwnedTempDir(parentDir: string, prefix: string): Pro
 }
 
 /** True only when `projectDir` contains nothing except empty plain managed
- * container subdirectories (`tmp`, `sessions`, `worktrees`, `results`). Leaving
+ * container subdirectories (`tmp`, `sessions`, `worktrees`, `results`, `swarm`). Leaving
  * empty containers intact while a sibling container is still in use avoids
  * racing concurrent launches in active projects. */
 function isProjectDirEmpty(projectDir: string): boolean {
@@ -383,6 +399,7 @@ function sweepOrphanTempDirs(
 		if (!prefixes.some((prefix) => entry.name.startsWith(prefix))) continue;
 		const path = join(rootDir, entry.name);
 		if (options.keep?.(path)) continue;
+		if (hasLiveActiveLock(path)) continue;
 		const owner = readTempOwnerMarker(path);
 		if (owner) {
 			// An unmarked fresh sibling race is impossible here: the marker is
@@ -438,7 +455,7 @@ export function sweepProjectTempDirs(
 	}
 }
 
-/** Sweep every project's retained sessions and isolated worktrees whose owning
+/** Sweep every project's retained sessions, isolated worktrees, and swarm directories whose owning
  * process is gone and which no durable record claims. Without this, a crash
  * leaves a full worktree checkout and its session behind until the whole project
  * goes idle for days — which never happens in a checkout still being worked in.

@@ -8,9 +8,17 @@ import { cancelActiveWork } from "./cancellation.ts";
 import { formatLiveActiveRunsFooter, type SubagentRuntime } from "./runtime.ts";
 import { formatRuntimeCompletionBlock } from "./thread-shared.ts";
 
-export const WaitSchema = Type.Optional(Type.Boolean({
-	description: "Wait in-turn for a result. Defaults to false in interactive sessions (recommended for concurrent runs so each result arrives as soon as it finishes) and true in print/JSON. In interactive sessions, wait: true returns as soon as the first run finishes and leaves remaining runs in the background. Cancelling the parent stops unfinished runs.",
-}));
+function createWaitSchema(description: string) {
+	return Type.Optional(Type.Boolean({ description }));
+}
+
+export const SubagentWaitSchema = createWaitSchema(
+	"Wait in-turn for a result (default: false in interactive sessions, true in print/JSON). Omit for concurrent runs; use true only for one blocking run when no other work remains. In interactive mode, wait: true returns on the first finished run and leaves remaining runs in the background; cancelling the parent stops unfinished runs.",
+);
+
+export const FollowUpWaitSchema = createWaitSchema(
+	"Wait in-turn for a completed-run follow-up (default: false in interactive sessions, true in print/JSON). Ignored when steering a running child; cancelling the parent stops an unfinished follow-up.",
+);
 
 interface AwaitRunsOptions {
 	/** "all" waits for every run in runIds (required for one-shot print/JSON).
@@ -46,7 +54,7 @@ function missingNote(runId: number): string {
 }
 
 function abortNote(runId: number): string {
-	return `Parent wait cancelled for run #${runId}; automatic cancellation stops unfinished child work. No additional subagent_stop is needed.`;
+	return `Parent wait cancelled for run #${runId}; unfinished child work is stopped automatically.`;
 }
 
 function formatOutcome(runtime: SubagentRuntime, outcome: RunOutcome, fallbackCwd: string): string {

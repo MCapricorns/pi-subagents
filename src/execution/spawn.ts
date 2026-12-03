@@ -131,7 +131,7 @@ export function ensureSafeSubagentsRoot(configPath: string): string {
 }
 
 /** Per-project directory that groups every runtime artifact of one checkout:
- * `<tmpdir>/ferris-pi-subagents-<scope>/<project-slug-hash>/{tmp,sessions,worktrees,results}`.
+ * `<tmpdir>/ferris-pi-subagents-<scope>/<project-slug-hash>/{tmp,sessions,worktrees,results,swarm}`.
  * Callers join the kind-specific subdirectory themselves. */
 export function getProjectRoot(configPath: string, cwd?: string): string {
 	return join(getSubagentsRoot(configPath), resultArtifactProjectKey(cwd));
@@ -331,6 +331,10 @@ interface RunSingleOptions {
 	signal?: AbortSignal;
 	onLive?: (event: SubagentLiveEvent) => void;
 	env?: NodeJS.ProcessEnv;
+	/** Extra child extensions to load (e.g. Swarm member board tools). */
+	extraExtensions?: readonly string[];
+	/** Extra child tool names allowed alongside the role's resolved tools. */
+	extraToolNames?: readonly string[];
 	/** Stable logical-generation controller for startup, steering, and cancellation. */
 	control?: RunControl;
 }
@@ -424,6 +428,8 @@ export async function runWorker(options: RunSingleOptions): Promise<SingleResult
 			signal: baseOptions.signal,
 			onLive: baseOptions.onLive,
 			env: baseOptions.env,
+			extraExtensions: baseOptions.extraExtensions,
+			extraToolNames: baseOptions.extraToolNames,
 			control: baseOptions.control,
 		});
 	} catch (error) {

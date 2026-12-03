@@ -141,7 +141,7 @@ subagent({
   task: [
     "Fix cache invalidation in src/cache.ts and its regression test.",
     "Acceptance: a write invalidates the matching key only.",
-    "Write only src/cache.ts and test/cache.test.ts. Run the cache tests.",
+    "Owned paths: src/cache.ts, test/cache.test.ts. Run the cache tests.",
   ].join("\n"),
 });
 ```
@@ -151,7 +151,6 @@ subagent({
 | `subagent({ agent, task })` / `subagent({ tasks: [...] })` | Start one run (default), or batch up to five genuinely independent runs |
 | `subagent_status({ id })` | Progress, result, session, and recovery details; omit `id` to list |
 | `subagent_message({ id, message })` | Steer a running child or give a finished run its next step |
-| `subagent_stop({ id })` / `subagent_stop({ all: true })` | Stop one run or all active runs in this session |
 
 - `wait` is off by default in interactive sessions (runs work in the background
   and each completion wakes main as soon as it finishes) and on in print/JSON
@@ -175,8 +174,8 @@ subagent({
   call accepts up to five tasks.
 - Main tool calls against files or searches currently owned by a subagent (or
   repeated in the same turn) are blocked until that run finishes or is stopped.
-- `subagent`, `subagent_status`, `subagent_message`, and `subagent_stop` are
-  direct tools and are blocked inside `codemode`.
+- `subagent`, `subagent_status`, and `subagent_message` are direct tools and
+  are blocked inside `codemode`.
 - `subagent_message` uses `context: "auto"` by default (continues the saved
   session, or falls back to a bounded summary if expired); `"session"` and
   `"summary"` require one or the other.
@@ -186,6 +185,45 @@ subagent({
 - Press **Ctrl+O** on a `subagent` dispatch card to read each brief and working
   directory; press **Ctrl+O** on a `subagent result` message to expand the saved
   result files (up to 64 KiB each).
+
+## Swarm mode (`/swarm`)
+
+When a task is too big for one or two independent subagent runs — for example
+3+ parallel streams or multi-module changes that benefit from dedicated
+author + read-only verifier loops — switch to **Swarm mode**.
+
+In Swarm mode, your main model acts purely as the coordinator over a shared
+message board while named workers (each in its own Git worktree) and read-only
+`researcher` verifiers collaborate via `@mention` wakeups.
+
+- **Manual activation:** run `/swarm <goal>` (or `/skill:swarm <goal>`) to
+  start a Swarm directly.
+- **Automatic escalation:** the bundled `swarm` skill and `swarm` tool stay
+  available with progressive disclosure so main can escalate heavy multi-stream
+  tasks on its own via `swarm({ action: "start", title, goal })`, while routine
+  tasks stay on normal `subagent` runs with zero prompt bloat.
+- **Live interactive panel:** press **`Alt+S`** or run `/swarm board` (or
+  `/swarm` while active) to open the interactive TUI panel with **Overview**,
+  **Board**, and **Members** tabs (`Tab`/`1`–`3` switch tabs, `↑`/`↓` or `j`/`k`
+  select, `Enter` opens full post or member details, `Esc` goes back and closes).
+  The active-runs widget also displays a live Swarm summary header above running
+  members.
+- **Status & teardown:** run `/swarm status` for a compact roster, or
+  `/swarm end` (or `swarm({ action: "end" })`) to stop active members, remove
+  ephemeral board state, and restore normal `subagent*` tools.
+
+| Tool | Purpose |
+| --- | --- |
+| `swarm({ action })` | `start`, `title` (goal/plan threads), `add` (single worker/verifier, 1–5 sharded `tasks`, or warm `fork`), `model` (switch a waiting/failed member's model in place while keeping its session), `retire`, `channel` (`create`/`subscribe`/`unsubscribe`/`list`/`archive`), `status`, `end` |
+| `swarm_post({ text, channel? })` | Post to the shared board (activates only during Swarm mode); tag `@name`, `@#channel`, or `@all` to wake targets, or post `[done] <summary>` with no `@` mentions when finished |
+| `swarm_board({ since?, seqs?, channel?, limit? })` | Read cursor-safe paginated board posts (activates only during Swarm mode); no polling needed — Pi wakes the coordinator automatically on `@coordinator`, `@all`, `@#channel`, or deterministic `[stall]` alerts |
+
+Swarm children automatically receive direct `swarm_post` and `swarm_board`
+tools (even read-only `researcher` verifiers, while staying strictly read-only
+on repository files and commands). All Swarm state (`board.jsonl`,
+`members.json`, `plan.json`) lives inside an ephemeral owner-marked directory
+under `<project>/swarm/` in your OS temp directory and is cleaned up
+automatically when the Swarm ends or Pi shuts down.
 
 ## Isolation and control
 
@@ -211,14 +249,19 @@ subagent({
     quitting stops active runs and saves interrupted work for recovery on reload.
 - **Idle timeout:** A run that produces no output or tool activity for **30 minutes**
   is stopped automatically as inactive.
-- **Status widget:** Shows up to ten lines — status icon, `#id`, role, short task
-  label, optional thinking/model/worktree badge (`apply failed` on retention),
-  state (`running`, `queued`, `stopping`, `applying`, etc.), and elapsed time on
-  the main row, plus live activity (such as tool names or `waiting for a free slot`)
-  underneath. Narrow terminals trim secondary columns first while preserving
-  `#id`, role, state, and timer. Failed runs stay visible until your next input.
-  Per-run usage appears on collapsed tool cards and Escape summaries, while
-  multi-run `Totals:` appear on `subagent result` messages.
+- **Status widget & interactive panel (`Alt+S` / `/subagents`):** The widget
+  above the editor shows up to **4** complete runs at once (each with its main
+  row — status icon, `#id`, role, short task label, optional model/thinking,
+  state, and elapsed time — plus its live `↳` activity/error line underneath).
+  When 5 or more runs are active, the 5th slot collapses remaining runs into
+  `… +X tasks` so no row renders half-clipped. Narrow terminals trim secondary
+  columns first while preserving `#id`, role, state, and timer; failed runs stay
+  visible until your next input. Press **`Alt+S`** (or run `/subagents`) anytime
+  to open the interactive panel: use `↑`/`↓` (or `j`/`k`) to navigate all
+  session runs, **`Enter`** to inspect a run's full brief, live activity trail,
+  errors, recovery paths, and saved result output, and **`Esc`** to step back or
+  close. Per-run usage appears on collapsed tool cards and Escape summaries,
+  while multi-run `Totals:` appear on `subagent result` messages.
 - Confirmation dialogs in children are cancelled, never auto-approved. Model
   failures return to main with partial work preserved; a failed run is never
   silently retried on main's model.
@@ -227,8 +270,8 @@ subagent({
 
 Runtime files live in your OS temp directory (`<tmpdir>/ferris-pi-subagents-<scope>/`,
 private `0o700` on POSIX), grouped per project into `sessions/`, `tmp/`,
-`results/`, and `worktrees/` folders — keeping `~/.pi/agent/` limited to
-`pi-subagents.json`. Active temp directories hold a small lock marker while in
+`results/`, `worktrees/`, and `swarm/` folders — keeping `~/.pi/agent/`
+limited to `pi-subagents.json`. Active temp directories hold a small lock marker while in
 use so other processes never delete live run state.
 
 - Finished runs' session copies and temporary result files are cleaned up when

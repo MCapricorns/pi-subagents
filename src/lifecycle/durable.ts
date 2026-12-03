@@ -28,6 +28,7 @@ import { comparablePath, isCanonicalAbsolute, isManagedSessionDir, isManagedWork
 import { readRecoveryRecords, referencedRecoveryPaths, type RecoveryRecord } from "../isolation/recovery.ts";
 import {
 	currentBootId,
+	hasLiveActiveLock,
 	isMissingPathError,
 	isProcessAlive,
 	isSameBoot,
@@ -543,16 +544,17 @@ export async function readReferencedDurablePaths(
  * retained sessions and worktree checkouts on every load.
  *
  * Empty or sweep-updated managed container directories (`tmp`, `sessions`,
- * `worktrees`, `results`) do not count as activity on their own, so deleting an
- * expired file inside them cannot reset the idle clock. Any unreadable directory
- * fails closed (returns false) so permission errors never cause deletion. */
+ * `worktrees`, `results`, `swarm`) do not count as activity on their own, so
+ * deleting an expired file inside them cannot reset the idle clock. Files
+ * inside active swarm directories count as project activity. Any unreadable
+ * directory fails closed (returns false) so permission errors never cause deletion. */
 export function isIdleSince(root: string, cutoffMs: number, now: number): boolean {
 	let sawTimestamp = false;
 	const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
 	while (stack.length > 0) {
 		const { dir, depth } = stack.pop()!;
 		const owner = readTempOwnerMarker(dir);
-		if (owner && isTempOwnerAlive(owner)) return false;
+		if ((owner && isTempOwnerAlive(owner)) || hasLiveActiveLock(dir)) return false;
 		let entries: Dirent[];
 		try {
 			entries = readdirSync(dir, { withFileTypes: true });
@@ -592,7 +594,7 @@ async function isIdleSinceAsync(root: string, cutoffMs: number, now: number): Pr
 	while (stack.length > 0) {
 		const { dir, depth } = stack.pop()!;
 		const owner = readTempOwnerMarker(dir);
-		if (owner && isTempOwnerAlive(owner)) return false;
+		if ((owner && isTempOwnerAlive(owner)) || hasLiveActiveLock(dir)) return false;
 		let handle: Awaited<ReturnType<typeof opendir>>;
 		try {
 			handle = await opendir(dir);

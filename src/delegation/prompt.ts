@@ -82,7 +82,7 @@ export function duplicateDispatchRemedy(owner: PhaseLeaseSource): string {
 		case "interrupting":
 			return "It is being interrupted. Inspect the retained result with subagent_status once the interruption finishes.";
 		case "parked":
-			return `That interrupted run keeps the phase claimed. Inspect its retained result with subagent_status and finish from that evidence. Retire it with subagent_stop({ id: "${owner.id}" }) only if discarding its retained session is intended; then the phase can be reused.`;
+			return `That interrupted run keeps the phase claimed. Inspect its retained result with subagent_status and finish from that evidence, or ask the user to retire it with /subagents-stop ${owner.id} if discarding its retained session is intended.`;
 		case "completed":
 			return `Reuse its result via subagent_status({ id: ${owner.id} }); use subagent_message({ id: ${owner.id}, message: "<bounded next step>" }) for additional work. A new deliverable needs its own brief.`;
 		case "failed":
@@ -138,7 +138,7 @@ export const BACKGROUND_RECEIPT_TAIL =
 	"Do only work that touches none of these runs' files, or end your turn now with no tool calls and no polling. Each result arrives as soon as its run finishes; read it right away.";
 
 /** Launch receipt listing every run the call started, so each id stays
- * addressable for steering, status, and stop. */
+ * addressable for steering and status. */
 export function formatPhaseLeaseReceipt(runIds: readonly number[], threads: ReadonlyMap<number, PhaseLeaseSource>): string {
 	const accepted = runIds.map((id) => threads.get(id)).filter((source) => source !== undefined);
 	if (accepted.length === 0) return "";
@@ -163,24 +163,41 @@ const TYPICAL_WORK: Readonly<Record<string, string>> = {
 	worker: "bounded fixes, feature slices, tests, docs, refactors, running/fixing checks.",
 };
 
-function delegationBody(agents: AgentConfig[]): string {
+interface DelegationPromptOptions {
+	codemodeActive?: boolean;
+	swarmAvailable?: boolean;
+}
+
+function delegationBody(agents: AgentConfig[], options: DelegationPromptOptions = {}): string {
 	const catalog = agents.map(formatCatalogEntry).join("\n");
 	const hasResearcher = agents.some((agent) => agent.name === "researcher");
 	const hasWorker = agents.some((agent) => agent.name === "worker");
 	const when = [
-		"Dispatch by default for substantive legwork so main stays on planning, judgment, and review.",
-		...(hasResearcher && hasWorker ? ["Use `researcher` before planning on unfamiliar code instead of reading many files in main; dispatch `worker` once paths and acceptance criteria are clear."] : []),
+		hasResearcher && hasWorker
+			? "Stay on planning, judgment, and review in main; dispatch `researcher` before planning on unfamiliar code, and `worker` once paths and acceptance criteria are clear."
+			: "Stay on planning, judgment, and review in main; delegate substantive legwork.",
 		...agents.flatMap((agent) => TYPICAL_WORK[agent.name] ? [`Typical ${agent.name} work: ${TYPICAL_WORK[agent.name]}`] : []),
-		"Avoid overuse — stay in main for direct answers, reading 1–2 known files, quick 1–2 edit tweaks, design choices the user must make, or when the user asks you to do it yourself. Don't split tightly coupled edits across workers, and don't dispatch when writing the brief costs more than doing the step. Questions and review-only requests authorize research, not edits.",
+		`Also stay in main for user-facing design choices, explicit "do it yourself" requests, or steps cheaper to do than brief. ${hasWorker ? "Keep related edits with their tests in one worker; questions" : "Questions"} and review-only requests authorize research, not edits.`,
+		...(options.swarmAvailable
+			? ['Escalate to Swarm (`swarm({ action: "start" })`) only for heavy multi-stream work (3+ independent streams or dedicated author + read-only verifier loops); keep routine work in `subagent`.']
+			: []),
+		...(options.codemodeActive
+			? [options.swarmAvailable
+				? "Use `codemode` only for small main-side lookups or batches; call `subagent*` and `swarm*` tools directly, never inside `codemode`."
+				: "Use `codemode` only for small main-side lookups or batches; call `subagent*` tools directly, never inside `codemode`."]
+			: []),
 	];
-	const dispatch = [
-		`Default to one \`subagent({ agent, task })\` run; use \`subagent({ tasks })\` (${MAX_CONCURRENT_SUBAGENTS} max) only for genuinely independent phases (separate research questions or writers on disjoint files). Sequence dependent steps and keep related edits with their tests in one worker.`,
-		"Children see none of this conversation and may run on smaller models. They already load project instruction files; don't repeat them. Lead with the outcome and verified facts (paths, symbols, constraints); cite files instead of pasting code. Research: question, sources, evidence, and what the answer will decide. Implementation: `Owned paths:` (the runtime reserves exactly these files), out-of-scope boundaries, acceptance criteria, checks.",
-		...(hasWorker ? ["Workers edit separate Git worktrees; each diff lands in your checkout when that worker finishes."] : []),
-		"After dispatching, only do disjoint work (untouched files) or end your turn without tool calls; results arrive as each run finishes. Omit `wait` for concurrent runs (use `wait: true` only for one blocking run when nothing else is left). Never sleep or poll; call delegation tools directly, outside `codemode`.",
+	const execution = [
+		"Batch with `{ tasks }` only for genuinely independent phases (separate questions or disjoint files); sequence dependent steps.",
+		"Children may run on smaller models and already load project instructions — don't repeat them. Lead with the outcome and verified facts (paths, symbols, constraints); cite files instead of pasting code."
+			+ (hasResearcher ? " Research: question, sources, evidence, what it decides." : "")
+			+ (hasWorker ? " Worker: `Owned paths:` (guards overlapping edits), out-of-scope limits, acceptance criteria, checks." : ""),
+		"After dispatching, only touch untouched files or end your turn with no tool calls; results arrive as each run finishes.",
 	];
 	const review = [
-		"Main owns the plan, review, final checks, and the answer. Read each run's result file as soon as it arrives — don't wait for siblings; treat worker \"done\" as a handoff, not approval: verify the integrated diff, callers, acceptance criteria, and check evidence. Reuse child findings and passing checks when code is unchanged; never redo or re-delegate finished work.",
+		"Main owns the plan, review, final checks, and the answer. Read each result file as soon as it arrives (don't wait for siblings)"
+			+ (hasWorker ? "; treat worker \"done\" as a handoff, not approval — verify the diff, callers, acceptance criteria, and check evidence." : ".")
+			+ " Reuse child findings and passing checks while code is unchanged; never redo or re-delegate finished work.",
 		"Prefer `subagent_message` to steer a running child or send fixes to a completed run (reuses its session) instead of restarting. Check failures with `subagent_status` before re-briefing or taking over.",
 	];
 
@@ -192,17 +209,17 @@ ${catalog}
 ### When to dispatch
 ${bullets(when)}
 
-### Dispatch and briefs
-${bullets(dispatch)}
+### Briefs and execution
+${bullets(execution)}
 
 ### Review and finish
 ${bullets(review)}`;
 }
 
 /** Routing contract without live leases. Empty when no role is enabled. */
-function buildStableDelegationSection(agents: AgentConfig[]): string {
+function buildStableDelegationSection(agents: AgentConfig[], options: DelegationPromptOptions = {}): string {
 	if (agents.length === 0) return "";
-	return delegationBody(agents);
+	return delegationBody(agents, options);
 }
 
 /** Bounded ownership reminder; settled results remain reusable after compaction. */
@@ -229,9 +246,10 @@ export function installDelegationSections(
 	agents: AgentConfig[],
 	activeLeaseSources: Iterable<PhaseLeaseSource>,
 	orchestration = "",
+	options: DelegationPromptOptions = {},
 ): void {
 	const leases = buildActiveLeaseSection(activeLeaseSources);
-	const stable = buildStableDelegationSection(agents);
+	const stable = buildStableDelegationSection(agents, options);
 	if (stable) sections[DELEGATION_SECTION] = stable;
 	else delete sections[DELEGATION_SECTION];
 	if (leases) sections[DELEGATION_LEASE_SECTION] = leases;

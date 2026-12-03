@@ -120,7 +120,7 @@ describe("formatCompletionBlock", () => {
 			const second = formatCompletionBlock(result, { resultRoot: root });
 			assert.ok(second.includes(result.resultFile), "every delivery names the same artifact");
 			assert.equal(readdirSync(root).length, 1);
-			const stopped: SingleResult = { ...result, exitCode: 1, stopReason: "aborted", errorMessage: "Stopped by subagent_stop." };
+			const stopped: SingleResult = { ...result, exitCode: 1, stopReason: "aborted", errorMessage: "Stopped by /subagents-stop." };
 			const third = formatCompletionBlock(stopped, { resultRoot: root });
 			assert.notEqual(stopped.resultFile, result.resultFile, "a derived result with different text gets its own artifact");
 			assert.ok(third.includes(stopped.resultFile!));

@@ -9,6 +9,8 @@ import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { emptyUsage, RunControl, type AttemptControl } from "../src/execution/run-control.ts";
 import { createRuntime, type SubagentRuntime, type SubagentThread, type ThreadState } from "../src/lifecycle/runtime.ts";
+import { parseExactRunId, stopThreads } from "../src/lifecycle/stop.ts";
+import { formatRuntimeCompletionBlock } from "../src/lifecycle/thread-shared.ts";
 import { registerLookupTools } from "../src/lifecycle/tools.ts";
 import { createDispatchCore, type DispatchCore } from "../src/lifecycle/dispatch-core.ts";
 import { formatCompletionBlock } from "../src/presentation/format.ts";
@@ -83,10 +85,10 @@ function attachRunning(control: RunControl, attempt: AttemptControl): void {
 }
 
 describe("subagent_status", () => {
-	it("registers status, message, and destructive stop controls", async () => {
+	it("registers status and message controls with accurate single-run wait semantics", async () => {
 		const { runtime, tools } = harness();
 		try {
-			assert.deepEqual([...tools.keys()].sort(), ["subagent_message", "subagent_status", "subagent_stop"]);
+			assert.deepEqual([...tools.keys()].sort(), ["subagent_message", "subagent_status"]);
 			const status = tools.get("subagent_status")!;
 			assert.equal(status.exposure, "model-only");
 			assert.equal(status.executionMode, "parallel");
@@ -95,15 +97,13 @@ describe("subagent_status", () => {
 			assert.doesNotMatch((status as any).promptSnippet ?? "", /outside codemode/u);
 			assert.doesNotMatch((status as any).description ?? "", /codemode/u);
 			const message = tools.get("subagent_message")!;
+			assert.equal(message.exposure, "model-only");
+			assert.equal(message.executionMode, "parallel");
 			assert.doesNotMatch((message as any).promptSnippet ?? "", /outside codemode/u);
 			assert.doesNotMatch((message as any).description ?? "", /codemode/u);
-			const stop = tools.get("subagent_stop")!;
-			assert.equal(stop.exposure, "model-only");
-			assert.equal(stop.executionMode, "sequential");
-			assert.equal(stop.annotations?.destructiveHint, true);
-			assert.equal(stop.annotations?.readOnlyHint, false);
-			assert.doesNotMatch((stop as any).promptSnippet ?? "", /outside codemode/u);
-			assert.doesNotMatch((stop as any).description ?? "", /codemode/u);
+			const waitDescription = (message as any).parameters?.properties?.wait?.description ?? "";
+			assert.match(waitDescription, /completed-run follow-up.*Ignored when steering a running child/u);
+			assert.doesNotMatch(waitDescription, /concurrent runs|remaining runs/u);
 		} finally { await shutdown(runtime); }
 	});
 
@@ -579,10 +579,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	});
 });
 
-describe("subagent_stop", () => {
-	it("stops an active attempt and delivers its partial result once without inventing shared-checkout integration work", async () => {
+describe("stopThreads and parseExactRunId", () => {
+	it("stops an active attempt and produces its partial result once without inventing shared-checkout integration work", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-stop-"));
-		const { runtime, tools, sent } = harness(join(root, "config.json"));
+		const { runtime } = harness(join(root, "config.json"));
 		const thread = makeThread(31);
 		thread.lastResult = {
 			agent: "worker", task: thread.task, exitCode: 1,
@@ -594,27 +594,28 @@ describe("subagent_stop", () => {
 		runtime.threads.set(31, thread);
 		monitor.restoreRun({ id: 31, agent: "worker", task: thread.task, status: "running" });
 		try {
-			const response = await execute(tools.get("subagent_stop")!, { id: "31" });
+			const outcome = await stopThreads(runtime, [31], "Stopped by /subagents-stop.");
 			assert.equal(thread.state, "stopped");
 			assert.equal(thread.retired, true);
 			assert.equal(monitor.findRun(31), undefined);
 			assert.equal(stops, 1);
 			assert.equal(runtime.settledRuns.get(31)?.stopReason, "aborted");
-			assert.equal(sent.length, 1);
-			const delivered = sent[0] as { content: string; details?: { resultFiles?: string[] } };
-			assert.match(delivered.content, /✗ #31 worker.*failed: Stopped by subagent_stop\..*result: /u);
-			assert.match(await readFile(delivered.details!.resultFiles![0]!, "utf8"), /Partial edits are in src\/index\.ts/);
-			assert.doesNotMatch(resultText(response), /Integration is still settling/);
-			const repeated = await execute(tools.get("subagent_stop")!, { id: "31" });
-			assert.match(resultText(repeated), /already stopped/u);
-			assert.equal(stops, 1);
-			assert.equal(sent.length, 1, "retiring the same run twice must not redeliver its result");
+			assert.deepEqual(outcome.stopped, ["#31 worker"]);
+			assert.deepEqual(outcome.pendingIntegration, []);
+			assert.equal(outcome.completionResults.length, 1);
+			const block = formatRuntimeCompletionBlock(runtime, outcome.completionResults[0]!, process.cwd());
+			assert.match(block, /✗ #31 worker.*failed: Stopped by \/subagents-stop\..*result: /u);
+			assert.match(await readFile(outcome.completionResults[0]!.resultFile!, "utf8"), /Partial edits are in src\/index\.ts/);
+			const repeated = await stopThreads(runtime, [31], "Stopped by /subagents-stop.");
+			assert.deepEqual(repeated.stopped, []);
+			assert.deepEqual(repeated.completionResults, []);
+			assert.equal(stops, 1, "retiring the same run twice must not stop or report it again");
 		} finally { await shutdown(runtime); await rm(root, { recursive: true, force: true }); }
 	});
 
 	it("keeps per-model usage totals when stopped runs are delivered together", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-stop-models-"));
-		const { runtime, tools, sent } = harness(join(root, "config.json"));
+		const { runtime, sent } = harness(join(root, "config.json"));
 		for (const [id, model] of [[51, "test/alpha"], [52, "test/beta"]] as const) {
 			const thread = makeThread(id);
 			thread.lastResult = {
@@ -625,7 +626,15 @@ describe("subagent_stop", () => {
 			runtime.threads.set(id, thread);
 		}
 		try {
-			await execute(tools.get("subagent_stop")!, { all: true });
+			const { completionResults } = await stopThreads(runtime, [51, 52], "Stopped by /subagents-stop.");
+			runtime.sendCompletionGroup(completionResults.map((result) => ({
+				runId: result.runId,
+				agent: result.agent,
+				block: formatRuntimeCompletionBlock(runtime, result, process.cwd()),
+				resultFile: result.resultFile,
+				usage: result.usage,
+				model: result.model,
+			})));
 			assert.equal(sent.length, 1);
 			const message = sent[0] as { content: string; details?: { totals?: string } };
 			assert.doesNotMatch(message.content, /Totals:/u);
@@ -636,7 +645,7 @@ describe("subagent_stop", () => {
 
 	it("claims and interrupts all active runs before waiting for any one to quiesce", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-stop-all-"));
-		const { runtime, tools } = harness(join(root, "config.json"));
+		const { runtime } = harness(join(root, "config.json"));
 		const release = deferred();
 		const started = deferred();
 		const order: number[] = [];
@@ -647,7 +656,7 @@ describe("subagent_stop", () => {
 		runtime.threads.set(41, first);
 		runtime.threads.set(42, second);
 		try {
-			const stopping = execute(tools.get("subagent_stop")!, { all: true, id: "" });
+			const stopping = stopThreads(runtime, [41, 42], "Stopped by /subagents-stop.");
 			await started.promise;
 			assert.deepEqual(order, [41, 42]);
 			assert.equal(first.retired, true);
@@ -660,7 +669,7 @@ describe("subagent_stop", () => {
 
 	it("keeps the isolated checkout until a timed-out child finishes stopping", async (t) => {
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-slow-stop-"));
-		const { runtime, tools } = harness(join(root, "config.json"));
+		const { runtime } = harness(join(root, "config.json"));
 		const release = deferred();
 		const thread = makeThread(43);
 		thread.isolation = "worktree";
@@ -673,7 +682,7 @@ describe("subagent_stop", () => {
 		t.mock.method(globalThis, "setTimeout", (callback: () => void, delay?: number) => schedule(callback, delay === 20_000 ? 10 : delay));
 		const keepAlive = schedule(() => undefined, 2_000);
 		try {
-			await execute(tools.get("subagent_stop")!, { id: "43" });
+			await stopThreads(runtime, [43], "Stopped by /subagents-stop.");
 			assert.equal(finalized, false, "the child can still write after the stop deadline");
 			release.resolve();
 			await thread.generationCompletion;
@@ -686,24 +695,31 @@ describe("subagent_stop", () => {
 		}
 	});
 
-	it("requires an exact numeric id and does not prefix-match other runs", async () => {
+	it("parses exact numeric ids and does not prefix-match other runs", async () => {
+		assert.equal(parseExactRunId("12"), 12);
+		assert.equal(parseExactRunId(" #12 "), 12);
+		assert.equal(parseExactRunId(""), undefined);
+		assert.equal(parseExactRunId(undefined), undefined);
+		assert.equal(parseExactRunId("0"), undefined);
+		assert.equal(parseExactRunId("-1"), undefined);
+		assert.equal(parseExactRunId("12a"), undefined);
+
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-stop-exact-"));
-		const { runtime, tools, sent } = harness(join(root, "config.json"));
+		const { runtime } = harness(join(root, "config.json"));
 		const thread12 = makeThread(12);
 		let stops12 = 0;
 		attachRunning(thread12.control, { stop: async () => { stops12++; } });
 		runtime.threads.set(12, thread12);
 		try {
-			const miss = await execute(tools.get("subagent_stop")!, { id: "1" });
-			assert.match(resultText(miss), /No subagent run matches "1"/u);
+			const miss = await stopThreads(runtime, [parseExactRunId("1")!], "Stopped by /subagents-stop.");
+			assert.deepEqual(miss.stopped, []);
 			assert.equal(thread12.state, "running");
 			assert.equal(thread12.retired, undefined);
 			assert.equal(stops12, 0);
-			assert.equal(sent.length, 0);
 
-			const hit = await execute(tools.get("subagent_stop")!, { id: " #12 " });
-			assert.match(resultText(hit), /Stopped 1 run: #12/u);
-			assert.doesNotMatch(resultText(hit), /worktree changes are integrated on settlement/u);
+			const hit = await stopThreads(runtime, [parseExactRunId(" #12 ")!], "Stopped by /subagents-stop.");
+			assert.deepEqual(hit.stopped, ["#12 worker"]);
+			assert.deepEqual(hit.pendingIntegration, []);
 			assert.equal(thread12.state, "stopped");
 			assert.equal(thread12.retired, true);
 			assert.equal(stops12, 1);

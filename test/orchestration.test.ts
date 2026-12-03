@@ -11,6 +11,7 @@ import { ORCHESTRATION_SECTION } from "../src/delegation/orchestration.ts";
 import { DELEGATION_SECTION } from "../src/delegation/prompt.ts";
 import { getSubagentsRoot } from "../src/execution/spawn.ts";
 import { monitor } from "../src/presentation/monitor.ts";
+import { SWARM_SECTION } from "../src/swarm/prompt.ts";
 
 function model(id: string): Model<Api> {
 	return {
@@ -32,7 +33,10 @@ it("resets old settings and installs live orchestration without changing the sta
 	const handlers = new Map<string, Array<(event: any, ctx: ExtensionContext) => Promise<any>>>();
 	const tools = new Map<string, any>();
 	const commands: string[] = [];
+	const shortcuts: string[] = [];
+	const commandHandlers = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>();
 	const notices: string[] = [];
+	const userMessages: string[] = [];
 	const main = model("main");
 	const worker = model("worker");
 	const ctx = {
@@ -40,14 +44,24 @@ it("resets old settings and installs live orchestration without changing the sta
 		modelRegistry: { getAvailable: () => [main, worker] },
 		ui: { notify: (message: string) => notices.push(message) },
 	} as unknown as ExtensionContext;
-	let activeTools = ["read", "write", "subagent"];
+	let activeTools = ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"];
 	const pi = {
 		on: (name: string, handler: (event: any, ctx: ExtensionContext) => Promise<any>) => {
 			handlers.set(name, [...handlers.get(name) ?? [], handler]);
 		},
-		registerCommand: (name: string) => commands.push(name),
+		registerCommand: (name: string, def: any) => {
+			commands.push(name);
+			commandHandlers.set(name, def.handler);
+		},
+		registerShortcut: (key: string) => shortcuts.push(key),
 		registerTool: (tool: any) => tools.set(tool.name, tool),
-		registerMessageRenderer() {}, registerEntryRenderer() {}, getActiveTools: () => activeTools, getAllTools: () => [], sendMessage() {},
+		registerMessageRenderer() {},
+		registerEntryRenderer() {},
+		getActiveTools: () => activeTools,
+		setActiveTools: (next: string[]) => { activeTools = [...next]; },
+		getAllTools: () => [],
+		sendMessage() {},
+		sendUserMessage: (content: string) => userMessages.push(content),
 	} as unknown as ExtensionAPI;
 	t.after(async () => {
 		for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
@@ -63,20 +77,32 @@ it("resets old settings and installs live orchestration without changing the sta
 	assert.deepEqual(await loadConfig(configPath), DEFAULT_CONFIG);
 	assert.ok(notices.some((message) => /replaced your older-format settings with defaults.*subagents-setup/u.test(message)));
 	assert.equal(await readFile(evidence, "utf8"), "preserved evidence");
-	assert.deepEqual(commands, ["subagents-setup", "subagents-cleanup", "subagents-stop"]);
+	assert.deepEqual(commands, ["subagents", "subagents-setup", "subagents-cleanup", "subagents-stop", "swarm"]);
+	assert.deepEqual(shortcuts, ["alt+s"]);
 
 	const before = handlers.get("before_agent_start")![0]!;
 	const sections: Record<string, string> = { custom: "Preserve another extension" };
 	const event = { systemPrompt: "base prompt", systemPromptOptions: { sections } };
 	assert.equal(await before(event, ctx), undefined, "section updates must not replace Pi's cached prompt");
+	assert.deepEqual([...tools.keys()].sort(), ["subagent", "subagent_message", "subagent_status", "swarm", "swarm_board", "swarm_post"]);
+	assert.equal(tools.get("swarm").defaultActive, true);
+	assert.equal(tools.get("swarm").exposure, "model-only");
+	assert.equal(tools.get("swarm").promptGuidelines, undefined);
+	assert.equal(tools.get("swarm_post").defaultActive, false);
+	assert.equal(tools.get("swarm_board").defaultActive, false);
+	assert.equal(sections[SWARM_SECTION], undefined, "swarm section stays absent in normal mode");
 	const stable = sections[DELEGATION_SECTION];
-	assert.match(stable!, /Dispatch by default/u);
+	assert.match(stable!, /Stay on planning, judgment, and review in main/u);
 	assert.match(stable!, /Main owns the plan, review, final checks, and the answer/u);
+	assert.match(stable!, /Escalate to Swarm/u, "swarm escalation line is included while swarm tool is active");
+	assert.doesNotMatch(stable!, /codemode/iu, "codemode guidance is omitted when codemode is inactive");
 	const subagentTool = tools.get("subagent");
-	assert.match(subagentTool.promptSnippet, /researcher.*worker.*Git worktree/u, "the tool is listed in Pi's tools section with worktree info");
-	assert.match(subagentTool.description, /default.*Git worktree/u, "tool description defaults to single run and documents worktrees");
-	assert.match(subagentTool.promptGuidelines.join("\n"), /Prefer subagent over doing multi-file exploration.*default to a single subagent/u);
-	assert.match(subagentTool.promptGuidelines.join("\n"), /Do not overuse subagent/u);
+	assert.match(subagentTool.promptSnippet, /researcher.*worker, auto worktree/u, "the tool is listed in Pi's tools section with worktree info");
+	assert.match(subagentTool.description, /background `researcher` or `worker`.*default.*returns a receipt immediately/u, "tool description covers API mechanics");
+	assert.match(subagentTool.parameters.properties.isolation.description, /temporary Git worktree/u, "isolation parameter documents worktrees");
+	assert.match(subagentTool.parameters.properties.wait.description, /Omit for concurrent runs/u, "subagent wait schema documents concurrent batch semantics");
+	assert.match(subagentTool.promptGuidelines.join("\n"), /Prefer subagent over main-agent tools for multi-file exploration.*default to a single \{ agent, task \} run/u);
+	assert.match(subagentTool.promptGuidelines.join("\n"), /Do not overuse subagent:.*tightly coupled changes in main/u);
 	assert.match(sections[ORCHESTRATION_SECTION]!, /researcher: fixture\/main \(follows main\)/u);
 	await updateConfig(configPath, (config) => { config.worker = { model: "fixture/worker", thinking: "low" }; });
 	await before(event, ctx);
@@ -102,9 +128,31 @@ it("resets old settings and installs live orchestration without changing the sta
 	await assert.rejects(tools.get("subagent").execute("broken-config", { agent: "worker", task: "Write a file", wait: true }, new AbortController().signal, undefined, ctx), /Invalid JSON in /u);
 	assert.equal(monitor.getRuns().length, 0);
 
+	activeTools = ["read", "write", "subagent", "codemode"];
+	await before(event, ctx);
+	assert.match(sections[DELEGATION_SECTION]!, /Use `codemode` only for small main-side lookups or batches; call `subagent\*` tools directly, never inside `codemode`\./u);
+
 	activeTools = ["read", "write"];
 	await before(event, ctx);
 	assert.equal(sections[DELEGATION_SECTION], undefined, "delegation prompt is omitted when subagent tool is disabled");
 	assert.equal(sections[ORCHESTRATION_SECTION], undefined, "orchestration section is omitted when subagent tool is disabled");
 	assert.equal(sections.custom, "Preserve another extension");
+
+	// /swarm <goal> activates Swarm mode, swaps tools and <swarm> section, and /swarm end restores normal mode.
+	await writeFile(configPath, JSON.stringify(DEFAULT_CONFIG));
+	activeTools = ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"];
+	const swarmCommand = commandHandlers.get("swarm")!;
+	await swarmCommand("Build parser and verifier", ctx);
+	assert.equal(userMessages.length, 1);
+	assert.deepEqual(activeTools, ["read", "write", "swarm", "swarm_post", "swarm_board"]);
+	await before(event, ctx);
+	assert.ok(sections[SWARM_SECTION], "swarm section installed when Swarm mode is active");
+	assert.equal(sections[DELEGATION_SECTION], undefined, "normal delegation section removed while Swarm mode is active");
+	assert.match(sections[ORCHESTRATION_SECTION] ?? "", /Main model: fixture\/main/u);
+
+	await swarmCommand("end", ctx);
+	assert.deepEqual(activeTools, ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"]);
+	await before(event, ctx);
+	assert.equal(sections[SWARM_SECTION], undefined, "swarm section removed after /swarm end");
+	assert.ok(sections[DELEGATION_SECTION], "normal delegation section restored after /swarm end");
 });

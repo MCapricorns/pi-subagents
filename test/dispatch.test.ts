@@ -174,15 +174,15 @@ describe("duplicate dispatch", () => {
 		const result = await start("worker", "Trace dispatch ownership", process.cwd(), "shared");
 		assert.equal(result.exitCode, 1);
 		assert.match(result.errorMessage ?? "", /still stopping; dispatch the phase again after the stop finishes/u);
-		assert.doesNotMatch(result.errorMessage ?? "", /subagent_stop/u);
+		assert.doesNotMatch(result.errorMessage ?? "", /\/subagents-stop/u);
 	});
 
-	it("gives interrupted owners a schema-valid retirement command", async (t) => {
+	it("gives interrupted owners a user-facing retirement command", async (t) => {
 		const { start } = dispatcher(t, [source({ state: "parked" })]);
 		const result = await start("worker", "Trace dispatch ownership", process.cwd(), "shared");
 		assert.equal(result.exitCode, 1);
 		const remedy = result.errorMessage ?? "";
-		assert.match(remedy, /subagent_stop\(\{ id: "41" \}\)/u);
+		assert.match(remedy, /ask the user to retire it with \/subagents-stop 41/u);
 	});
 
 	it("rejects duplicate tasks inside a parallel batch before allocating any run", async () => {

@@ -105,8 +105,10 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 				isolation,
 			};
 		}
-		const duplicate = duplicatePhaseConflict(runtime.threads.values(), task, originalCwd);
-		if (duplicate) return failedStartResult(agentName, task, duplicate);
+		if (!startOptions.skipDuplicateCheck) {
+			const duplicate = duplicatePhaseConflict(runtime.threads.values(), task, originalCwd);
+			if (duplicate) return failedStartResult(agentName, task, duplicate);
+		}
 		// Overlapping live writers queue this run instead of rejecting it, so main
 		// never rewrites a brief; only an interrupted owner still blocks.
 		const writeOwners = findWriteScopeOwners(runtime, agent.name, task, originalCwd);
@@ -122,10 +124,17 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 		const scratchRoot = join(projectRoot, "tmp");
 		let worktree: WorktreeIsolation | undefined;
 		let executionCwd = originalCwd;
-		const route = resolveDispatchModelRoute(agent, runConfig, runCtx);
+		const routeOverride = startOptions.modelOverride || startOptions.thinkingOverride
+			? { model: startOptions.modelOverride, thinking: startOptions.thinkingOverride }
+			: undefined;
+		const route = resolveDispatchModelRoute(agent, runConfig, runCtx, routeOverride);
 		if (route.error) return failedStartResult(agentName, task, route.error);
 		const thinkingLevel = route.thinkingLevel;
 		const runId = monitor.addRun(agent.name, task, route.agent.model, thinkingLevel, isolation);
+		if (startOptions.label) {
+			const view = monitor.findRun(runId);
+			if (view) view.label = startOptions.label;
+		}
 		runtime.claimRunDelivery(runId, startOptions.deliveryRoute ?? "background");
 		const generation = 1;
 		const pending: SingleResult = {
@@ -204,6 +213,7 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 				thread.lifecycleVersion === settlementVersion &&
 				thread.lifecycleOperation === "settle" &&
 				!thread.retired;
+			let settledForCallback: SingleResult | undefined;
 			try {
 				// Keep ownership until isolated Git finalization finishes.
 				await thread.finalizeIsolation(generation, result);
@@ -228,30 +238,46 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 				const modelLevel = !crashed && failed && isModelLevelFailure(result);
 				const dispatchFailed = crashed || result.dispatchFailed === true;
 				thread.queueController = undefined;
-				finishRun(runId, failed ? "failed" : "done", modelLevel || dispatchFailed ? { silent: true } : undefined);
+				finishRun(
+					runId,
+					failed ? "failed" : "done",
+					modelLevel || dispatchFailed || startOptions.suppressParentDelivery ? { silent: true } : undefined,
+				);
 				runtime.registerRunResult(runId, result);
-				if (modelLevel) {
-					const detail = notifyDetail(result.errorMessage, "model unavailable or broken");
-					safeNotify(runCtx.ui, `✗ #${runId} ${result.agent} stopped: its model failed (${detail})`, "error");
-				} else if (dispatchFailed) {
-					safeNotify(runCtx.ui, `✗ #${runId} ${result.agent} could not start: ${notifyDetail(result.errorMessage, "dispatch crashed")}`, "error");
+				if (startOptions.suppressParentDelivery) {
+					runtime.releaseRunDelivery(runId);
+				} else {
+					if (modelLevel) {
+						const detail = notifyDetail(result.errorMessage, "model unavailable or broken");
+						safeNotify(runCtx.ui, `✗ #${runId} ${result.agent} stopped: its model failed (${detail})`, "error");
+					} else if (dispatchFailed) {
+						safeNotify(runCtx.ui, `✗ #${runId} ${result.agent} could not start: ${notifyDetail(result.errorMessage, "dispatch crashed")}`, "error");
+					}
+					runtime.publishRunCompletion(runId, () => {
+						const block = formatRuntimeCompletionBlock(runtime, result, originalCwd);
+						return {
+							runId,
+							agent: result.agent,
+							block,
+							resultFile: result.resultFile,
+							usage: result.usage,
+							model: result.model,
+						};
+					}, failed);
 				}
-				runtime.publishRunCompletion(runId, () => {
-					const block = formatRuntimeCompletionBlock(runtime, result, originalCwd);
-					return {
-						runId,
-						agent: result.agent,
-						block,
-						resultFile: result.resultFile,
-						usage: result.usage,
-						model: result.model,
-					};
-				}, failed);
+				settledForCallback = result;
 			} finally {
 				if (ownsSettlement()) {
 					thread.lifecycleOperation = undefined;
 					clearThreadLease(runtime, runId);
 					runtime.releaseRunLock(runId);
+				}
+			}
+			if (settledForCallback && startOptions.onSettled) {
+				try {
+					startOptions.onSettled(settledForCallback);
+				} catch {
+					/* caller settlement hooks must never disrupt runtime completion */
 				}
 			}
 		};
@@ -350,12 +376,18 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 				// Re-read preferences after worktree preparation. Invalid settings
 				// block launch just as they do during admission.
 				const startConfig = await loadConfig(runtime.configPath);
-				const activeRoute = resolveDispatchModelRoute(agent, startConfig, runCtx);
+				const activeRoute = resolveDispatchModelRoute(agent, startConfig, runCtx, routeOverride);
 				if (activeRoute.error) throw new Error(activeRoute.error);
 				thread.thinkingLevel = activeRoute.thinkingLevel;
 				monitor.setModel(runId, activeRoute.agent.model);
 				monitor.setThinking(runId, activeRoute.thinkingLevel);
-				const launchAgent = worktree ? withWorktreeSystemPrompt(activeRoute.agent, worktree) : activeRoute.agent;
+				let launchAgent = worktree ? withWorktreeSystemPrompt(activeRoute.agent, worktree) : activeRoute.agent;
+				if (startOptions.systemPromptSuffix?.trim()) {
+					launchAgent = {
+						...launchAgent,
+						systemPrompt: `${launchAgent.systemPrompt.trimEnd()}\n\n${startOptions.systemPromptSuffix.trim()}`,
+					};
+				}
 				result = await runWorker(
 					{
 						defaultCwd: executionCwd,
@@ -373,6 +405,9 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 						idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_SEC * 1_000,
 						sessionRoot: sessionsRoot,
 						...(startOptions.resumeSession ?? {}),
+						...(startOptions.extraExtensions ? { extraExtensions: startOptions.extraExtensions } : {}),
+						...(startOptions.extraToolNames ? { extraToolNames: startOptions.extraToolNames } : {}),
+						...(startOptions.env ? { env: { ...process.env, ...startOptions.env } } : {}),
 						scratchRoot,
 					},
 				);

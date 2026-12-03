@@ -1,7 +1,7 @@
 /**
  * Shared per-session runtime state for pi-subagents.
  *
- * The extension registers dispatch, read-only status, and destructive stop tools
+ * The extension registers dispatch, read-only status, and messaging controls
  * that share the background queue, completion batcher, active logical threads,
  * and settled-results store.
  * `createRuntime` builds those once per extension load and hands the same object
@@ -144,6 +144,8 @@ export interface SubagentRuntime {
 	shutdownHooks: Array<() => Promise<void> | void>;
 	/** Every dedicated per-run session directory retained for this parent session. */
 	sessionDirs: Set<string>;
+	/** Working directories of the active Swarm mode, whose idle members hold no live thread. */
+	swarmProjects: Set<string>;
 	retainSession: (result: Pick<SingleResult, "sessionDir" | "sessionId">) => void;
 	/** Track active per-run occupancy locks so shutdown releases every handle cleanly. */
 	registerRunLock: (runId: number, lock: DirectoryOccupancyLock) => void;
@@ -234,7 +236,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			const targets = "runs " + runIds.map((id) => `#${id}`).join(", ");
 			pi.sendMessage({
 				customType: "subagent-cancelled",
-				content: `Parent cancellation stopped ${targets}. These runs are already cancelled; no further subagent_stop is needed. Do not restart cancelled work unless the user requests it. Partial edits and retained integration artifacts may remain; inspect them only if continuing the task.`,
+				content: `Parent cancellation stopped ${targets}. Do not restart cancelled work unless the user requests it. Partial edits and retained integration artifacts may remain; inspect them only if continuing the task.`,
 				display,
 				details: { runIds },
 			}, { deliverAs: "nextTurn", triggerTurn: false });
@@ -336,6 +338,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 		threads: new Map<number, SubagentThread>(),
 		shutdownHooks: [],
 		sessionDirs: new Set<string>(),
+		swarmProjects: new Set<string>(),
 		retainSession: (result) => {
 			if (!result.sessionDir) return;
 			if (isFlatSessionsContainer(result.sessionDir)) {
@@ -415,7 +418,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			for (const thread of shutdownThreads) {
 				if (thread.lifecycleOperation === "settle") continue;
 				thread.lifecycleVersion++;
-				// Unlike subagent_stop, shutdown interrupts to the last checkpoint and
+				// Unlike /subagents-stop, shutdown interrupts to the last checkpoint and
 				// preserves session/worktree artifacts for manual recovery.
 				thread.lifecycleOperation = "stop";
 				if (!thread.retired && liveStates.has(thread.state)) thread.state = "stopped";
