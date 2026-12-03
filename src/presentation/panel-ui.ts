@@ -42,7 +42,50 @@ const EXPANDED_RESULT_MAX_BYTES = 64 * 1024;
 /** Newest posts shown in the Board tab and member details; older history stays on disk. */
 const BOARD_TAIL_POSTS = 400;
 const SEPARATOR = " · ";
-const TAB_LABELS = ["[1] Overview", "[2] Board", "[3] Members"] as const;
+const TAB_LABELS = ["1 Overview", "2 Board", "3 Members"] as const;
+/** The panel is its own card: a framed dialog on a tinted background, so it never blends into the transcript. */
+const CARD_BG = "toolPendingBg" as const;
+const HIGHLIGHT_BG = "selectedBg" as const;
+const FRAME_COLOR = "borderAccent" as const;
+const RULE_COLOR = "borderMuted" as const;
+const LIST_HINTS = [
+  "↑/↓ j/k move · Enter details · PgUp/PgDn · g/G · Esc/q close",
+  "↑/↓ move · Enter details · Esc close",
+  "↑↓ · Enter · Esc",
+] as const;
+const DETAIL_HINTS = [
+  "↑/↓ j/k scroll · PgUp/PgDn · g/G · Esc back",
+  "↑/↓ scroll · Esc back",
+  "↑↓ · Esc back",
+] as const;
+const SWARM_HINTS = [
+  "Tab/1-3 tabs · ↑/↓ j/k move · Enter details · g/G · Esc/q close",
+  "Tab/1-3 · ↑/↓ · Enter · Esc close",
+  "Tab · ↑↓ · Enter · Esc",
+] as const;
+
+interface CardGeometry {
+  width: number;
+  inset: number;
+  content: number;
+}
+
+interface PanelListModel {
+  title: string;
+  summary: string;
+  lines: string[];
+  blocks: SelectableBlock[];
+  selection: number;
+  count: number;
+  hints: readonly string[];
+}
+
+interface PanelDetailModel {
+  title: string;
+  summary: string;
+  body: string[];
+  hints: readonly string[];
+}
 
 export interface SubagentsPanelRuntime {
 	threads: ReadonlyMap<number, SubagentThread>;
@@ -113,6 +156,13 @@ function sanitizeMultiline(text: string): string {
 	return stripVTControlCharacters(text).replace(/\r\n?/gu, "\n").replace(/\t/gu, "  ");
 }
 
+/** Board posts carry ISO timestamps; rows and titles only need the time of day. */
+function shortPostTime(time: string | undefined): string | undefined {
+	if (!time) return undefined;
+	const match = /T(\d{2}:\d{2}:\d{2})/u.exec(time);
+	return match?.[1] ?? time;
+}
+
 function sanitizeInline(text: string): string {
 	return stripVTControlCharacters(text).replace(/\s+/gu, " ").trim();
 }
@@ -136,33 +186,111 @@ function wrapPlainText(text: string, width: number, indent = ""): string[] {
 	return out;
 }
 
-function splitRow(left: string, right: string, theme: Theme, width: number): string {
+/** Left text plus an already-styled telemetry block on the right, both fitted to `width`. */
+function splitRow(left: string, right: string, width: number): string {
 	const rightWidth = visibleWidth(right);
 	const budget = width - rightWidth - 2;
 	if (!right || budget < Math.min(24, Math.ceil(width / 2))) {
 		return truncateToWidth(left, width, "…");
 	}
 	const clipped = truncateToWidth(left, budget, "…");
-	const pad = Math.max(1, width - visibleWidth(clipped) - rightWidth);
-	return clipped + " ".repeat(pad) + theme.fg("dim", right);
+	const pad = Math.max(2, width - visibleWidth(clipped) - rightWidth);
+	return clipped + " ".repeat(pad) + right;
 }
 
-function rightTelemetry(entry: PanelRunEntry, width: number): string {
-	if (width < 52) {
-		const compact = [entry.stateLabel, entry.elapsed].filter(Boolean).join(SEPARATOR);
-		return visibleWidth(compact) <= Math.floor(width * 0.45) ? compact : entry.elapsed || entry.stateLabel;
+/** Panel width minus the frame and inner padding, shared by every row builder. */
+function cardGeometry(width: number): CardGeometry {
+	const total = Math.max(8, width);
+	const inner = Math.max(1, total - 2);
+	const inset = inner >= 5 ? 1 : 0;
+	return { width: total, inset, content: Math.max(1, inner - inset * 2) };
+}
+
+function fitToWidth(text: string, width: number): string {
+	const clipped = truncateToWidth(text, width, "…");
+	const pad = width - visibleWidth(clipped);
+	return pad > 0 ? clipped + " ".repeat(pad) : clipped;
+}
+
+/** `╭─ title ────── summary ─╮` / `╰─ hints ───── 1/2 ─╯`, always exactly `width` columns. */
+function composeBorderRow(
+	theme: Theme,
+	width: number,
+	top: boolean,
+	leftLabel?: string,
+	rightLabel?: string,
+): string {
+	const [open, close] = top ? ["╭", "╮"] : ["╰", "╯"];
+	const inner = Math.max(0, width - 2);
+	const rule = (text: string): string => theme.fg(FRAME_COLOR, text);
+	const cost = (left: string, right: string): number =>
+		(left ? visibleWidth(left) + 4 : 0) + (right ? visibleWidth(right) + 4 : 0);
+	let left = leftLabel ?? "";
+	let right = rightLabel ?? "";
+	if (right && cost(left, right) > inner) right = "";
+	if (left && cost(left, "") > inner) {
+		const budget = inner - 4;
+		left = budget > 6 ? truncateToWidth(left, budget, "…") : "";
 	}
-	const tail = [entry.stateLabel, entry.elapsed].filter(Boolean);
-	const minLeft = Math.min(28, Math.ceil(width / 2));
-	const maxRight = width - minLeft - 2;
+	if (left && cost(left, "") > inner) left = "";
+	const leftSeg = left ? rule("─ ") + left + rule(" ") : "";
+	const rightSeg = right ? rule(" ") + right + rule(" ─") : "";
+	const fill = rule("─".repeat(Math.max(0, inner - visibleWidth(leftSeg) - visibleWidth(rightSeg))));
+	return rule(open) + leftSeg + fill + rightSeg + rule(close);
+}
+
+/** `Label ─────` section rule used to separate blocks inside a card. */
+function sectionHeading(theme: Theme, label: string, width: number, color: "accent" | "error" = "accent"): string {
+	const text = label + " ";
+	const fill = Math.max(0, width - visibleWidth(text));
+	return theme.fg(color, theme.bold(text)) + theme.fg(RULE_COLOR, "─".repeat(fill));
+}
+
+function statusColor(status: RunView["status"]): "error" | "warning" | "accent" | "success" | "dim" {
+	if (status === "failed") return "error";
+	if (status === "interrupting" || status === "queued") return "warning";
+	if (status === "running") return "accent";
+	if (status === "done") return "success";
+	return "dim";
+}
+
+/** Map a block selection onto the visible slice, offset by the rows drawn above the scrolled list. */
+function sliceVisible(
+	lines: readonly string[],
+	block: SelectableBlock | undefined,
+	scroll: number,
+	offset: number,
+): { visible: string[]; highlight?: SelectableBlock } {
+	const visible = lines.slice(scroll, scroll + VIEWPORT_ROWS);
+	if (!block) return { visible };
+	const start = Math.max(0, block.startLine - scroll);
+	const end = Math.min(visible.length - 1, block.endLine - scroll);
+	if (start > end || start >= visible.length) return { visible };
+	return { visible, highlight: { startLine: start + offset, endLine: end + offset } };
+}
+
+function rightTelemetry(entry: PanelRunEntry, width: number, theme: Theme): string {
+	const separator = theme.fg("dim", SEPARATOR);
+	const state = theme.fg(statusColor(entry.iconStatus), entry.stateLabel);
+	const elapsed = entry.elapsed ? theme.fg("dim", entry.elapsed) : "";
+	const tail = [state, elapsed].filter(Boolean).join(separator);
+	const plainTail = [entry.stateLabel, entry.elapsed].filter(Boolean).join(SEPARATOR);
+	if (width < 52) {
+		if (visibleWidth(plainTail) <= Math.floor(width * 0.45)) return tail;
+		return elapsed || state;
+	}
 	const model = entry.model;
 	const thinking = entry.thinking ? "think:" + entry.thinking : undefined;
+	// Keep at least half the row for the label so a long model name never squeezes the task.
+	const maxRight = Math.max(20, Math.floor(width * 0.48));
 	for (const group of [[model, thinking], [model], []]) {
-		const parts = [...group.filter((v): v is string => Boolean(v)), ...tail];
-		const text = parts.join(SEPARATOR);
-		if (visibleWidth(text) <= maxRight) return text;
+		const meta = group.filter((value): value is string => Boolean(value));
+		const plain = [...meta, ...(plainTail ? [plainTail] : [])].join(SEPARATOR);
+		if (visibleWidth(plain) <= maxRight) {
+			return [meta.length ? theme.fg("dim", meta.join(SEPARATOR)) : "", tail].filter(Boolean).join(separator);
+		}
 	}
-	return tail.join(SEPARATOR);
+	return tail;
 }
 
 function resolveRunPresentation(
@@ -315,18 +443,12 @@ function ensureBlockVisible(scroll: number, block: SelectableBlock | undefined, 
 	return clampScroll(next, totalLines);
 }
 
-function formatAdaptiveFooter(
-	theme: Theme,
-	width: number,
-	candidates: readonly string[],
-	suffix = "",
-): string {
-	for (const base of candidates) {
-		const full = base + suffix;
-		if (visibleWidth(full) <= width) return theme.fg("dim", full);
+/** Longest key-hint line that fits the border label budget, dimmed and clipped. */
+function formatAdaptiveFooter(theme: Theme, width: number, candidates: readonly string[]): string {
+	for (const candidate of candidates) {
+		if (visibleWidth(candidate) <= width) return theme.fg("dim", candidate);
 	}
-	const fallback = (candidates.at(-1) ?? "") + suffix;
-	return theme.fg("dim", truncateToWidth(fallback, width, "…"));
+	return theme.fg("dim", truncateToWidth(candidates.at(-1) ?? "", width, "…"));
 }
 
 export class SubagentsPanelComponent implements Component {
@@ -448,59 +570,58 @@ export class SubagentsPanelComponent implements Component {
 
 	private renderRunOutputLines(entry: PanelRunEntry, width: number): string[] {
 		const theme = this.theme;
-		const lines: string[] = [];
+		const heading = sectionHeading(theme, "Result", width);
 		if (entry.resultFile) {
 			if (existsSync(entry.resultFile)) {
-				lines.push(theme.bold("Result"));
-				lines.push(...wrapPlainText(this.readCachedResult(entry.resultFile), width, "  "));
-				return lines;
+				return [heading, ...wrapPlainText(this.readCachedResult(entry.resultFile), width, "  ")];
 			}
 			if (entry.inlineOutput && entry.inlineOutput !== "(no output)") {
-				lines.push(theme.bold("Result"));
-				lines.push(theme.fg("dim", "  (result file no longer on disk; showing inline output)"));
-				lines.push(...wrapPlainText(entry.inlineOutput, width, "  "));
-				return lines;
+				return [
+					heading,
+					theme.fg("dim", "  (result file no longer on disk; showing inline output)"),
+					...wrapPlainText(entry.inlineOutput, width, "  "),
+				];
 			}
-			lines.push(theme.bold("Result"));
-			lines.push(...wrapPlainText(`(result file no longer on disk: ${entry.resultFile})`, width, "  ").map((l) => theme.fg("dim", l)));
-			return lines;
+			return [
+				heading,
+				...wrapPlainText(`(result file no longer on disk: ${entry.resultFile})`, width, "  ")
+					.map((line) => theme.fg("dim", line)),
+			];
 		}
 		if (entry.inlineOutput && entry.inlineOutput !== "(no output)") {
-			lines.push(theme.bold("Result"));
-			lines.push(...wrapPlainText(entry.inlineOutput, width, "  "));
+			return [heading, ...wrapPlainText(entry.inlineOutput, width, "  ")];
 		}
-		return lines;
+		return [];
 	}
 
-	private renderNormalList(entries: readonly PanelRunEntry[], width: number): {
-		header: string;
-		visible: string[];
-		footer: string;
-	} {
+	private renderNormalList(entries: readonly PanelRunEntry[], panelWidth: number): PanelListModel {
 		const theme = this.theme;
+		const width = cardGeometry(panelWidth).content;
 		const counts = new Map<string, number>();
 		for (const entry of entries) counts.set(entry.stateLabel, (counts.get(entry.stateLabel) ?? 0) + 1);
 		const summaryParts = ["failed", "stopping", "running", "applying", "settling", "starting", "queued", "interrupted", "completed", "stopped"]
 			.filter((state) => counts.has(state))
 			.map((state) => counts.get(state) + " " + state);
-		const headerTail = entries.length === 0
+		const summary = entries.length === 0
 			? "0 runs"
 			: summaryParts.join(SEPARATOR) + (summaryParts.length > 1 ? SEPARATOR + entries.length + " total" : "");
-		const header = theme.fg("accent", theme.bold("Subagents")) + theme.fg("dim", "  " + headerTail);
+		const title = theme.fg("accent", theme.bold("Subagents"));
 
 		if (entries.length === 0) {
 			this.normalSelection = 0;
 			this.selectedRunId = undefined;
 			this.normalListScroll = 0;
 			return {
-				header,
-				visible: [
-					theme.fg("dim", "  No subagent runs in this session yet."),
-					theme.fg("dim", "  Press Esc or q to close."),
+				title,
+				summary,
+				lines: [
+					theme.fg("dim", "No subagent runs in this session yet."),
+					theme.fg("dim", "Ask the agent to delegate, then reopen this panel."),
 				],
-				footer: formatAdaptiveFooter(theme, width, [
-					"Esc/q close",
-				]),
+				blocks: [],
+				selection: 0,
+				count: 0,
+				hints: ["Esc/q close"],
 			};
 		}
 
@@ -520,9 +641,8 @@ export class SubagentsPanelComponent implements Component {
 			const idText = theme.fg("dim", "#" + entry.id);
 			const agentText = selected ? theme.fg("accent", theme.bold(entry.agent)) : entry.agent;
 			const label = entry.label || formatTaskSummary(entry.task, Math.max(1, width - 22));
-			const left = marker + statusIcon(entry.iconStatus, theme) + " " + idText + " " + agentText + " · " + label;
-			const right = rightTelemetry(entry, width);
-			lines.push(splitRow(left, right, theme, width));
+			const left = marker + statusIcon(entry.iconStatus, theme) + " " + idText + " " + agentText + SEPARATOR + label;
+			lines.push(splitRow(left, rightTelemetry(entry, width, theme), width));
 
 			const detailBadge = entry.isolation === "worktree" && entry.integrationStatus === "retained"
 				? "apply failed"
@@ -535,46 +655,44 @@ export class SubagentsPanelComponent implements Component {
 			if (detailText) {
 				const extra = detailBadge && detailText !== detailBadge ? SEPARATOR + detailBadge : "";
 				const color = entry.iconStatus === "failed" && detailText.startsWith("✗") ? "error" : "dim";
-				lines.push(theme.fg(color, "    " + detailText + extra));
+				lines.push(theme.fg(color, "  " + detailText + extra));
 			}
 			blocks.push({ startLine, endLine: lines.length - 1 });
 		}
 
-		this.normalListScroll = ensureBlockVisible(this.normalListScroll, blocks[this.normalSelection], lines.length);
-		const visible = lines.slice(this.normalListScroll, this.normalListScroll + VIEWPORT_ROWS);
-		const pos = SEPARATOR + (this.normalSelection + 1) + "/" + entries.length;
-		const footer = formatAdaptiveFooter(
-			theme,
-			width,
-			[
-				"↑/↓ j/k move · Enter details · PgUp/PgDn · g/G · Esc/q close",
-				"↑/↓ move · Enter details · Esc close",
-				"↑↓ · Enter · Esc",
-			],
-			pos,
-		);
-		return { header, visible, footer };
+		return {
+			title,
+			summary,
+			lines,
+			blocks,
+			selection: this.normalSelection,
+			count: entries.length,
+			hints: LIST_HINTS,
+		};
 	}
 
-	private renderRunDetail(entries: readonly PanelRunEntry[], runId: number, width: number): {
-		header: string;
-		body: string[];
-	} {
+	private renderRunDetail(entries: readonly PanelRunEntry[], runId: number, panelWidth: number): PanelDetailModel {
 		const theme = this.theme;
+		const width = cardGeometry(panelWidth).content;
 		const entry = entries.find((item) => item.id === runId);
 		if (!entry) {
 			return {
-				header: theme.fg("accent", theme.bold("#" + runId)) + theme.fg("dim", " · unavailable"),
-				body: [theme.fg("dim", "  This run is no longer present in the current session.")],
+				title: theme.fg("accent", theme.bold("#" + runId)) + theme.fg("dim", SEPARATOR + "unavailable"),
+				summary: "",
+				body: ["", theme.fg("dim", "This run is no longer present in the current session.")],
+				hints: DETAIL_HINTS,
 			};
 		}
 
-		const headerParts = [entry.stateLabel, entry.elapsed].filter(Boolean).join(SEPARATOR);
-		const header = statusIcon(entry.iconStatus, theme) + " "
-			+ theme.fg("accent", theme.bold("#" + entry.id + " " + entry.agent))
-			+ (headerParts ? theme.fg("dim", SEPARATOR + headerParts) : "");
+		const title = statusIcon(entry.iconStatus, theme) + " "
+			+ theme.fg("accent", theme.bold("#" + entry.id + " " + entry.agent));
+		const summary = [entry.stateLabel, entry.elapsed].filter(Boolean).join(SEPARATOR);
 
 		const body: string[] = [];
+		const pushSection = (label: string, color: "accent" | "error" = "accent"): void => {
+			if (body.length > 0) body.push("");
+			body.push(sectionHeading(theme, label, width, color));
+		};
 		const pushMeta = (label: string, value: string, color?: "error" | "warning" | "dim"): void => {
 			const prefix = theme.bold(label + ": ");
 			const wrapped = wrapPlainText(value, Math.max(1, width - 2));
@@ -590,11 +708,12 @@ export class SubagentsPanelComponent implements Component {
 		].filter(Boolean).join(SEPARATOR);
 		pushMeta("Model", modelSummary);
 
+		const integrationNote = entry.integrationStatus
+			? formatWorktreeStatus(entry.integrationStatus, entry.integrationApplied)
+			: undefined;
 		const isoParts = [
 			entry.isolation ?? "shared",
-			entry.isolation === "worktree" || entry.integrationStatus
-				? formatWorktreeStatus(entry.integrationStatus, entry.integrationApplied)
-				: undefined,
+			integrationNote,
 			entry.isolationNote,
 		].filter(Boolean).join(SEPARATOR);
 		pushMeta("Isolation", isoParts);
@@ -608,15 +727,13 @@ export class SubagentsPanelComponent implements Component {
 		if (entry.integrationPatchPath) pushMeta("Recovery patch", entry.integrationPatchPath, "warning");
 		if (entry.resultFile) pushMeta("Result file", entry.resultFile, "dim");
 
-		body.push("");
-		body.push(theme.bold("Task"));
+		pushSection("Task");
 		body.push(...wrapPlainText(entry.task || "(no task brief)", width, "  "));
 
 		const trail = [...entry.recentActivity];
 		if (entry.activity && trail.at(-1) !== entry.activity) trail.push(entry.activity);
 		if (trail.length > 0) {
-			body.push("");
-			body.push(theme.bold("Activity"));
+			pushSection("Activity");
 			for (const item of trail) {
 				const wrapped = wrapPlainText(item, Math.max(1, width - 4));
 				for (const [idx, part] of wrapped.entries()) {
@@ -626,8 +743,7 @@ export class SubagentsPanelComponent implements Component {
 		}
 
 		if (entry.errorMessage) {
-			body.push("");
-			body.push(theme.fg("error", theme.bold("Error")));
+			pushSection("Error", "error");
 			for (const line of wrapPlainText(entry.errorMessage, width, "  ")) {
 				body.push(theme.fg("error", line));
 			}
@@ -635,32 +751,44 @@ export class SubagentsPanelComponent implements Component {
 
 		const outputLines = this.renderRunOutputLines(entry, width);
 		if (outputLines.length > 0) {
-			body.push("");
+			if (body.length > 0) body.push("");
 			body.push(...outputLines);
 		}
 
-		return { header, body };
+		return { title, summary, body, hints: DETAIL_HINTS };
 	}
 
-	private renderSwarmOverview(snapshot: SwarmSnapshot, width: number): {
-		lines: string[];
-		blocks: SelectableBlock[];
-		selection: number;
-		count: number;
-	} {
+	/** Title and counters shared by all three swarm tabs, so the header never jumps when switching. */
+	private swarmHeader(snapshot: SwarmSnapshot): { title: string; summary: string } {
 		const theme = this.theme;
+		const { working, waiting, failed } = countSwarmMemberStates(snapshot);
+		const summary = [
+			working + " working",
+			waiting + " waiting",
+			failed > 0 ? failed + " failed" : undefined,
+			"#" + snapshot.head + " posts",
+		].filter(Boolean).join(SEPARATOR);
+		const title = theme.fg("accent", theme.bold("Swarm · " + (snapshot.title || "Swarm")))
+			+ (snapshot.done ? theme.fg("success", theme.bold(" · done")) : "");
+		return { title, summary };
+	}
+
+	private renderSwarmOverview(snapshot: SwarmSnapshot, panelWidth: number): PanelListModel {
+		const theme = this.theme;
+		const width = cardGeometry(panelWidth).content;
+		const header = this.swarmHeader(snapshot);
 		const lines: string[] = [];
 		if (snapshot.goal) {
-			lines.push(theme.bold("Goal"));
+			lines.push(sectionHeading(theme, "Goal", width));
 			lines.push(...wrapPlainText(snapshot.goal, width, "  "));
 			lines.push("");
 		}
 
 		if (snapshot.plan && snapshot.plan.threads.length > 0) {
-			lines.push(theme.bold("Threads"));
+			lines.push(sectionHeading(theme, "Threads", width));
 			for (const thread of snapshot.plan.threads) {
-				const roster = thread.members.length ? " (" + thread.members.map((m) => "@" + m).join(", ") + ")" : "";
-				lines.push("  " + theme.fg("accent", thread.id) + " " + sanitizeInline(thread.title) + theme.fg("dim", roster));
+				const roster = thread.members.length ? "  " + thread.members.map((m) => "@" + m).join(" ") : "";
+				lines.push("  " + theme.fg("accent", theme.bold(thread.id)) + " " + sanitizeInline(thread.title) + theme.fg("dim", roster));
 				if (thread.goal) {
 					for (const part of wrapPlainText(thread.goal, width, "    ")) {
 						lines.push(theme.fg("dim", part));
@@ -670,7 +798,7 @@ export class SubagentsPanelComponent implements Component {
 			lines.push("");
 		}
 
-		lines.push(theme.bold("Channels"));
+		lines.push(sectionHeading(theme, "Channels", width));
 		for (const [name, meta] of Object.entries(snapshot.channels)) {
 			const subs = snapshot.members
 				.filter((m) => m.state !== "retired" && m.channels.includes(name))
@@ -680,18 +808,18 @@ export class SubagentsPanelComponent implements Component {
 			lines.push(
 				"  " + theme.fg("accent", "#" + name)
 				+ (flags ? theme.fg("dim", " (" + flags + ")") : "")
-				+ theme.fg("dim", " — " + (subs.length ? subs.join(", ") : "coordinator only")),
+				+ theme.fg("dim", "  " + (subs.length ? subs.join(" ") : "coordinator only")),
 			);
 		}
 		lines.push("");
 
-		lines.push(theme.bold("Roster"));
+		lines.push(sectionHeading(theme, "Roster", width));
 		const blocks: SelectableBlock[] = [];
 		const members = snapshot.members;
 		if (members.length === 0) {
 			lines.push(theme.fg("dim", "  No swarm members added yet."));
 			this.overviewSelection = 0;
-			return { lines, blocks, selection: 0, count: 0 };
+			return { ...header, lines, blocks, selection: 0, count: 0, hints: SWARM_HINTS };
 		}
 
 		if (this.selectedMemberName) {
@@ -715,30 +843,29 @@ export class SubagentsPanelComponent implements Component {
 			lines.push(
 				marker + theme.fg(color, "●") + " " + nameText
 				+ " " + theme.fg(color, member.state)
-				+ (detail ? theme.fg("dim", SEPARATOR + detail) : ""),
+				+ (detail ? theme.fg("dim", SEPARATOR) + theme.fg("dim", detail) : ""),
 			);
 			blocks.push({ startLine, endLine: lines.length - 1 });
 		}
 
-		return { lines, blocks, selection: this.overviewSelection, count: members.length };
+		return { ...header, lines, blocks, selection: this.overviewSelection, count: members.length, hints: SWARM_HINTS };
 	}
 
-	private renderSwarmBoard(width: number): {
-		lines: string[];
-		blocks: SelectableBlock[];
-		selection: number;
-		count: number;
-	} {
+	private renderSwarmBoard(snapshot: SwarmSnapshot, panelWidth: number): PanelListModel {
 		const theme = this.theme;
+		const width = cardGeometry(panelWidth).content;
+		const header = this.swarmHeader(snapshot);
 		const posts = this.posts;
 		if (posts.length === 0) {
 			this.boardSelection = 0;
 			this.selectedPostSeq = undefined;
 			return {
-				lines: [theme.fg("dim", "  No board posts yet.")],
+				...header,
+				lines: [theme.fg("dim", "No board posts yet.")],
 				blocks: [],
 				selection: 0,
 				count: 0,
+				hints: SWARM_HINTS,
 			};
 		}
 
@@ -756,33 +883,36 @@ export class SubagentsPanelComponent implements Component {
 			const startLine = lines.length;
 			const marker = selected ? theme.fg("accent", theme.bold("▸ ")) : "  ";
 			const metaPrefix = "#" + post.seq + " #" + post.channel + " @" + post.from;
-			const previewBudget = Math.max(8, width - visibleWidth(metaPrefix) - 4);
+			const timeText = shortPostTime(post.time) ?? "";
+			// Leave room for the marker, the meta block, the gap, and the time column so the
+			// preview is clipped once instead of being truncated again by splitRow().
+			const previewBudget = Math.max(8, width - visibleWidth(metaPrefix) - 6 - visibleWidth(timeText));
 			const preview = formatTaskSummary(post.text, previewBudget, false);
 			const styledMeta = theme.fg("dim", "#" + post.seq) + " "
 				+ theme.fg("accent", "#" + post.channel) + " "
 				+ (selected ? theme.fg("accent", theme.bold("@" + post.from)) : theme.bold("@" + post.from));
-			lines.push(marker + styledMeta + "  " + preview);
+			const right = theme.fg("dim", shortPostTime(post.time) ?? "");
+			lines.push(splitRow(marker + styledMeta + "  " + preview, right, width));
 			blocks.push({ startLine, endLine: lines.length - 1 });
 		}
-		return { lines, blocks, selection: this.boardSelection, count: posts.length };
+		return { ...header, lines, blocks, selection: this.boardSelection, count: posts.length, hints: SWARM_HINTS };
 	}
 
-	private renderSwarmMembers(snapshot: SwarmSnapshot, width: number): {
-		lines: string[];
-		blocks: SelectableBlock[];
-		selection: number;
-		count: number;
-	} {
+	private renderSwarmMembers(snapshot: SwarmSnapshot, panelWidth: number): PanelListModel {
 		const theme = this.theme;
+		const width = cardGeometry(panelWidth).content;
+		const header = this.swarmHeader(snapshot);
 		const members = snapshot.members;
 		if (members.length === 0) {
 			this.membersSelection = 0;
 			this.selectedMemberName = undefined;
 			return {
-				lines: [theme.fg("dim", "  No swarm members yet.")],
+				...header,
+				lines: [theme.fg("dim", "No swarm members yet.")],
 				blocks: [],
 				selection: 0,
 				count: 0,
+				hints: SWARM_HINTS,
 			};
 		}
 
@@ -806,35 +936,41 @@ export class SubagentsPanelComponent implements Component {
 			const meta = [
 				member.role,
 				member.model ?? "default",
-				"unread:" + member.unread,
-			].join(SEPARATOR);
-			lines.push(
-				marker + nameText
-				+ " [" + theme.fg(color, member.state) + "] "
-				+ theme.fg("dim", meta),
-			);
+				member.thinking ? "think:" + member.thinking : undefined,
+			].filter(Boolean).join(SEPARATOR);
+			const right = member.unread > 0
+				? theme.fg("warning", "✉ " + member.unread)
+				: theme.fg("dim", member.isolation);
+			lines.push(splitRow(
+				marker + theme.fg(color, "●") + " " + nameText + " " + theme.fg(color, member.state) + theme.fg("dim", SEPARATOR) + theme.fg("dim", meta),
+				right,
+				width,
+			));
 			if (member.lastError) {
-				lines.push(theme.fg("error", "    ✗ " + formatTaskSummary(member.lastError, Math.max(8, width - 6), false)));
+				lines.push(theme.fg("error", "  ✗ " + formatTaskSummary(member.lastError, Math.max(8, width - 6), false)));
 			} else if (member.activity) {
-				lines.push(theme.fg("dim", "    ↳ " + formatTaskSummary(member.activity, Math.max(8, width - 6), false)));
+				lines.push(theme.fg("dim", "  ↳ " + formatTaskSummary(member.activity, Math.max(8, width - 6), false)));
 			}
 			blocks.push({ startLine, endLine: lines.length - 1 });
 		}
-		return { lines, blocks, selection: this.membersSelection, count: members.length };
+		return { ...header, lines, blocks, selection: this.membersSelection, count: members.length, hints: SWARM_HINTS };
 	}
 
-	private renderPostDetail(seq: number, width: number): { header: string; body: string[] } {
+	private renderPostDetail(seq: number, panelWidth: number): PanelDetailModel {
 		const theme = this.theme;
+		const width = cardGeometry(panelWidth).content;
 		const post = this.posts.find((item) => item.seq === seq);
 		if (!post) {
 			return {
-				header: theme.fg("accent", theme.bold("Post #" + seq)) + theme.fg("dim", " · unavailable"),
-				body: [theme.fg("dim", "  Board post #" + seq + " is no longer loaded.")],
+				title: theme.fg("accent", theme.bold("Post #" + seq)) + theme.fg("dim", SEPARATOR + "unavailable"),
+				summary: "",
+				body: [theme.fg("dim", "Board post #" + seq + " is no longer loaded.")],
+				hints: DETAIL_HINTS,
 			};
 		}
 
-		const header = theme.fg("accent", theme.bold("Post #" + post.seq + " · #" + post.channel + " · @" + post.from))
-			+ (post.time ? theme.fg("dim", "  " + post.time) : "");
+		const title = theme.fg("accent", theme.bold("Post #" + post.seq))
+			+ theme.fg("dim", " · #" + post.channel + " · @" + post.from);
 
 		const mentionTokens = [
 			...post.mentions.map((m) => "@" + m),
@@ -849,33 +985,35 @@ export class SubagentsPanelComponent implements Component {
 			"  " + theme.bold("Mentions: ")
 				+ (mentionTokens.length > 0 ? theme.fg("accent", mentionTokens.join(", ")) : theme.fg("dim", "(none)")),
 			"",
-			theme.bold("Message"),
+			sectionHeading(theme, "Message", width),
 			...wrapPlainText(post.text, width, "  "),
 		];
-		return { header, body };
+		return { title, summary: shortPostTime(post.time) ?? "", body, hints: DETAIL_HINTS };
 	}
 
-	private renderMemberDetail(snapshot: SwarmSnapshot, memberName: string, width: number): {
-		header: string;
-		body: string[];
-	} {
+	private renderMemberDetail(snapshot: SwarmSnapshot, memberName: string, panelWidth: number): PanelDetailModel {
 		const theme = this.theme;
+		const width = cardGeometry(panelWidth).content;
 		const member = snapshot.members.find((m) => m.name === memberName);
 		if (!member) {
 			return {
-				header: theme.fg("accent", theme.bold("Member @" + memberName)) + theme.fg("dim", " · unavailable"),
-				body: [theme.fg("dim", "  Member @" + memberName + " is no longer in this swarm.")],
+				title: theme.fg("accent", theme.bold("Member @" + memberName)) + theme.fg("dim", SEPARATOR + "unavailable"),
+				summary: "",
+				body: [theme.fg("dim", "Member @" + memberName + " is no longer in this swarm.")],
+				hints: DETAIL_HINTS,
 			};
 		}
 
 		const color = memberStateColor(member.state);
-		const header = theme.fg(color, "●") + " "
-			+ theme.fg("accent", theme.bold("Member @" + member.name))
-			+ theme.fg("dim", SEPARATOR + member.role + SEPARATOR)
-			+ theme.fg(color, member.state);
+		const title = theme.fg(color, "●") + " " + theme.fg("accent", theme.bold("Member @" + member.name));
+		const summary = member.role + SEPARATOR + member.state;
 
 		const body: string[] = [];
-		const channels = member.channels.length ? member.channels.map((c) => "#" + c).join(", ") : "#main";
+		const pushSection = (label: string, sectionColor: "accent" | "error" = "accent"): void => {
+			if (body.length > 0) body.push("");
+			body.push(sectionHeading(theme, label, width, sectionColor));
+		};
+		const channels = member.channels.length ? member.channels.map((c) => "#" + c).join(" ") : "#main";
 		const model = [member.model ?? "default", member.thinking ? "think:" + member.thinking : undefined]
 			.filter(Boolean).join(SEPARATOR);
 
@@ -899,8 +1037,7 @@ export class SubagentsPanelComponent implements Component {
 		}
 
 		if (member.lastError) {
-			body.push("");
-			body.push(theme.fg("error", theme.bold("Error")));
+			pushSection("Error", "error");
 			for (const line of wrapPlainText(member.lastError, width, "  ")) {
 				body.push(theme.fg("error", line));
 			}
@@ -908,8 +1045,7 @@ export class SubagentsPanelComponent implements Component {
 
 		const briefText = member.brief || linkedThread?.task;
 		if (briefText) {
-			body.push("");
-			body.push(theme.bold("Brief"));
+			pushSection("Brief");
 			body.push(...wrapPlainText(briefText, width, "  "));
 		}
 
@@ -929,8 +1065,7 @@ export class SubagentsPanelComponent implements Component {
 				body.push(...wrapPlainText("Recovery patch: " + linkedEntry.integrationPatchPath, width, "  ").map((l) => theme.fg("warning", l)));
 			}
 			if (trail.length > 0) {
-				body.push("");
-				body.push(theme.bold("Activity"));
+				pushSection("Activity");
 				for (const item of trail) {
 					const wrapped = wrapPlainText(item, Math.max(1, width - 4));
 					for (const [idx, part] of wrapped.entries()) {
@@ -948,8 +1083,7 @@ export class SubagentsPanelComponent implements Component {
 		}
 
 		const authored = this.posts.filter((p) => p.from === member.name).slice(-10);
-		body.push("");
-		body.push(theme.bold("Recent Board Posts"));
+		pushSection("Recent Board Posts");
 		if (authored.length === 0) {
 			body.push(theme.fg("dim", "  (no posts authored yet)"));
 		} else {
@@ -963,49 +1097,94 @@ export class SubagentsPanelComponent implements Component {
 			}
 		}
 
-		return { header, body };
+		return { title, summary, body, hints: DETAIL_HINTS };
 	}
 
-	private renderDetailFrame(header: string, body: string[], width: number): string[] {
+	private cardPaint(text: string): string {
+		return this.theme.bg(CARD_BG, text);
+	}
+
+	/** One interior row: `│ content │`, with the selection bar behind the content. */
+	private composeCardRow(line: string, geometry: CardGeometry, selected: boolean): string {
 		const theme = this.theme;
-		const fit = (line: string) => truncateToWidth(line, width, "…");
-		const border = theme.fg("border", "─".repeat(width));
-		const maxScroll = Math.max(0, body.length - VIEWPORT_ROWS);
+		const pad = " ".repeat(geometry.inset);
+		const edge = this.cardPaint(theme.fg(FRAME_COLOR, "│"));
+		const content = fitToWidth(line, geometry.content);
+		const painted = selected ? theme.bg(HIGHLIGHT_BG, content) : this.cardPaint(content);
+		return edge + this.cardPaint(pad) + painted + this.cardPaint(pad) + edge;
+	}
+
+	/** Compose the whole dialog: titled top border, tinted interior rows, hinted bottom border. */
+	private renderCard(spec: {
+		width: number;
+		title?: string;
+		summary?: string;
+		body: readonly string[];
+		highlight?: SelectableBlock;
+		hints: readonly string[];
+		note?: string;
+	}): string[] {
+		const theme = this.theme;
+		const geometry = cardGeometry(spec.width);
+		const noteText = spec.note ?? "";
+		const rows: string[] = [
+			this.cardPaint(composeBorderRow(theme, geometry.width, true, spec.title, spec.summary)),
+		];
+		// One blank row of air under the title border keeps the card readable without
+		// pushing the visible row count past a short terminal's overlay height.
+		const body = ["", ...(spec.body.length > 0 ? spec.body : [""])];
+		for (const [index, line] of body.entries()) {
+			const contentIndex = index - 1;
+			const selected = spec.highlight !== undefined
+				&& contentIndex >= spec.highlight.startLine
+				&& contentIndex <= spec.highlight.endLine;
+			rows.push(this.composeCardRow(line, geometry, selected));
+		}
+		// Border chrome costs 10 columns with both labels (`╰─ ` + ` ─╯`), so hints
+		// and the position counter always fit together.
+		const hints = formatAdaptiveFooter(
+			theme,
+			Math.max(8, geometry.width - 10 - visibleWidth(noteText)),
+			spec.hints,
+		);
+		rows.push(this.cardPaint(composeBorderRow(
+			theme,
+			geometry.width,
+			false,
+			hints,
+			noteText ? theme.fg("dim", noteText) : undefined,
+		)));
+		return rows;
+	}
+
+	private renderDetailCard(model: PanelDetailModel, width: number): string[] {
+		const maxScroll = Math.max(0, model.body.length - VIEWPORT_ROWS);
 		this.lastDetailMaxScroll = maxScroll;
 		if (this.detailPinToBottom) this.detailScroll = maxScroll;
 		else this.detailScroll = Math.max(0, Math.min(this.detailScroll, maxScroll));
-
-		const visible = body.slice(this.detailScroll, this.detailScroll + VIEWPORT_ROWS);
-		const scrollRange = body.length > VIEWPORT_ROWS
-			? SEPARATOR + (this.detailScroll + 1) + "-" + Math.min(body.length, this.detailScroll + VIEWPORT_ROWS) + "/" + body.length
-			: "";
-		const footer = formatAdaptiveFooter(
-			theme,
+		const visible = model.body.slice(this.detailScroll, this.detailScroll + VIEWPORT_ROWS);
+		const note = model.body.length > VIEWPORT_ROWS
+			? (this.detailScroll + 1) + "-" + Math.min(model.body.length, this.detailScroll + VIEWPORT_ROWS) + "/" + model.body.length
+			: undefined;
+		return this.renderCard({
 			width,
-			[
-				"↑/↓ j/k scroll · PgUp/PgDn · g/G · Esc back",
-				"↑/↓ scroll · Esc back",
-				"↑↓ · Esc back",
-			],
-			scrollRange,
-		);
+			title: model.title,
+			summary: model.summary,
+			body: visible,
+			hints: model.hints,
+			note,
+		});
+	}
 
-		return [
-			border,
-			fit(header),
-			border,
-			...visible.map(fit),
-			border,
-			fit(footer),
-			border,
-		];
+	private renderSwarmTabs(): string {
+		const theme = this.theme;
+		return TAB_LABELS.map((label, index) => index === this.swarmTab
+			? theme.bg(HIGHLIGHT_BG, theme.fg("accent", theme.bold(" " + label + " ")))
+			: theme.fg("dim", " " + label + " ")).join(" ");
 	}
 
 	render(width: number): string[] {
 		if (width <= 0) return [];
-		const theme = this.theme;
-		const fit = (line: string) => truncateToWidth(line, width, "…");
-		const border = theme.fg("border", "─".repeat(width));
 		const swarmActive = Boolean(this.swarmController?.isActive());
 
 		if (!swarmActive) {
@@ -1016,29 +1195,28 @@ export class SubagentsPanelComponent implements Component {
 			}
 			const entries = collectPanelRuns(this.runtime, this.monitorStore);
 			if (this.detail?.kind === "run") {
-				const { header, body } = this.renderRunDetail(entries, this.detail.runId, width);
-				return this.renderDetailFrame(header, body, width);
+				return this.renderDetailCard(this.renderRunDetail(entries, this.detail.runId, width), width);
 			}
-			const { header, visible, footer } = this.renderNormalList(entries, width);
-			return [
-				border,
-				fit(header),
-				border,
-				...visible.map(fit),
-				border,
-				fit(footer),
-				border,
-			];
+			const list = this.renderNormalList(entries, width);
+			this.normalListScroll = ensureBlockVisible(this.normalListScroll, list.blocks[list.selection], list.lines.length);
+			const sliced = sliceVisible(list.lines, list.blocks[list.selection], this.normalListScroll, 0);
+			return this.renderCard({
+				width,
+				title: list.title,
+				summary: list.summary,
+				body: sliced.visible,
+				highlight: sliced.highlight,
+				hints: list.hints,
+				note: list.count > 0 ? (list.selection + 1) + "/" + list.count : undefined,
+			});
 		}
 
 		const snapshot = this.swarmController!.getSnapshot();
 		if (this.detail?.kind === "post") {
-			const { header, body } = this.renderPostDetail(this.detail.seq, width);
-			return this.renderDetailFrame(header, body, width);
+			return this.renderDetailCard(this.renderPostDetail(this.detail.seq, width), width);
 		}
 		if (this.detail?.kind === "member") {
-			const { header, body } = this.renderMemberDetail(snapshot, this.detail.memberName, width);
-			return this.renderDetailFrame(header, body, width);
+			return this.renderDetailCard(this.renderMemberDetail(snapshot, this.detail.memberName, width), width);
 		}
 		if (this.detail?.kind === "run") {
 			this.detail = undefined;
@@ -1046,65 +1224,34 @@ export class SubagentsPanelComponent implements Component {
 			this.detailPinToBottom = false;
 		}
 
-		const { working, waiting, failed } = countSwarmMemberStates(snapshot);
-		const counts = working + " working · " + waiting + " waiting"
-			+ (failed ? " · " + failed + " failed" : "")
-			+ " · #" + snapshot.head + " posts";
-		const header = theme.fg("accent", theme.bold("Swarm · " + (snapshot.title || "Swarm") + (snapshot.done ? " [done]" : "")))
-			+ theme.fg("dim", "  " + counts);
-		const tabs = TAB_LABELS.map((label, idx) =>
-			idx === this.swarmTab ? theme.fg("accent", theme.bold(label)) : theme.fg("dim", label),
-		).join("  ");
-
-		let lines: string[];
-		let visible: string[];
-		let pos = "";
-
+		const tabPrefix = [this.renderSwarmTabs()];
+		let list: PanelListModel;
 		if (this.swarmTab === 0) {
-			const overview = this.renderSwarmOverview(snapshot, width);
-			lines = overview.lines;
-			if (overview.count > 0 && this.overviewTouched) {
-				this.overviewScroll = ensureBlockVisible(this.overviewScroll, overview.blocks[overview.selection], lines.length);
+			list = this.renderSwarmOverview(snapshot, width);
+			if (list.count > 0 && this.overviewTouched) {
+				this.overviewScroll = ensureBlockVisible(this.overviewScroll, list.blocks[list.selection], list.lines.length);
 			} else {
-				this.overviewScroll = clampScroll(this.overviewScroll, lines.length);
+				this.overviewScroll = clampScroll(this.overviewScroll, list.lines.length);
 			}
-			visible = lines.slice(this.overviewScroll, this.overviewScroll + VIEWPORT_ROWS);
-			if (overview.count > 0) pos = SEPARATOR + (overview.selection + 1) + "/" + overview.count;
 		} else if (this.swarmTab === 1) {
-			const board = this.renderSwarmBoard(width);
-			lines = board.lines;
-			this.boardScroll = ensureBlockVisible(this.boardScroll, board.blocks[board.selection], lines.length);
-			visible = lines.slice(this.boardScroll, this.boardScroll + VIEWPORT_ROWS);
-			if (board.count > 0) pos = SEPARATOR + (board.selection + 1) + "/" + board.count;
+			list = this.renderSwarmBoard(snapshot, width);
+			this.boardScroll = ensureBlockVisible(this.boardScroll, list.blocks[list.selection], list.lines.length);
 		} else {
-			const members = this.renderSwarmMembers(snapshot, width);
-			lines = members.lines;
-			this.membersScroll = ensureBlockVisible(this.membersScroll, members.blocks[members.selection], lines.length);
-			visible = lines.slice(this.membersScroll, this.membersScroll + VIEWPORT_ROWS);
-			if (members.count > 0) pos = SEPARATOR + (members.selection + 1) + "/" + members.count;
+			list = this.renderSwarmMembers(snapshot, width);
+			this.membersScroll = ensureBlockVisible(this.membersScroll, list.blocks[list.selection], list.lines.length);
 		}
 
-		const footer = formatAdaptiveFooter(
-			theme,
+		const scroll = this.swarmTab === 0 ? this.overviewScroll : this.swarmTab === 1 ? this.boardScroll : this.membersScroll;
+		const sliced = sliceVisible(list.lines, list.blocks[list.selection], scroll, tabPrefix.length);
+		return this.renderCard({
 			width,
-			[
-				"Tab/1-3 tabs · ↑/↓ j/k move · Enter details · g/G · Esc/q close",
-				"Tab/1-3 · ↑/↓ · Enter · Esc close",
-				"Tab · ↑↓ · Enter · Esc",
-			],
-			pos,
-		);
-
-		return [
-			border,
-			fit(header),
-			fit(tabs),
-			border,
-			...visible.map(fit),
-			border,
-			fit(footer),
-			border,
-		];
+			title: list.title,
+			summary: list.summary,
+			body: [...tabPrefix, ...sliced.visible],
+			highlight: sliced.highlight,
+			hints: list.hints,
+			note: list.count > 0 ? (list.selection + 1) + "/" + list.count : undefined,
+		});
 	}
 
 	private isEscape(data: string): boolean {

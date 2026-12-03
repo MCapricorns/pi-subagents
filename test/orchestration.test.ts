@@ -37,12 +37,16 @@ it("resets old settings and installs live orchestration without changing the sta
 	const commandHandlers = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>();
 	const notices: string[] = [];
 	const userMessages: string[] = [];
+	const autocompleteFactories: Array<(current: any) => any> = [];
 	const main = model("main");
 	const worker = model("worker");
 	const ctx = {
 		cwd: root, mode: "print", hasUI: false, model: main, scopedModels: [],
 		modelRegistry: { getAvailable: () => [main, worker] },
-		ui: { notify: (message: string) => notices.push(message) },
+		ui: {
+			notify: (message: string) => notices.push(message),
+			addAutocompleteProvider: (factory: (current: any) => any) => autocompleteFactories.push(factory),
+		},
 	} as unknown as ExtensionContext;
 	let activeTools = ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"];
 	const pi = {
@@ -79,6 +83,27 @@ it("resets old settings and installs live orchestration without changing the sta
 	assert.equal(await readFile(evidence, "utf8"), "preserved evidence");
 	assert.deepEqual(commands, ["subagents", "subagents-setup", "subagents-cleanup", "subagents-stop", "swarm"]);
 	assert.deepEqual(shortcuts, ["alt+s"]);
+
+	// The swarm skill stays loadable, but Pi's generated `/skill:swarm` never competes
+	// with our own `/swarm` in the slash-command menu.
+	assert.equal(autocompleteFactories.length, 1, "installs one autocomplete filter per UI host");
+	const filtered = autocompleteFactories[0]!({
+		getSuggestions: async () => ({
+			prefix: "swarm",
+			items: [
+				{ value: "swarm", label: "swarm" },
+				{ value: "skill:swarm", label: "skill:swarm" },
+				{ value: "subagents", label: "subagents" },
+			],
+		}),
+		applyCompletion: () => ({ lines: [""], cursorLine: 0, cursorCol: 0 }),
+	});
+	const suggestions = await filtered.getSuggestions([""], 0, 0, { signal: new AbortController().signal });
+	assert.deepEqual(
+		suggestions!.items.map((item: { value: string }) => item.value),
+		["swarm", "subagents"],
+		"skill:swarm is dropped from the / menu while /swarm and other commands stay",
+	);
 
 	const before = handlers.get("before_agent_start")![0]!;
 	const sections: Record<string, string> = { custom: "Preserve another extension" };

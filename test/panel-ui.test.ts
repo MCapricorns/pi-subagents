@@ -15,11 +15,13 @@ import type { SwarmSnapshot } from "../src/swarm/controller.ts";
 const plainTheme = {
 	fg: (_color: string, text: string) => text,
 	bold: (text: string) => text,
+	bg: (_color: string, text: string) => text,
 } as unknown as Theme;
 
 const ansiTheme = {
 	fg: (_color: string, text: string) => "\x1b[36m" + text + "\x1b[39m",
 	bold: (text: string) => "\x1b[1m" + text + "\x1b[22m",
+	bg: (_color: string, text: string) => "\x1b[48;5;236m" + text + "\x1b[49m",
 } as unknown as Theme;
 
 const mockKeys = {
@@ -114,7 +116,8 @@ describe("SubagentsPanelComponent — normal mode", () => {
 
 		panel.handleInput("\r");
 		const detail = panel.render(80).join("\n");
-		assert.match(detail, /#2 worker · completed/u);
+		assert.match(detail, /#2 worker/u);
+		assert.match(detail, /completed/u);
 		assert.match(detail, /Fix 认证令牌缓存/u);
 		assert.match(detail, /Result line 1: verified parser edge case/u);
 		assert.match(detail, /Esc back/u);

@@ -20,7 +20,7 @@
  */
 
 import { stripVTControlCharacters } from "node:util";
-import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { errorMessage, getConfigPath, loadConfig } from "./src/configuration/config.ts";
 import { runSetup } from "./src/configuration/setup.ts";
@@ -50,6 +50,37 @@ import { registerSwarmTools } from "./src/swarm/tools.ts";
 /** Periodic safety net for long-lived or idle Pi sessions; unref'd so it never
  * keeps the process alive and cleared on session shutdown. */
 const PERIODIC_CLEANUP_INTERVAL_MS = 15 * 60 * 1_000;
+
+/** Pi registers one `/skill:<name>` command per loaded SKILL.md; `/swarm` is the
+ * command users should see, so its generated twin is dropped from the `/` menu. */
+const HIDDEN_SKILL_COMMANDS: ReadonlySet<string> = new Set(["skill:swarm"]);
+const autocompleteFilterHosts = new WeakSet<object>();
+
+/** Filter Pi's skill-derived commands out of autocomplete for this UI host.
+ * The skill itself stays loaded, and typing the command by hand still works. */
+function hideSkillCommands(ctx: ExtensionContext): void {
+	const ui = ctx.ui;
+	if (!ui || autocompleteFilterHosts.has(ui)) return;
+	if (typeof ui.addAutocompleteProvider !== "function") return;
+	try {
+		ui.addAutocompleteProvider((current) => ({
+			getSuggestions: async (lines, cursorLine, cursorCol, options) => {
+				const suggestions = await current.getSuggestions(lines, cursorLine, cursorCol, options);
+				if (!suggestions) return suggestions;
+				const items = suggestions.items.filter((item) => !HIDDEN_SKILL_COMMANDS.has(item.value));
+				return items.length === suggestions.items.length ? suggestions : { ...suggestions, items };
+			},
+			applyCompletion: (lines, cursorLine, cursorCol, item, prefix) =>
+				current.applyCompletion(lines, cursorLine, cursorCol, item, prefix),
+			shouldTriggerFileCompletion: (lines, cursorLine, cursorCol) =>
+				current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? true,
+		}));
+		// Only remember hosts that accepted the provider, so a failed install retries.
+		autocompleteFilterHosts.add(ui);
+	} catch {
+		// A menu that cannot be filtered must never break session start.
+	}
+}
 
 function plural(count: number, noun: string): string {
 	return `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -310,6 +341,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		hideSkillCommands(ctx);
 		// Wait only for pruning + local thread restore so startup UI/widget setup
 		// is never blocked behind cross-project disk sweeps; serialize and drain the sweep on shutdown.
 		const sweep = bootstrapDurableState(runtime, ctx.cwd);
