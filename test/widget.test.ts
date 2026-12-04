@@ -188,3 +188,30 @@ describe("MonitorStore activity notifications", () => {
 		assert.deepEqual(store.findRun(id)?.recentActivity, ["thinking", "responding", "thinking"]);
 	});
 });
+describe("widget titles for concurrent runs", () => {
+	it("gives every concurrent run its own title", () => {
+		const store = new MonitorStore();
+		const tasks = [
+			"检查 pi-subagents 里的面板渲染逻辑，定位标题重复问题",
+			"检查 pi-subagents 里的任务调度逻辑，定位并发锁死问题",
+			"Read-only audit of src/presentation/panel-ui.ts: check keyboard navigation.",
+			"Read-only audit of src/presentation/panel-ui.ts: check ANSI width clipping.",
+		];
+		for (const task of tasks) {
+			const id = store.addRun("worker", task);
+			store.setStatus(id, "running");
+		}
+		const labels = store.getRuns().map((run) => run.label!);
+		assert.equal(new Set(labels.map((label) => label.toLowerCase())).size, tasks.length, labels.join(" | "));
+		const lines = formatSubagentWidgetLines(store.getRuns(), plainTheme, 120, 10_000).join("\n");
+		for (const label of labels) assert.ok(lines.includes(label), label);
+	});
+
+	it("keeps a Swarm member label and marks the row as swarm", () => {
+		const store = new MonitorStore();
+		const id = store.addRun("worker", "Implement parser changes", undefined, undefined, "shared", { label: "@parser" });
+		store.setStatus(id, "running");
+		const row = formatSubagentWidgetLines(store.getRuns(), plainTheme, 120, 10_000)[1];
+		assert.match(row!, /#1 swarm · @parser/u);
+	});
+});

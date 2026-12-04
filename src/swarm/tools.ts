@@ -12,7 +12,7 @@ import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { BUILTIN_AGENT_NAMES, errorMessage } from "../configuration/config.ts";
+import { errorMessage } from "../configuration/config.ts";
 import { stringEnum } from "../configuration/schema.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
 import { formatTaskSummary } from "../presentation/monitor.ts";
@@ -36,7 +36,7 @@ const SwarmParams = Type.Object({
 	goal: Type.Optional(Type.String({ description: 'High-level swarm goal (action: "start" or "title").' })),
 	threads: Type.Optional(Type.Array(PlanThreadSchema, { description: 'Structured plan threads shown in /swarm board (action: "start" or "title").' })),
 	name: Type.Optional(Type.String({ description: 'Member name (lowercase ^[a-z][a-z0-9-]{0,31}$; not "coordinator" or "all").' })),
-	role: Type.Optional(stringEnum(BUILTIN_AGENT_NAMES, { description: 'Member role (action: "add"; default: "worker"). Use "researcher" for read-only verifiers.' })),
+	role: Type.Optional(stringEnum(["worker", "researcher", "verifier"] as const, { description: 'Member role (action: "add"; default: "worker"). "verifier" is the mandatory read-only nitpicker that reviews authors; "researcher" is read-only research.' })),
 	brief: Type.Optional(Type.String({ description: 'Public, self-contained assignment brief posted to the board (action: "add").' })),
 	tasks: Type.Optional(Type.Array(Type.String({ minLength: 1, pattern: "\\S" }), {
 		minItems: 1,
@@ -79,7 +79,7 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 	pi.registerTool({
 		name: "swarm",
 		label: "Swarm",
-		description: 'Start or manage a multi-agent Swarm over a shared board. Use action: "start" ONLY when a task spans 3+ genuinely independent parallel streams or needs dedicated author + read-only verifier board coordination; use normal subagent for simpler work. Other actions (title, add, model, retire, channel, status, end) require an active Swarm.',
+		description: 'Start or manage a multi-agent Swarm over a shared board. Use action: "start" ONLY when a task spans 3+ genuinely independent parallel streams or needs dedicated author + read-only verifier board coordination; use normal subagent for simpler work. Every Swarm keeps a nitpicking verifier (auto-added with the first member). Other actions (title, add, model, retire, channel, status, end) require an active Swarm.',
 		promptSnippet: "Start or manage a multi-agent Swarm (shared board, named workers, verifiers) for heavy multi-stream tasks",
 		defaultActive: true,
 		exposure: "model-only",
@@ -176,7 +176,8 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 						return {
 							content: [{
 								type: "text",
-								text: "Added " + names + " (brief posted at " + seqs + ")." + failNote,
+								text: "Added " + names + " (brief posted at " + seqs + ")." + failNote
+								+ (added.autoVerifier ? "\nStanding verifier @" + added.autoVerifier.name + " joined (read-only, role verifier, idle until you or an author tag it): every swarm keeps a nitpicking reviewer." : ""),
 							}],
 							details: added,
 							...(added.failures.length === added.members.length ? { isError: true } : {}),

@@ -130,11 +130,10 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 		const route = resolveDispatchModelRoute(agent, runConfig, runCtx, routeOverride);
 		if (route.error) return failedStartResult(agentName, task, route.error);
 		const thinkingLevel = route.thinkingLevel;
-		const runId = monitor.addRun(agent.name, task, route.agent.model, thinkingLevel, isolation);
-		if (startOptions.label) {
-			const view = monitor.findRun(runId);
-			if (view) view.label = startOptions.label;
-		}
+		const runId = monitor.addRun(agent.name, task, route.agent.model, thinkingLevel, isolation, {
+			...(startOptions.label ? { label: startOptions.label } : {}),
+			cwd: originalCwd,
+		});
 		runtime.claimRunDelivery(runId, startOptions.deliveryRoute ?? "background");
 		const generation = 1;
 		const pending: SingleResult = {

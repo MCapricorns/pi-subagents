@@ -57,9 +57,13 @@ export interface SwarmChannelRecord {
 
 export type SwarmMemberStatus = "queued" | "working" | "waiting" | "failed" | "retired";
 
+/** Authors write in their own worktree; `verifier` is the mandatory
+ * read-only nitpicker; `researcher` is read-only research. */
+export type SwarmMemberRole = "worker" | "researcher" | "verifier";
+
 export interface SwarmMemberRecord {
 	name: string;
-	role: "worker" | "researcher";
+	role: SwarmMemberRole;
 	state: SwarmMemberStatus;
 	cwd: string;
 	isolation: "shared" | "worktree";

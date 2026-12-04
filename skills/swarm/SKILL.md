@@ -2,10 +2,10 @@
 name: swarm
 description: >-
   Coordinate a parallel multi-agent Swarm over a shared message board with named
-  workers, read-only verifiers, @mention wakeups, and Git worktree isolation.
+  workers, a mandatory nitpicking verifier, @mention wakeups, and Git worktree isolation.
   Escalate to Swarm mode ONLY for high-complexity work: 3+ genuinely independent
   parallel streams, or multi-module/multi-phase tasks needing dedicated author
-  and independent read-only verifier loops over a shared board. Do not use for
+  and independent verifier loops over a shared board. Do not use for
   quick lookups, 1–2 file edits, or tasks that 1–2 normal subagent runs handle
   cleanly.
 ---
@@ -22,7 +22,7 @@ Swarm mode can be started in two ways:
 - **Manual (user-triggered):** `/swarm <goal>` or `/skill:swarm <goal>`.
 - **Automatic (model-triggered):** call `swarm({ action: "start", title, goal, threads })`
   only when the task genuinely crosses the complexity threshold (3+ independent
-  streams, or multi-module work requiring author + read-only verifier loops).
+  streams, or multi-module work requiring author + independent verifier loops).
 
 Starting Swarm mode activates `swarm_post` and `swarm_board` and pauses normal
 `subagent*` tools until the Swarm ends.
@@ -50,10 +50,13 @@ When all work is verified:
 - **Lean, disjoint workers:** add `role: "worker"` members (default auto Git
   worktree isolation). Give each worker strictly disjoint `Owned paths:` so
   worktree merges stay conflict-free.
-- **Independent read-only verifier:** add one `role: "researcher"` verifier per
-  2–4 workers. Follow **"verifier reports, author fixes"** — the verifier inspects
-  diffs, callers, and check outputs and tags the author (`@author`) on defects,
-  never editing files itself.
+- **Mandatory nitpicking verifier:** every swarm keeps at least one
+  `role: "verifier"` member (read-only) — one per 2–4 workers. Follow
+  **"verifier reports, author fixes"**: the verifier inspects diffs, callers, and
+  check outputs and tags the author (`@author`) on defects, never editing files
+  itself. If you add authors first, a standing `@verifier` joins automatically
+  and wakes on the first mention; naming your own `verifier` replaces it. The
+  last verifier cannot be retired while other members remain.
 - **Sharded work (`tasks`):** pass `tasks: [slice1, ..., sliceN]` (1–5 items)
   to `swarm({ action: "add", name: "audit", brief, tasks })` to spawn `audit-1`
   through `audit-N`. Address the whole group with `@audit` or one shard with

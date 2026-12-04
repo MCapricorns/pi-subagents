@@ -6,6 +6,7 @@ import { availableModelsInScope, findModelByRef, unavailableModelHint } from "..
 import { ensureDefaultConfig } from "../configuration/setup.ts";
 import { announceRecoveryRecords } from "../isolation/recovery.ts";
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
+import { announceVersionOnce } from "./update-notice.ts";
 import { installActiveRunsWidget } from "./widget.ts";
 
 /** Preserve the worker choice during outages instead of spending main-model quota. */
@@ -56,7 +57,7 @@ export function registerAnnouncements(pi: ExtensionAPI, runtime: SubagentRuntime
 				ctx.ui.notify(`pi-subagents: recovery inspection failed; continuing startup: ${errorMessage(error)}`, "warning");
 			}),
 		);
-		await Promise.all([checkModels, notifyRecovery]);
+		await Promise.all([checkModels, notifyRecovery, announceVersionOnce(ctx, runtime.configPath)]);
 		if (!runtime.restoredNotified && runtime.restoredRunIds.length > 0) {
 			runtime.restoredNotified = true;
 			const ids = runtime.restoredRunIds.map((id) => `#${id}`).join(", ");

@@ -163,6 +163,7 @@ export async function restoreDurableThreads(
 				status: "failed",
 				activity: reason,
 				elapsedMs: record.elapsedMs,
+				cwd: record.cwd,
 				isolation: "worktree",
 				integrationStatus: "retained",
 			});
@@ -183,6 +184,7 @@ export async function restoreDurableThreads(
 			task: record.task,
 			status: "parked",
 			elapsedMs: record.elapsedMs,
+			cwd: record.cwd,
 			isolation: record.isolation,
 			...(record.worktree
 				? {

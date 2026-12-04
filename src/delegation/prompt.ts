@@ -134,7 +134,16 @@ function formatActivePhaseLeases(sources: Iterable<PhaseLeaseSource>, slotOwners
 	return lines.join("\n");
 }
 
+
+/** One-line nudge for a fan-out that has outgrown one-off subagents. */
+export function formatSwarmEscalationHint(runCount: number): string {
+	return runCount >= 3
+		? "\nIf these streams must coordinate or review each other's work, use Swarm instead: `swarm({ action: \"start\" })` — every Swarm keeps a nitpicking verifier."
+		: "";
+}
+
 export const BACKGROUND_RECEIPT_TAIL =
+
 	"Do only work that touches none of these runs' files, or end your turn now with no tool calls and no polling. Each result arrives as soon as its run finishes; read it right away.";
 
 /** Launch receipt listing every run the call started, so each id stays
@@ -179,7 +188,7 @@ function delegationBody(agents: AgentConfig[], options: DelegationPromptOptions 
 		...agents.flatMap((agent) => TYPICAL_WORK[agent.name] ? [`Typical ${agent.name} work: ${TYPICAL_WORK[agent.name]}`] : []),
 		`Also stay in main for user-facing design choices, explicit "do it yourself" requests, or steps cheaper to do than brief. ${hasWorker ? "Keep related edits with their tests in one worker; questions" : "Questions"} and review-only requests authorize research, not edits.`,
 		...(options.swarmAvailable
-			? ['Escalate to Swarm (`swarm({ action: "start" })`) only for heavy multi-stream work (3+ independent streams or dedicated author + read-only verifier loops); keep routine work in `subagent`.']
+			? ['Escalate to Swarm (`swarm({ action: "start" })`) only for heavy multi-stream work (3+ independent streams that must coordinate, or an author + independent verifier loop); every Swarm keeps a nitpicking verifier. Keep routine work in `subagent`.']
 			: []),
 		...(options.codemodeActive
 			? [options.swarmAvailable

@@ -8,7 +8,7 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { formatDuration, formatTaskSummary, formatWorktreeStatus, runLabel } from "../presentation/monitor.ts";
+import { formatDuration, formatTaskSummary, formatWorktreeStatus, monitor, runLabel } from "../presentation/monitor.ts";
 import { formatUsage } from "../presentation/format.ts";
 import { CANCELLATION_STATS_ENTRY, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
 import { stopThreads } from "./stop.ts";
@@ -34,7 +34,7 @@ function formatStoppedRun(runtime: SubagentRuntime, thread: SubagentThread): str
 	const result = runtime.settledRuns.get(thread.id);
 	return [
 		`#${thread.id} ${thread.agentName}`,
-		runLabel(thread.task),
+		monitor.findRun(thread.id)?.label ?? runLabel(thread.task, { cwd: thread.cwd }),
 		formatDuration(thread.elapsedMs),
 		result?.model ? formatTaskSummary(result.model, 60, false) : undefined,
 		result && formatUsage(result.usage),

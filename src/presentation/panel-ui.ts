@@ -29,7 +29,7 @@ import {
 	formatWorktreeStatus,
 	isRunActiveStatus,
 	monitor,
-	runLabel,
+	resolveRunLabels,
 	statusIcon,
 	statusLabel,
 	type MonitorStore,
@@ -109,6 +109,8 @@ interface PanelRunEntry {
 	agent: string;
 	task: string;
 	label: string;
+	/** True when §label§ came from the caller (a Swarm "@member"). */
+	explicitLabel?: boolean;
 	stateLabel: string;
 	iconStatus: RunView["status"];
 	priority: number;
@@ -376,7 +378,8 @@ function collectPanelRuns(
 			id,
 			agent,
 			task,
-			label: runView?.label ?? runLabel(task),
+			label: runView?.label ?? "",
+			...(runView?.explicitLabel ? { explicitLabel: true } : {}),
 			stateLabel,
 			iconStatus,
 			priority,
@@ -390,7 +393,7 @@ function collectPanelRuns(
 			integrationError: lastResult?.integrationError,
 			integrationWorktreePath: lastResult?.integrationWorktreePath,
 			integrationPatchPath: lastResult?.integrationPatchPath,
-			cwd: thread?.cwd,
+			cwd: thread?.cwd ?? runView?.cwd,
 			executionCwd: thread?.executionCwd,
 			elapsed,
 			activity,
@@ -401,7 +404,18 @@ function collectPanelRuns(
 		});
 	}
 
+	// Runs listed together must not share a title: colliding labels are re-cut
+	// from what differs between the briefs (a unique path or symbol, else the
+	// text after the longest common prefix). Explicit "@member" labels stay.
+	const labels = resolveRunLabels(entries.map((entry) => ({
+		task: entry.task,
+		...(entry.explicitLabel ? { explicitLabel: entry.label } : {}),
+		...(entry.cwd ? { cwd: entry.cwd } : {}),
+	})));
+	entries.forEach((entry, index) => { entry.label = labels[index] ?? ""; });
+
 	entries.sort((a, b) => {
+
 		if (a.priority !== b.priority) return a.priority - b.priority;
 		if (a.priority < 4) return a.order - b.order;
 		return b.id - a.id;
@@ -639,7 +653,11 @@ export class SubagentsPanelComponent implements Component {
 			const startLine = lines.length;
 			const marker = selected ? theme.fg("accent", theme.bold("▸ ")) : "  ";
 			const idText = theme.fg("dim", "#" + entry.id);
-			const agentText = selected ? theme.fg("accent", theme.bold(entry.agent)) : entry.agent;
+
+			// A Swarm member run shows its mode, not the child role it happens to use.
+			const agentName = entry.explicitLabel ? "swarm" : entry.agent;
+			const agentText = selected ? theme.fg("accent", theme.bold(agentName)) : agentName;
+
 			const label = entry.label || formatTaskSummary(entry.task, Math.max(1, width - 22));
 			const left = marker + statusIcon(entry.iconStatus, theme) + " " + idText + " " + agentText + SEPARATOR + label;
 			lines.push(splitRow(left, rightTelemetry(entry, width, theme), width));
@@ -685,7 +703,8 @@ export class SubagentsPanelComponent implements Component {
 		}
 
 		const title = statusIcon(entry.iconStatus, theme) + " "
-			+ theme.fg("accent", theme.bold("#" + entry.id + " " + entry.agent));
+			+ theme.fg("accent", theme.bold("#" + entry.id + " " + entry.agent))
+			+ (entry.label ? theme.fg("dim", SEPARATOR + entry.label) : "");
 		const summary = [entry.stateLabel, entry.elapsed].filter(Boolean).join(SEPARATOR);
 
 		const body: string[] = [];

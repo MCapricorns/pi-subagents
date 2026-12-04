@@ -54,6 +54,13 @@ export interface RunView {
 	 * the agent name so concurrent same-agent runs are told apart by what they
 	 * are doing, not just by their run id. */
 	label?: string;
+
+	/** True when `label` was chosen by the caller (a Swarm "@member") and must
+	 * never be re-derived from the task. */
+	explicitLabel?: boolean;
+	/** Directory the task's paths are relative to; the workspace root itself is
+	 * never a distinguishing fragment. */
+	cwd?: string;
 	model?: string;
 	/** Effective thinking strength this run was launched with (setup override or role default). */
 	thinking?: string;
@@ -109,9 +116,149 @@ function oneLine(text: string): string {
 	return stripVTControlCharacters(text).replace(/\s+/g, " ").trim();
 }
 
+
+type FragmentKind = "file" | "rootFile" | "dir" | "quoted" | "symbol" | "compound" | "rootDir";
+
 interface KeyFragment {
 	text: string;
 	index: number;
+	kind: FragmentKind;
+}
+
+/** What a task touches beats how it is phrased, and a workspace root never
+ * beats readable prose. */
+const FRAGMENT_RANK: Readonly<Record<FragmentKind, number>> = {
+	file: 0,
+	rootFile: 1,
+	dir: 1,
+	quoted: 2,
+	symbol: 2,
+	compound: 3,
+	rootDir: 4,
+};
+/** Kinds that may stand alone as a label; a bare compound word or a workspace
+ * root never does. */
+const LABEL_MAX_RANK = 2;
+
+/** First segments that make an extensionless slash token a real directory, so
+ * prose pairs ("read/write", "client/server", "input/output") are not paths. */
+const KNOWN_DIR_ROOTS = new Set([
+	"api", "app", "assets", "bin", "build", "cli", "cmd", "components", "config", "controllers",
+	"core", "crates", "dist", "docs", "examples", "fixtures", "include", "internal", "lib", "libs",
+	"models", "modules", "packages", "pages", "pkg", "public", "routes", "scripts", "sdk", "services",
+	"skills", "src", "test", "tests", "tools", "utils", "views", "web", "workflows",
+]);
+
+/** Extensions a bare `name.ext` token needs to count as a file; property
+ * accesses (run.label, os.tmpdir) and versions (v7.0.21) never qualify. */
+const FILE_EXTENSIONS = new Set([
+	"astro", "bash", "bat", "c", "cc", "cfg", "cjs", "clj", "cmake", "cmd", "conf", "cpp", "cs", "css", "csv",
+	"cxx", "dart", "env", "erl", "ex", "exs", "go", "gql", "gradle", "graphql", "groovy", "h", "hpp", "hs",
+	"htm", "html", "ini", "java", "jl", "js", "json", "jsonc", "jsx", "kt", "kts", "less", "lock", "log", "lua",
+	"m", "md", "mdx", "mjs", "mk", "mm", "php", "pl", "proto", "ps1", "py", "r", "rb", "rs", "sass", "scala",
+	"scss", "sh", "sql", "svelte", "svg", "swift", "tf", "toml", "ts", "tsx", "txt", "vue", "xml", "yaml", "yml",
+	"zsh",
+]);
+
+/** Root-level project files nearly every brief in a repo names; they identify
+ * the workspace, not the task. */
+const GENERIC_ROOT_FILES = new Set([
+	".editorconfig", ".gitignore", ".npmrc", "agents.md", "changelog.md", "claude.md",
+	"copilot-instructions.md", "gemini.md", "jsconfig.json", "license", "makefile", "package-lock.json",
+	"package.json", "pnpm-lock.yaml", "readme.md", "tsconfig.json", "yarn.lock",
+]);
+
+const WINDOWS_PATH = /(?<![A-Za-z0-9_.-])[A-Za-z]:[\\/][^\s"'`()<>|*?[\]{},;]*/gu;
+const UNIX_PATH = /(?<![A-Za-z0-9_./\\-])\/[A-Za-z0-9_.~-]+(?:\/[A-Za-z0-9_.~-]+)*\/?/gu;
+const RELATIVE_PATH = /(?<![A-Za-z0-9_.-])(?:\.{1,2}[\\/]|~[\\/])?[A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)+[\\/]?/gu;
+const BARE_FILE = /(?<![A-Za-z0-9_./\\-])[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9]{0,5}(?![A-Za-z0-9_.-])/gu;
+const QUOTED = /["'`]([^"'`\n]{4,60})["'`]/gu;
+const SYMBOL = /\b(?:[a-z][a-zA-Z0-9]*[A-Z][a-zA-Z0-9]*|[A-Z][a-z0-9]+(?:[A-Z][a-zA-Z0-9]*)+)\b/gu;
+const COMPOUND = /\b[a-z][a-z0-9]+[-_][a-z0-9][a-z0-9_-]*\b/gu;
+const URL = /\bhttps?:\/\/\S+/giu;
+const TRAILING_PUNCTUATION = /[.,;:!?)\]}'"»。，；：！？、）】」』]+$/u;
+const LEADING_SEPARATORS = /^[\s:：,，;；·\-—–|、/]+/u;
+
+/** The first line that carries content, without markdown heading or list
+ * markers: a label names a task by its opening, not by its tail. */
+function firstMeaningfulLine(text: string): string {
+	for (const raw of stripVTControlCharacters(text).split(/\r\n?|\n/u)) {
+		const line = raw.replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)/u, "").replace(/\s+/gu, " ").trim();
+		if (line) return line;
+	}
+	return "";
+}
+
+/** Path relative to `cwd`: "" for `cwd` itself, undefined when outside it. */
+function relativeToCwd(text: string, cwd: string): string | undefined {
+	const normalize = (value: string): string => value.replace(/\\/gu, "/").replace(/\/+$/u, "").toLowerCase();
+	const target = normalize(text);
+	const root = normalize(cwd);
+	if (!root) return undefined;
+	if (target === root) return "";
+	if (!target.startsWith(root + "/")) return undefined;
+	return text.slice(text.length - (target.length - root.length - 1));
+}
+
+/** Classify one path-shaped token, or drop it when it is not a path at all.
+ * Sentence punctuation is not part of a path, a workspace root never beats
+ * prose, and "read/write" is a phrase rather than a directory. */
+function classifyPath(raw: string, cwd?: string): { text: string; kind: FragmentKind } | undefined {
+	const trimmed = raw.replace(TRAILING_PUNCTUATION, "");
+	const trailingSeparator = /[\\/]$/u.test(trimmed);
+	let text = trailingSeparator ? trimmed.replace(/[\\/]+$/u, "") : trimmed;
+	if (text.length < 2) return undefined;
+	if (cwd) {
+		const relative = relativeToCwd(text, cwd);
+		if (relative === "") return { text, kind: "rootDir" };
+		if (relative !== undefined) text = relative;
+	}
+	const absolute = /^[A-Za-z]:[\\/]/u.test(text) || text.startsWith("/");
+	const segments = text.split(/[\\/]/u).filter(Boolean);
+	const base = segments.at(-1);
+	if (!base) return undefined;
+	const extension = /\.([A-Za-z][A-Za-z0-9]{0,5})$/u.exec(base)?.[1]?.toLowerCase();
+	const isFile = extension !== undefined && (/[\\/]/u.test(text) || FILE_EXTENSIONS.has(extension));
+	if (!isFile && !/[\\/]/u.test(text)) return undefined;
+	if (!isFile && !absolute) {
+		const directory = trailingSeparator
+			|| text.includes("\\")
+			|| /^(?:\.{1,2}|~)[\\/]/u.test(text)
+			|| text.startsWith(".")
+			|| segments.length > 2
+			|| KNOWN_DIR_ROOTS.has(segments[0]!.toLowerCase());
+		if (!directory) return undefined;
+	}
+	if (isFile) {
+		const generic = !/[\\/]/u.test(text) && GENERIC_ROOT_FILES.has(base.toLowerCase());
+		return { text, kind: generic ? "rootFile" : "file" };
+	}
+	return { text, kind: absolute ? "rootDir" : "dir" };
+}
+
+/** Keep the longest span per region (a full path covers its own sub-tokens),
+ * drop repeats, and return what is left in reading order. */
+function dedupeFragments(found: ReadonlyArray<KeyFragment & { end: number }>): KeyFragment[] {
+	const ordered = [...found].sort((a, b) => (b.end - b.index) - (a.end - a.index) || a.index - b.index);
+	const kept: Array<KeyFragment & { end: number }> = [];
+	for (const candidate of ordered) {
+		if (kept.some((other) => candidate.index < other.end && other.index < candidate.end)) continue;
+		if (kept.some((other) => other.text.toLowerCase() === candidate.text.toLowerCase())) continue;
+		kept.push(candidate);
+	}
+	return kept
+		.sort((a, b) => a.index - b.index)
+		.map(({ text, index, kind }) => ({ text, index, kind }));
+}
+
+/** Highest-ranked fragment (earliest on a tie) within `maxRank`. */
+function pickFragment(fragments: readonly KeyFragment[], maxRank: number): KeyFragment | undefined {
+	let best: KeyFragment | undefined;
+	for (const fragment of fragments) {
+		if (FRAGMENT_RANK[fragment.kind] > maxRank) continue;
+		if (!best || FRAGMENT_RANK[fragment.kind] < FRAGMENT_RANK[best.kind]) best = fragment;
+	}
+	return best;
 }
 
 /**
@@ -120,39 +267,35 @@ interface KeyFragment {
  * first occurrence and deduped (a path covers its own sub-fragments). These
  * are what make parallel tasks of the same agent look different.
  */
-function extractKeyFragments(text: string): string[] {
-	const fragments: KeyFragment[] = [];
-	const add = (re: RegExp, group = 0): void => {
-		for (const m of text.matchAll(re)) {
-			const g = m[group];
-			if (g === undefined) continue;
-			fragments.push({ text: g, index: m.index ?? 0 });
-		}
+function extractKeyFragments(text: string, cwd?: string): KeyFragment[] {
+	// A URL is a reference, not a path: blank it so its slashes never match.
+	const masked = text.replace(URL, (url) => " ".repeat(url.length));
+	const found: Array<KeyFragment & { end: number }> = [];
+	const add = (value: string, index: number, kind: FragmentKind): void => {
+		const trimmed = value.trim();
+		if (trimmed.length < 4 || KEY_FRAGMENT_STOPWORDS.has(trimmed)) return;
+		found.push({ text: trimmed, index, end: index + value.length, kind });
 	};
-	// Quoted phrases first (highest signal).
-	add(/["'`]([^"'`]{4,60})["'`]/g, 1);
-	// Paths with a known extension (src/index.ts, build/out.js.map).
-	add(/(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,5}(?![A-Za-z0-9_.-])/g);
-	// Paths with a slash but no extension (src/components, .github/workflows).
-	add(/(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)+(?![\\/])/g);
-	// camelCase / PascalCase identifiers (function or type names).
-	add(/\b[a-z][a-zA-Z0-9]*[A-Z][a-zA-Z0-9]*\b/g);
-	// snake_case / kebab-case compound words.
-	add(/\b[a-z][a-z0-9]+[-_][a-z0-9][a-z0-9_-]*\b/g);
-
-	fragments.sort((a, b) => a.index - b.index);
-	const seen = new Set<string>();
-	const out: string[] = [];
-	for (const f of fragments) {
-		const t = f.text.trim();
-		if (t.length < 4 || KEY_FRAGMENT_STOPWORDS.has(t)) continue;
-		if (seen.has(t)) continue;
-		// A longer fragment (the full path) covers its own sub-fragments.
-		if (out.some((o) => o.includes(t) || t.includes(o))) continue;
-		seen.add(t);
-		out.push(t);
+	const addPath = (raw: string, index: number): void => {
+		const classified = classifyPath(raw, cwd);
+		if (classified) found.push({ ...classified, index, end: index + raw.length });
+	};
+	for (const match of masked.matchAll(WINDOWS_PATH)) addPath(match[0], match.index ?? 0);
+	for (const match of masked.matchAll(UNIX_PATH)) addPath(match[0], match.index ?? 0);
+	for (const match of masked.matchAll(RELATIVE_PATH)) addPath(match[0], match.index ?? 0);
+	for (const match of masked.matchAll(BARE_FILE)) addPath(match[0], match.index ?? 0);
+	for (const match of masked.matchAll(QUOTED)) {
+		const content = match[1]!;
+		// A quoted path is classified by the path tokens inside it.
+		if (/[\\/]/u.test(content)) continue;
+		const index = (match.index ?? 0) + match[0].indexOf(content);
+		const value = content.trim().replace(TRAILING_PUNCTUATION, "");
+		const identifier = /^[A-Za-z_$][\w$-]*(?:\.[\w$-]+)*$/u.test(value);
+		add(value, index, identifier ? "symbol" : "quoted");
 	}
-	return out;
+	for (const match of masked.matchAll(SYMBOL)) add(match[0], match.index ?? 0, "symbol");
+	for (const match of masked.matchAll(COMPOUND)) add(match[0], match.index ?? 0, "compound");
+	return dedupeFragments(found);
 }
 
 function takeGraphemes(segments: string[], maxWidth: number): string {
@@ -179,37 +322,54 @@ function tailGraphemes(segments: string[], maxWidth: number): string {
 	return tail.join("");
 }
 
-/**
- * One-line task preview, capped by `maxWidth` display columns (default 80).
- * `keysOnly` (default): extracted key fragments (paths, quoted phrases,
- * symbols) are shown bare — the agent name is already displayed next to the
- * task line, so templated prose ("researcher: trace how ...") adds nothing.
- * `keysOnly: false` keeps the prose as `head…tail` (used for completion
- * messages, where the Task line is the reader's only context).
- * Grapheme-safe — CJK, ZWJ emoji and combining sequences are never split.
- */
-export function formatTaskSummary(task: string, maxWidth: number, keysOnly = true): string {
-	if (maxWidth <= 0) return "";
-	const normalized = oneLine(task);
-	if (visibleWidth(normalized) <= maxWidth) return normalized;
 
-	const segments = graphemes(normalized);
+/** `head…tail` cut that keeps the distinguishing end of a long text. */
+function truncateHeadTail(text: string, maxWidth: number): string {
+	if (visibleWidth(text) <= maxWidth) return text;
+	const segments = graphemes(text);
 	const ellipsisWidth = visibleWidth(TASK_SUMMARY_ELLIPSIS);
+	const tailMax = Math.max(
+		TASK_SUMMARY_TAIL_MIN,
+		Math.min(TASK_SUMMARY_TAIL_MAX, Math.round(maxWidth * TASK_SUMMARY_TAIL_SHARE)),
+	);
+	const headMax = maxWidth - ellipsisWidth - tailMax;
+	if (headMax <= 0) {
+		return `${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(segments, Math.max(0, maxWidth - ellipsisWidth))}`;
+	}
+	return `${takeGraphemes(segments, headMax)}${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(segments, tailMax)}`;
+}
 
+/**
+ * One-line task preview, capped by `maxWidth` display columns.
+ * `keysOnly` (default): the first meaningful line is shown as-is when it fits,
+ * otherwise its distinguishing fragments (paths, quoted phrases, symbols) are
+ * shown bare — the agent name is already displayed next to the task line, so
+ * templated prose ("researcher: trace how ...") adds nothing. `keysOnly:
+ * false` keeps the whole text as `head…tail` (used for completion messages,
+ * where the Task line is the reader's only context). `cwd` relativizes paths
+ * and drops the workspace root. Grapheme-safe — CJK, ZWJ emoji and combining
+ * sequences are never split.
+ */
+export function formatTaskSummary(task: string, maxWidth: number, keysOnly = true, cwd?: string): string {
+	if (maxWidth <= 0) return "";
+	const normalized = keysOnly ? firstMeaningfulLine(task) : oneLine(task);
+	if (visibleWidth(normalized) <= maxWidth) return normalized;
 	if (keysOnly) {
-		const fragments = extractKeyFragments(normalized);
+		const fragments = extractKeyFragments(normalized, cwd)
+			.filter((fragment) => FRAGMENT_RANK[fragment.kind] <= LABEL_MAX_RANK);
 		if (fragments.length > 0) {
 			const keyMax = maxWidth - 1;
+			const ellipsisWidth = visibleWidth(TASK_SUMMARY_ELLIPSIS);
 			let keys = "";
 			for (const fragment of fragments) {
-				const piece = keys ? `${TASK_SUMMARY_KEY_SEP}${fragment}` : fragment;
+				const piece = keys ? `${TASK_SUMMARY_KEY_SEP}${fragment.text}` : fragment.text;
 				const total = keys + piece;
 				if (visibleWidth(total) > keyMax) {
 					// Budget exhausted: keep what fits, unless nothing fits yet.
 					if (!keys) {
 						// A single over-long fragment keeps its tail
 						// (extension/symbol) and is prefixed with the ellipsis.
-						keys = `${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(graphemes(piece), keyMax - ellipsisWidth)}`;
+						keys = `${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(graphemes(piece), Math.max(0, keyMax - ellipsisWidth))}`;
 					}
 					break;
 				}
@@ -218,52 +378,181 @@ export function formatTaskSummary(task: string, maxWidth: number, keysOnly = tru
 			return keys;
 		}
 	}
-
-	// No distinctive fragments (or prose mode): fall back to head…tail.
-	const tailMax = Math.max(
-		TASK_SUMMARY_TAIL_MIN,
-		Math.min(TASK_SUMMARY_TAIL_MAX, Math.round(maxWidth * TASK_SUMMARY_TAIL_SHARE)),
-	);
-	const headMax = maxWidth - ellipsisWidth - tailMax;
-	if (headMax <= 0) {
-		return `${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(segments, maxWidth - ellipsisWidth)}`;
-	}
-	return `${takeGraphemes(segments, headMax)}${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(segments, tailMax)}`;
+	return truncateHeadTail(normalized, maxWidth);
 }
 
 /** Max display width of a run's content label. */
 const RUN_LABEL_MAX = 32;
 
+interface RunLabelOptions {
+	/** Columns the label may use; defaults to RUN_LABEL_MAX. */
+	maxWidth?: number;
+	/** Directory the task's paths are relative to; the workspace root itself is ignored. */
+	cwd?: string;
+}
+
 /**
  * Short content label for a run, derived from its task: the single most
  * distinguishing fragment so concurrent same-agent runs are told apart by WHAT
- * they do, not just their run id. A file/directory path outranks other
- * fragment kinds (a kebab-case word like "edge-case" never beats
- * "src/config.ts"); a long path keeps its tail (the filename is the
- * recognisable part); a task with no recognizable fragment falls back to a
- * head slice of its prose. Grapheme-safe.
+ * they do, not just their run id. A file path outranks a directory, which
+ * outranks a quoted phrase or symbol (a kebab-case word like "edge-case"
+ * never beats "src/config.ts", and a workspace root never beats prose); a long
+ * path keeps its tail (the filename is the recognisable part); a task with no
+ * recognizable fragment falls back to `head…tail` of its first line.
+ * Grapheme-safe.
  */
-export function runLabel(task: string): string {
-	const normalized = oneLine(task);
-	const fragments = extractKeyFragments(normalized);
-	const fragment = fragments.find((candidate) => /[\\/]|\.[A-Za-z0-9]{1,5}$/.test(candidate)) ?? fragments[0];
-	const src = fragment ?? normalized;
-	if (visibleWidth(src) <= RUN_LABEL_MAX) return src;
-	// A path/symbol fragment keeps its tail (filename/symbol is recognisable);
-	// a prose fallback keeps its head.
-	return fragment
-		? shrinkRunLabel(src, RUN_LABEL_MAX)
-		: `${takeGraphemes(graphemes(src), RUN_LABEL_MAX - 1)}${TASK_SUMMARY_ELLIPSIS}`;
+export function runLabel(task: string, options: RunLabelOptions = {}): string {
+	const maxWidth = Math.max(1, options.maxWidth ?? RUN_LABEL_MAX);
+	const source = firstMeaningfulLine(task) || oneLine(task);
+	if (!source) return "";
+	const fragment = pickFragment(extractKeyFragments(source, options.cwd), LABEL_MAX_RANK);
+	const text = fragment?.text ?? source;
+	if (visibleWidth(text) <= maxWidth) return text;
+	return fragment ? shrinkRunLabel(text, maxWidth) : truncateHeadTail(text, maxWidth);
 }
 
-/** Narrow an already-extracted run label to a smaller budget, keeping its
- * tail: runLabel tail-weights path fragments because the filename is the
- * recognisable part, and a second squeeze must not trade that tail away.
+/** Narrow an already-extracted run label to a smaller budget. A path keeps
+ * its tail because the filename is the recognisable part; prose keeps both
+ * ends so a second squeeze never trades the distinguishing words away.
  * Grapheme-safe. */
 export function shrinkRunLabel(text: string, maxWidth: number): string {
 	if (maxWidth <= 0) return "";
 	if (visibleWidth(text) <= maxWidth) return text;
-	return `${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(graphemes(text), maxWidth - 1)}`;
+	if (/[\\/]/u.test(text) && !/\s/u.test(text)) {
+		return `${TASK_SUMMARY_ELLIPSIS}${tailGraphemes(graphemes(text), Math.max(0, maxWidth - 1))}`;
+	}
+	return truncateHeadTail(text, maxWidth);
+}
+
+/** Bounded passes: each one re-cuts only the labels that still collide. */
+const RESOLVE_PASSES = 4;
+
+interface LabelCandidate {
+	task: string;
+	/** Explicit display label (a Swarm "@member"); never rewritten. */
+	explicitLabel?: string;
+	/** Directory the task's paths are relative to; the workspace root itself is ignored. */
+	cwd?: string;
+}
+
+interface ResolveRunLabelsOptions {
+	/** Columns each label may use; defaults to RUN_LABEL_MAX. */
+	maxWidth?: number;
+	/** Fill the width with as many key fragments as fit (tool-call previews)
+	 * instead of one distinguishing fragment (row labels). */
+	preview?: boolean;
+}
+
+function initialLabel(item: LabelCandidate, maxWidth: number, preview: boolean): string {
+	const explicit = item.explicitLabel?.trim();
+	if (explicit) return explicit;
+	return preview
+		? formatTaskSummary(item.task, maxWidth, true, item.cwd)
+		: runLabel(item.task, { maxWidth, cwd: item.cwd });
+}
+
+/** Last path segment of a directory, used to tell identical briefs apart. */
+function cwdTail(cwd: string): string {
+	return cwd.split(/[\\/]/u).filter(Boolean).at(-1) ?? cwd;
+}
+
+function isWordGrapheme(value: string): boolean {
+	return /[A-Za-z0-9_.\-/\\]/u.test(value);
+}
+
+/** Longest common prefix of the texts, never cutting an ASCII word,
+ * identifier, or path in half. Grapheme-safe. */
+function commonPrefix(texts: readonly string[]): string {
+	const first = graphemes(texts[0] ?? "");
+	const others = texts.slice(1).map((text) => graphemes(text));
+	let length = first.length;
+	for (const other of others) {
+		let index = 0;
+		while (index < length && index < other.length && first[index] === other[index]) index++;
+		length = index;
+	}
+	while (length > 0 && isWordGrapheme(first[length - 1]!) && others.some((other) => isWordGrapheme(other[length] ?? ""))) {
+		length--;
+	}
+	return first.slice(0, length).join("");
+}
+
+/** New labels for one group of runs whose current labels are identical. */
+function resolveCollision(
+	group: readonly number[],
+	items: readonly LabelCandidate[],
+	labels: readonly string[],
+	maxWidth: number,
+): Map<number, string> {
+	const resolved = new Map<number, string>();
+	const tasks = group.map((index) => oneLine(items[index]!.task));
+	if (tasks.every((task) => task === tasks[0])) {
+		// Identical briefs can only be told apart by where they run.
+		const cwds = group.map((index) => items[index]!.cwd?.trim() ?? "");
+		if (cwds.every(Boolean) && new Set(cwds.map((cwd) => cwd.toLowerCase())).size === cwds.length) {
+			group.forEach((index, position) => {
+				resolved.set(index, truncateHeadTail(`${labels[index]} (${cwdTail(cwds[position]!)})`, maxWidth));
+			});
+		}
+		return resolved;
+	}
+	const fragmentSets = group.map((index, position) => extractKeyFragments(tasks[position]!, items[index]!.cwd));
+	const counts = new Map<string, number>();
+	for (const fragments of fragmentSets) {
+		for (const fragment of new Set(fragments.map((candidate) => candidate.text.toLowerCase()))) {
+			counts.set(fragment, (counts.get(fragment) ?? 0) + 1);
+		}
+	}
+	const unresolved: number[] = [];
+	group.forEach((index, position) => {
+		// A fragment only one sibling names is the cheapest honest difference.
+		const unique = fragmentSets[position]!.filter((fragment) =>
+			fragment.kind !== "rootDir" && counts.get(fragment.text.toLowerCase()) === 1);
+		const best = pickFragment(unique, 3);
+		if (best) resolved.set(index, shrinkRunLabel(best.text, maxWidth));
+		else unresolved.push(index);
+	});
+	if (unresolved.length > 1) {
+		// Nothing unique to name: keep what differs after the shared opening.
+		const texts = unresolved.map((index) => oneLine(items[index]!.task));
+		const prefix = commonPrefix(texts);
+		for (const [position, index] of unresolved.entries()) {
+			const remainder = texts[position]!.slice(prefix.length).replace(LEADING_SEPARATORS, "");
+			resolved.set(index, truncateHeadTail(remainder || texts[position]!, maxWidth));
+		}
+	}
+	return resolved;
+}
+
+/**
+ * Labels for runs shown together, so siblings never share one title: each
+ * starts from its own task, then colliding labels are re-cut from what really
+ * differs — a unique path or symbol, else the text after the longest common
+ * prefix. Explicit labels stay untouched.
+ */
+export function resolveRunLabels(items: readonly LabelCandidate[], options: ResolveRunLabelsOptions = {}): string[] {
+	const maxWidth = Math.max(1, options.maxWidth ?? RUN_LABEL_MAX);
+	const preview = options.preview === true;
+	const labels = items.map((item) => initialLabel(item, maxWidth, preview));
+	for (let pass = 0; pass < RESOLVE_PASSES; pass++) {
+		const groups = new Map<string, number[]>();
+		for (const [index, label] of labels.entries()) {
+			if (!label || items[index]!.explicitLabel?.trim()) continue;
+			const key = label.toLowerCase();
+			groups.set(key, [...(groups.get(key) ?? []), index]);
+		}
+		let changed = false;
+		for (const group of groups.values()) {
+			if (group.length < 2) continue;
+			for (const [index, label] of resolveCollision(group, items, labels, maxWidth)) {
+				if (labels[index] === label) continue;
+				labels[index] = label;
+				changed = true;
+			}
+		}
+		if (!changed) break;
+	}
+	return labels;
 }
 
 function formatTokens(count: number): string {
@@ -467,27 +756,41 @@ export class MonitorStore {
 		if (id >= this.nextId) this.nextId = id + 1;
 	}
 
+
 	/** Re-register a durable thread restored from a previous process. The row
 	 * keeps its stable id and historical elapsed time. */
 	restoreRun(view: Pick<RunView, "id" | "agent" | "task" | "status"> & Partial<RunView>): void {
 		if (this.find(view.id)) return;
+		const explicitLabel = view.label?.trim();
 		this.runs.push({
-			label: runLabel(view.task),
 			usage: emptyUsage(),
 			elapsedMs: 0,
 			...view,
+			label: explicitLabel || runLabel(view.task, { cwd: view.cwd }),
+			...(explicitLabel ? { explicitLabel: true } : {}),
 		});
 		this.ensureNextIdAbove(view.id);
+		this.refreshLabels();
 		this.notify();
 	}
 
-	addRun(agent: string, task: string, model?: string, thinking?: string, isolation?: IsolationMode): number {
+	addRun(
+		agent: string,
+		task: string,
+		model?: string,
+		thinking?: string,
+		isolation?: IsolationMode,
+		options?: { label?: string; cwd?: string },
+	): number {
 		const id = this.reserveRunId();
+		const explicitLabel = options?.label?.trim();
 		this.runs.push({
 			id,
 			agent,
 			task,
-			label: runLabel(task),
+			label: explicitLabel || runLabel(task, { cwd: options?.cwd }),
+			...(explicitLabel ? { explicitLabel: true } : {}),
+			...(options?.cwd ? { cwd: options.cwd } : {}),
 			model,
 			thinking,
 			status: "queued",
@@ -495,8 +798,23 @@ export class MonitorStore {
 			elapsedMs: 0,
 			...(isolation ? { isolation, integrationStatus: isolation === "worktree" ? "pending" : undefined } : {}),
 		});
+		this.refreshLabels();
 		this.notify();
 		return id;
+	}
+
+	/** A task-derived label depends on which runs are shown together: a new
+	 * sibling can make an earlier label ambiguous, so every non-explicit label
+	 * is re-cut whenever the roster changes. */
+	private refreshLabels(): void {
+		const labels = resolveRunLabels(this.runs.map((run) => ({
+			task: run.task,
+			...(run.explicitLabel ? { explicitLabel: run.label } : {}),
+			...(run.cwd ? { cwd: run.cwd } : {}),
+		})));
+		this.runs.forEach((run, index) => {
+			if (!run.explicitLabel) run.label = labels[index] ?? "";
+		});
 	}
 
 	setStatus(id: number, status: RunStatus): void {

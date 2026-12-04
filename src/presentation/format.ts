@@ -85,6 +85,11 @@ interface CompletionFormatOptions {
 	keepResultFile?: (path: string) => boolean;
 	/** Line cap used only when saving the result file fails. */
 	fallbackMaxLines?: number;
+	/** Display label already resolved for the run (a Swarm "@member" or a
+	 * disambiguated task label); derived from the task when omitted. */
+	label?: string;
+	/** Directory the task's paths are relative to. */
+	cwd?: string;
 }
 
 /** Display width of the task-derived label folded into the completion heading:
@@ -157,7 +162,7 @@ export function formatCompletionBlock(
 
 	const icon = failed ? "✗" : "✓";
 	const identity = result.runId !== undefined ? `#${result.runId} ${result.agent}` : result.agent;
-	const label = shrinkRunLabel(runLabel(result.task), COMPLETION_LABEL_MAX);
+	const label = shrinkRunLabel(options.label?.trim() || runLabel(result.task, { cwd: options.cwd ?? result.projectCwd }), COMPLETION_LABEL_MAX);
 	const worktreePart = result.isolation === "worktree"
 		? formatWorktreeStatus(result.integrationStatus, result.integrationApplied)
 		: undefined;

@@ -250,5 +250,7 @@ export function formatRuntimeCompletionBlock(
 		resultRoot,
 		onArtifact: runtime.retainResultFile,
 		keepResultFile: (path) => runtime.resultFiles.has(path),
+		label: result.runId !== undefined ? monitor.findRun(result.runId)?.label : undefined,
+		cwd: resultCwd,
 	});
 }

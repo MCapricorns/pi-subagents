@@ -1,5 +1,14 @@
 # Changelog
 
+## 7.0.22
+
+- Give every concurrent subagent its own title. Labels now ignore workspace roots, prose pairs (`read/write`), property accesses (`run.label`), and URLs; colliding labels are re-cut from what differs between the briefs (a unique path or symbol, else the text after the longest common prefix); identical briefs in different folders get the folder name.
+- Add a first-class Swarm `verifier` role and make it mandatory: a standing read-only `@verifier` joins with the first member when only authors are added, an explicit verifier of the same name replaces it, and the last verifier cannot be retired while other members remain.
+- Show Swarm member rows as `swarm · @name` in the widget and panel, so Swarm runs and normal subagents are easy to tell apart.
+- Nudge toward Swarm when one `subagent` call fans out three or more runs.
+- Tell the user once per new version that Swarm mode is available (`/swarm <goal>`).
+- Rewrite `README.md` in plain language and trim it.
+
 ## 7.0.21
 
 - Redesign the `Alt+S` panel as a framed card dialog: rounded border with the

@@ -264,3 +264,25 @@ describe("SubagentsPanelComponent — Swarm mode", () => {
 		assert.equal(closed, true);
 	});
 });
+describe("SubagentsPanelComponent — run titles", () => {
+	it("lists colliding runs with distinct titles and shows the title in the detail header", () => {
+		const store = new MonitorStore();
+		const first = store.addRun("researcher", "Read-only audit of src/presentation/panel-ui.ts: check keyboard navigation.");
+		const second = store.addRun("researcher", "Read-only audit of src/presentation/panel-ui.ts: check ANSI width clipping.");
+		const threads = new Map<number, SubagentThread>([
+			[first, makeThread({ id: first, agentName: "researcher", task: store.findRun(first)!.task, state: "running" })],
+			[second, makeThread({ id: second, agentName: "researcher", task: store.findRun(second)!.task, state: "running" })],
+		]);
+		const tui = { requestRender: () => undefined } as unknown as TUI;
+		const panel = new SubagentsPanelComponent({ threads }, undefined, tui, plainTheme, mockKeys, () => undefined, store);
+		try {
+			const list = panel.render(100).join("\n");
+			assert.match(list, /keyboard navigation/u);
+			assert.match(list, /ANSI width clipping/u);
+			panel.handleInput("\r");
+			assert.match(panel.render(100).join("\n"), /#1 researcher · /u);
+		} finally {
+			panel.dispose();
+		}
+	});
+});

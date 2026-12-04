@@ -489,3 +489,26 @@ describe("swarm controller lifecycle and tool swapping", () => {
 		assert.equal(existsSync(getSubagentsRoot(h.configPath)), false, "empty subagents temp root prunes cleanly on shutdown");
 	});
 });
+it("keeps a mandatory verifier: auto-adds a standing one, lets an explicit verifier replace it, and protects the last one", async (t) => {
+	const h = await createHarness(t);
+	await h.controller.start(h.ctx, { title: "Verifier rules" });
+	const added = await h.controller.addMember({ name: "builder", brief: "Build feature" }, h.ctx);
+	assert.equal(added.autoVerifier?.name, "verifier");
+	assert.equal(added.autoVerifier?.role, "verifier");
+	assert.equal(added.autoVerifier?.state, "waiting");
+	assert.equal(h.launched.length, 1, "the standing verifier starts no run until it is mentioned");
+
+	const explicit = await h.controller.addMember({ name: "verifier", role: "verifier", brief: "Review every diff" }, h.ctx);
+	assert.equal(explicit.autoVerifier, undefined);
+	assert.equal(explicit.members.length, 1);
+	assert.equal(h.launched.length, 2);
+	assert.equal(h.launched[1]!.agentName, "researcher", "a verifier runs read-only");
+	assert.match(h.launched[1]!.options.systemPromptSuffix ?? "", /You are the swarm's verifier/u);
+	assert.equal(h.controller.getSnapshot().members.filter((m) => m.name === "verifier").length, 1, "the explicit verifier replaced the standing one");
+
+	await assert.rejects(h.controller.retireMember("verifier"), /must keep a verifier/u);
+	const second = await h.controller.addMember({ name: "reviewer", role: "verifier", brief: "Second pair of eyes" }, h.ctx);
+	assert.equal(second.autoVerifier, undefined, "a swarm that already has a verifier gets no extra one");
+	await h.controller.retireMember("verifier");
+	assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "verifier")?.state, "retired");
+});

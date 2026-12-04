@@ -57,6 +57,7 @@ import {
 	type ReadBoardResult,
 	type SwarmChannelRecord,
 	type SwarmMemberRecord,
+	type SwarmMemberRole,
 	type SwarmMembersState,
 	type SwarmMemberStatus,
 	type SwarmPlanState,
@@ -67,6 +68,13 @@ import { buildSwarmWorkerPrompt } from "./prompt.ts";
 const SWARM_MEMBER_EXTENSION_PATH = fileURLToPath(new URL("./member-extension.ts", import.meta.url));
 const NORMAL_SUBAGENT_TOOLS = new Set(["subagent", "subagent_status", "subagent_message"]);
 const WATCH_DEBOUNCE_MS = 60;
+
+/** Brief of the standing verifier that keeps every swarm honest. */
+const STANDING_VERIFIER_BRIEF = [
+	"You are the swarm's nitpicking verifier. Stay read-only: never edit files or run mutating commands.",
+	"Review each author's delivered work against its brief: hunt for defects, unverified claims, missing checks, and edge cases.",
+	"Cite evidence (paths, #seq posts, command output) and tag the author with the exact fix required; approve only when the evidence holds.",
+].join("\n");
 
 interface SwarmMemberInternal extends SwarmMemberRecord {
 	/** Explicitly configured per-member model override (undefined = follow role config). */
@@ -81,11 +89,13 @@ interface SwarmMemberInternal extends SwarmMemberRecord {
 	lastMentionedSeq: number;
 	activeRunId?: number;
 	failureAlertedRunId?: number;
+	/** Never-run standing verifier auto-added to keep the mandatory reviewer. */
+	autoVerifier?: boolean;
 }
 
 interface SwarmMemberView {
 	name: string;
-	role: "worker" | "researcher";
+	role: SwarmMemberRole;
 	state: SwarmMemberStatus;
 	cwd: string;
 	isolation: "shared" | "worktree";
@@ -123,7 +133,7 @@ interface SwarmTitlePlanInput {
 
 interface SwarmAddMemberInput {
 	name: string;
-	role?: "worker" | "researcher";
+	role?: SwarmMemberRole;
 	brief: string;
 	tasks?: string[];
 	cwd?: string;
@@ -156,7 +166,7 @@ export interface SwarmController {
 	start(ctx: ExtensionContext, options?: { title?: string; goal?: string; threads?: SwarmPlanThread[] }): Promise<SwarmSnapshot>;
 	end(reason?: string): Promise<void>;
 	setTitleAndPlan(input: SwarmTitlePlanInput): Promise<SwarmSnapshot>;
-	addMember(input: SwarmAddMemberInput, ctx: ExtensionContext): Promise<{ members: SwarmMemberView[]; posts: BoardPost[]; failures: string[] }>;
+	addMember(input: SwarmAddMemberInput, ctx: ExtensionContext): Promise<{ members: SwarmMemberView[]; posts: BoardPost[]; failures: string[]; autoVerifier?: SwarmMemberView }>;
 	switchMemberModel(input: SwarmModelSwitchInput, ctx: ExtensionContext): Promise<SwarmMemberView>;
 	retireMember(name: string): Promise<SwarmMemberView>;
 	channelOp(input: SwarmChannelOpInput): Promise<string>;
@@ -502,10 +512,10 @@ export function createSwarmController(
 		});
 
 		const result = await dispatchCore.startBackground(
-			member.role,
+			member.role === "worker" ? "worker" : "researcher",
 			member.brief,
 			member.cwd,
-			member.role === "researcher" ? "shared" : member.isolation,
+			member.role === "worker" ? member.isolation : "shared",
 			{
 				deliveryRoute: "background",
 				automaticIsolation: member.role === "worker" && !member.explicitIsolation,
@@ -961,10 +971,40 @@ export function createSwarmController(
 		return getSnapshot();
 	};
 
+
+	/** A verifier by role, or by the canonical name coordinators give it. */
+	const isVerifierMember = (member: SwarmMemberInternal): boolean =>
+		member.role === "verifier" || member.name === "verifier";
+
+	/** Every swarm keeps one nitpicking verifier. When the coordinator adds
+	 * authors first, a standing read-only verifier joins without a run and wakes
+	 * on the first @mention; an explicit verifier of the same name replaces it. */
+	const createStandingVerifier = (ctx: ExtensionContext): SwarmMemberInternal => {
+		let name = "verifier";
+		for (let index = 2; members.has(name); index++) name = "verifier-" + index;
+		return {
+			name,
+			role: "verifier",
+			state: "waiting",
+			cwd: resolve(ctx.cwd, "."),
+			isolation: "shared",
+			explicitIsolation: false,
+			channels: [DEFAULT_CHANNEL],
+			brief: STANDING_VERIFIER_BRIEF,
+			lastReadSeq: 0,
+			lastPostSeq: 0,
+			lastMentionedSeq: 0,
+			createdAt: new Date().toISOString(),
+			pendingWake: false,
+			autoVerifier: true,
+		};
+	};
+
 	const addMember = async (
+
 		input: SwarmAddMemberInput,
 		ctx: ExtensionContext,
-	): Promise<{ members: SwarmMemberView[]; posts: BoardPost[]; failures: string[] }> => {
+	): Promise<{ members: SwarmMemberView[]; posts: BoardPost[]; failures: string[]; autoVerifier?: SwarmMemberView }> => {
 		const dir = requireActive();
 		lastCtx = ctx;
 		const role = input.role ?? "worker";
@@ -995,9 +1035,12 @@ export function createSwarmController(
 			specs = [{ name: baseName, briefText: brief }];
 		}
 
+
 		for (const spec of specs) {
 			const existing = members.get(spec.name);
-			if (existing) {
+			// A never-run standing verifier yields its name to an explicit member.
+			const yields = existing?.autoVerifier === true && existing.state === "waiting" && !existing.sessionId;
+			if (existing && !yields) {
 				throw new Error(
 					existing.state === "retired"
 						? 'Member "@' + spec.name + '" was already retired; retired names cannot be reused.'
@@ -1006,11 +1049,11 @@ export function createSwarmController(
 			}
 		}
 
-		if (role === "researcher" && input.isolation === "worktree") {
-			throw new Error('Researcher member "@' + baseName + '" is read-only; worktree isolation is available only for worker members.');
+		if (role !== "worker" && input.isolation === "worktree") {
+			throw new Error('Member "@' + baseName + '" has the read-only role "' + role + '"; worktree isolation is available only for worker members.');
 		}
 		const explicitIsolation = role === "worker" && input.isolation !== undefined;
-		const isolation: "shared" | "worktree" = role === "researcher" ? "shared" : (input.isolation ?? "worktree");
+		const isolation: "shared" | "worktree" = role === "worker" ? (input.isolation ?? "worktree") : "shared";
 
 		const requestedChannels = [...new Set((input.channels ?? []).map((ch) => ch.trim().toLowerCase()).filter(Boolean))];
 		for (const ch of requestedChannels) {
@@ -1076,24 +1119,46 @@ export function createSwarmController(
 					sessionId = forkSourceSessionId;
 					runtime.retainSession({ sessionDir, sessionId });
 				}
-				const member: SwarmMemberInternal = {
-					name: spec.name,
-					role,
-					state: "queued",
-					cwd: memberCwd,
-					isolation,
-					explicitIsolation,
-					channels: [...memberChannels],
-					...(validatedModel ? { modelOverride: validatedModel, effectiveModel: validatedModel } : {}),
-					...(input.thinking ? { thinking: input.thinking } : {}),
-					brief: spec.briefText,
-					lastReadSeq: 0,
-					lastPostSeq: 0,
-					lastMentionedSeq: 0,
-					createdAt: nowIso,
-					pendingWake: false,
-					...(sessionId && sessionDir ? { sessionId, sessionDir } : {}),
-				};
+
+				// Adopt the standing verifier in place when the coordinator names its own.
+				const standing = members.get(spec.name);
+				const member: SwarmMemberInternal = standing?.autoVerifier === true && standing.state === "waiting" && !standing.sessionId
+					? standing
+					: {
+						name: spec.name,
+						role,
+						state: "queued",
+						cwd: memberCwd,
+						isolation,
+						explicitIsolation,
+						channels: [...memberChannels],
+						brief: spec.briefText,
+						lastReadSeq: 0,
+						lastPostSeq: 0,
+						lastMentionedSeq: 0,
+						createdAt: nowIso,
+						pendingWake: false,
+					};
+				member.role = role;
+				member.state = "queued";
+				member.cwd = memberCwd;
+				member.isolation = isolation;
+				member.explicitIsolation = explicitIsolation;
+				member.channels = [...memberChannels];
+				member.brief = spec.briefText;
+				member.lastReadSeq = 0;
+				member.lastPostSeq = 0;
+				member.lastMentionedSeq = 0;
+				member.modelOverride = validatedModel;
+				member.effectiveModel = validatedModel;
+				member.thinking = input.thinking;
+				member.pendingWake = false;
+				member.lastError = undefined;
+				member.autoVerifier = false;
+				if (sessionId && sessionDir) {
+					member.sessionId = sessionId;
+					member.sessionDir = sessionDir;
+				}
 				members.set(member.name, member);
 				created.push(member);
 			}
@@ -1150,13 +1215,23 @@ export function createSwarmController(
 				failures.push("@" + member.name + ": " + member.lastError);
 			}
 		}
+
 		await persistMembers();
+		let autoVerifier: SwarmMemberView | undefined;
+		if (role !== "verifier" && ![...members.values()].some((m) => isVerifierMember(m) && m.state !== "retired")) {
+			const verifier = createStandingVerifier(ctx);
+			members.set(verifier.name, verifier);
+			await persistMembers();
+			notifyListeners();
+			autoVerifier = toMemberView(verifier);
+		}
 		return {
 			members: created.map(toMemberView),
 			posts,
 			failures,
+			...(autoVerifier ? { autoVerifier } : {}),
 		};
-		};
+	};
 
 	const switchMemberModel = async (input: SwarmModelSwitchInput, ctx: ExtensionContext): Promise<SwarmMemberView> => {
 		requireActive();
@@ -1195,6 +1270,12 @@ export function createSwarmController(
 		const member = members.get(memberName);
 		if (!member) throw new Error('Unknown swarm member "@' + memberName + '".');
 		if (member.state === "retired") return toMemberView(member);
+		if (isVerifierMember(member)) {
+			const remaining = [...members.values()].filter((m) => m !== member && m.state !== "retired");
+			if (remaining.length > 0 && !remaining.some(isVerifierMember)) {
+				throw new Error('A swarm must keep a verifier: "@' + memberName + '" is the only one left. Add another verifier before retiring it.');
+			}
+		}
 
 		const runId = member.activeRunId;
 		member.state = "retired";

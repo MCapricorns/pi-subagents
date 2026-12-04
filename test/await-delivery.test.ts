@@ -444,3 +444,18 @@ for (const name of ["subagent", "subagent_message"]) {
 		});
 	});
 }
+it("gives parallel previews distinct titles", async () => {
+	const h = await harness();
+	try {
+		const preview = h.renderDispatchCall({ tasks: [
+			{ agent: "researcher", task: "In repo /Users/dev/my-project, trace how login works in src/auth.ts." },
+			{ agent: "researcher", task: "In repo /Users/dev/my-project, trace how billing works in src/billing.ts." },
+			{ agent: "worker", task: "Read-only audit of src/presentation/panel-ui.ts: check keyboard navigation." },
+			{ agent: "worker", task: "Read-only audit of src/presentation/panel-ui.ts: check ANSI width clipping." },
+		] });
+		assert.match(preview, /src\/auth\.ts/u);
+		assert.match(preview, /src\/billing\.ts/u);
+		assert.match(preview, /keyboard navigation/u);
+		assert.match(preview, /ANSI width clipping/u);
+	} finally { await h.cleanup(); }
+});

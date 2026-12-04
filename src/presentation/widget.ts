@@ -3,7 +3,7 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
-	formatElapsed, formatTaskSummary,
+	formatElapsed, formatTaskSummary, runLabel,
 	isRunActiveStatus, monitor, statusIcon, statusLabel, type RunView,
 } from "./monitor.ts";
 import { formatSwarmWidgetSummary } from "../swarm/board-ui.ts";
@@ -93,9 +93,13 @@ function detailLine(run: RunView, theme: Theme, width: number): string | undefin
 
 function runRow(run: RunView, theme: Theme, width: number, now: number): TaskRow {
 	const state = statusLabel(run);
-	const label = run.label ?? formatTaskSummary(run.task, Math.max(1, width - 18));
+	const label = run.label ?? runLabel(run.task, { maxWidth: Math.max(1, width - 18), cwd: run.cwd });
 	const narrowState = width < 60 && state !== "running" ? " · " + state : "";
-	const identity = statusIcon(state === "applying" ? "running" : run.status, theme) + " " + theme.fg("dim", "#" + run.id) + " " + run.agent + narrowState + " · " + label;
+
+	// A Swarm member run shows its mode, not the child role it happens to use.
+	const agent = run.explicitLabel ? "swarm" : run.agent;
+	const identity = statusIcon(state === "applying" ? "running" : run.status, theme) + " " + theme.fg("dim", "#" + run.id) + " " + agent + narrowState + " · " + label;
+
 	const elapsed = formatElapsed(run, now);
 	const primary = splitLine(identity, primaryRightBlock(run, state, elapsed, width), theme, width);
 	return {

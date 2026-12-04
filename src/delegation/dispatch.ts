@@ -18,9 +18,10 @@ import { formatExpandedBrief, formatUsage } from "../presentation/format.ts";
 import {
 	formatTaskSummary,
 	formatWorktreeStatus,
+	resolveRunLabels,
 	statusIcon,
 } from "../presentation/monitor.ts";
-import { duplicateDispatchRemedy, findDuplicateDispatch, formatPhaseLeaseReceipt } from "./prompt.ts";
+import { duplicateDispatchRemedy, findDuplicateDispatch, formatPhaseLeaseReceipt, formatSwarmEscalationHint } from "./prompt.ts";
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
 import { awaitRunResultsAndFinalize, SubagentWaitSchema } from "../lifecycle/await-results.ts";
 import { createDispatchCore, type DispatchCore } from "../lifecycle/dispatch-core.ts";
@@ -327,7 +328,12 @@ export function registerSubagentTool(
 				const failureNotes = failures.length ? `\n\nLaunch failures (retry only these):\n${failures.join("\n")}` : "";
 				const mergeNotes = launch.notes.length ? `${wait ? "\n\n" : "\n"}${launch.notes.join("\n")}` : "";
 				const details = makeDetails(mode)(results);
-				if (!wait) return { content: [{ type: "text", text: formatPhaseLeaseReceipt(ids, runtime.threads) + mergeNotes + failureNotes }], details };
+
+				if (!wait) {
+					const swarmHint = formatSwarmEscalationHint(ids.length);
+					return { content: [{ type: "text", text: formatPhaseLeaseReceipt(ids, runtime.threads) + swarmHint + mergeNotes + failureNotes }], details };
+				}
+
 
 				const awaited = await awaitRunResultsAndFinalize(runtime, ids, signal, ctx.cwd, ctx, {
 					mode: ctx.hasUI === false ? "all" : "first",
@@ -353,13 +359,22 @@ export function registerSubagentTool(
 			}
 		},
 
+
 		renderCall(args, theme, { expanded, cwd }) {
 			const title = theme.fg("toolTitle", theme.bold("subagent "));
 			const batch = Array.isArray(args.tasks) ? args.tasks : undefined;
 			const lines = batch ? [title + theme.fg("accent", `parallel (${batch.length})`)] : [];
-			const baseCwd = expanded ? resolve(cwd, typeof args.cwd === "string" ? args.cwd : ".") : "";
+			const baseCwd = resolve(cwd, typeof args.cwd === "string" ? args.cwd : ".");
 			// Pi renders streamed arguments before schema validation, including incomplete batch entries.
-			for (const item of (batch ?? [args]).slice(0, MAX_CONCURRENT_SUBAGENTS)) {
+			const items = (batch ?? [args]).slice(0, MAX_CONCURRENT_SUBAGENTS);
+			const itemCwd = (item: { cwd?: unknown } | undefined): string =>
+				batch && typeof item?.cwd === "string" ? resolve(baseCwd, item.cwd) : baseCwd;
+			// Collapsed rows are cut together, so parallel tasks never share a preview.
+			const previews = resolveRunLabels(items.map((item) => ({
+				task: typeof item?.task === "string" ? item.task : "",
+				cwd: itemCwd(item),
+			})), { maxWidth: batch ? 48 : 60, preview: true });
+			items.forEach((item, index) => {
 				const role = typeof item?.agent === "string" ? stripVTControlCharacters(item.agent) : "…";
 				const task = typeof item?.task === "string" ? item.task : "";
 				const isolation = item?.isolation ?? args.isolation;
@@ -368,14 +383,13 @@ export function registerSubagentTool(
 					: (isolation === "shared" || (expanded && role === "researcher")) ? "shared" : "";
 				const heading = (batch ? "  " : title) + theme.fg("accent", role) + (badge ? theme.fg("dim", ` [${badge}]`) : "");
 				if (expanded) {
-					const directory = batch && typeof item?.cwd === "string" ? resolve(baseCwd, item.cwd) : baseCwd;
-					lines.push(heading + theme.fg("dim", ` · ${stripVTControlCharacters(directory)}`));
+					lines.push(heading + theme.fg("dim", ` · ${stripVTControlCharacters(itemCwd(item))}`));
 					if (task) lines.push(formatExpandedBrief(task));
 				} else {
-					const preview = formatTaskSummary(task, batch ? 48 : 60);
+					const preview = previews[index] ?? "";
 					lines.push(heading + (preview ? " " + theme.fg("dim", preview) : ""));
 				}
-			}
+			});
 			if (batch && batch.length > MAX_CONCURRENT_SUBAGENTS) lines.push(theme.fg("dim", `  … +${batch.length - MAX_CONCURRENT_SUBAGENTS} more`));
 			if (expanded) return new Text(lines.join("\n"), 0, 0);
 			const card = new Container();

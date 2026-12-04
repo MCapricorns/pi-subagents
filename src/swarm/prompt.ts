@@ -14,7 +14,7 @@ export const SWARM_SECTION = "swarm";
 
 interface SwarmPromptMemberSummary {
 	name: string;
-	role: "worker" | "researcher";
+	role: "worker" | "researcher" | "verifier";
 	state: string;
 	channels: readonly string[];
 }
@@ -43,12 +43,14 @@ export function buildSwarmCoordinatorSection(
 	const rules = [
 		"You are the coordinator. Do not do technical work (code, research, builds, tests, reviews); delegate to named swarm members and keep your turns short.",
 		'Set `title`, `goal`, and `threads` early via `swarm({ action: "title", ... })`.',
-		'Add lean disjoint workers (`role: "worker"`, auto Git worktree) plus one read-only verifier (`role: "researcher"`) per 2–4 workers ("verifier reports, author fixes").',
+
+		'Add lean disjoint workers (`role: "worker"`, auto Git worktree). Every swarm keeps a nitpicking verifier (`role: "verifier"`, read-only; one per 2–4 workers) — "verifier reports, author fixes". One is auto-added with the first member when you do not add it yourself.',
+
 		"Write public, self-contained briefs with `Owned paths:`, acceptance criteria, checks, and who to `@mention` next (`@verifier` or `@coordinator [done]`).",
 		"Cite prior board posts by `#seq` instead of copy-pasting. Treat `@name` as a wake doorbell, never a CC; `@#channel` wakes subscribers, `@all` wakes everyone.",
 		"Never poll `swarm_board` — Pi wakes you automatically on `@coordinator`, `@all`, `@#channel`, or `[stall]`.",
 		'Switch failed or quota-exhausted members in place with `swarm({ action: "model", ... })` (keeps their retained session); retire finished members with `action: "retire"`.',
-		'When all work is verified, post `[done] <summary>` (no `@` mentions) via `swarm_post`, call `swarm({ action: "end" })`, then present the final answer.',
+		'When the verifier approved all work, post `[done] <summary>` (no `@` mentions) via `swarm_post`, call `swarm({ action: "end" })`, then present the final answer.',
 		...(options.codemodeActive
 			? ["Call `swarm`, `swarm_post`, and `swarm_board` directly, never inside `codemode`."]
 			: []),
@@ -95,7 +97,7 @@ export function installSwarmSections(
 
 export interface SwarmWorkerPromptInput {
 	memberName: string;
-	role: "worker" | "researcher";
+	role: "worker" | "researcher" | "verifier";
 	channels: readonly string[];
 	primaryChannel: string;
 	title: string;
@@ -104,9 +106,11 @@ export interface SwarmWorkerPromptInput {
 /** Crisp `<swarm_worker>` contract appended to every Swarm member child. */
 export function buildSwarmWorkerPrompt(input: SwarmWorkerPromptInput): string {
 	const channelList = input.channels.map((ch) => `#${ch}`).join(", ");
-	const roleNote = input.role === "researcher"
-		? "You are read-only on repository files and commands; report verified findings and defects clearly so the author can fix them."
-		: "Make bounded, verified edits in your owned paths and run the requested checks before reporting done.";
+	const roleNote = input.role === "verifier"
+		? "You are the swarm's verifier: read-only on files and commands. Hunt for defects, unverified claims, missing checks, and edge cases in each author's delivered work; cite evidence (paths, #seq posts, command output) and tag the author with the exact fix required. Never edit files, and never approve on trust."
+		: input.role === "researcher"
+			? "You are read-only on repository files and commands; report verified findings and defects clearly so the author can fix them."
+			: "Make bounded, verified edits in your owned paths and run the requested checks before reporting done.";
 	return [
 		"<swarm_worker>",
 		`Identity: @${input.memberName} (${input.role}) in swarm "${clipText(input.title || "Swarm", 80)}".`,

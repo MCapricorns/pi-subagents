@@ -66,8 +66,9 @@ describe("session-start recovery announcements", () => {
 				ui: { notify: (message: string) => notices.push(message) },
 			} as unknown as ExtensionContext);
 			assert.deepEqual((await loadConfig(configPath)).worker.model, "test/outside");
-			assert.equal(notices.length, 1);
-			assert.match(notices[0]!, /worker model test\/outside is unavailable.*preserved and dispatch is paused.*\/scoped-models/u);
+			const warnings = notices.filter((message) => !/is new here/u.test(message));
+			assert.equal(warnings.length, 1);
+			assert.match(warnings[0]!, /worker model test\/outside is unavailable.*preserved and dispatch is paused.*\/scoped-models/u);
 		} finally { await runtime.shutdown(); await rm(getSubagentsRoot(configPath), { recursive: true, force: true }); await rm(root, { recursive: true, force: true }); }
 	});
 
@@ -93,8 +94,9 @@ describe("session-start recovery announcements", () => {
 					ui: { notify: (message: string) => notices.push(message) },
 				} as unknown as ExtensionContext);
 				assert.equal(await readFile(configPath, "utf8"), broken);
-				assert.equal(notices.length, 1);
-				assert.match(notices[0]!, /Dispatch is paused/u);
+				const warnings = notices.filter((message) => !/is new here/u.test(message));
+				assert.equal(warnings.length, 1);
+				assert.match(warnings[0]!, /Dispatch is paused/u);
 			} finally { await runtime.shutdown(); await rm(getSubagentsRoot(configPath), { recursive: true, force: true }); await rm(root, { recursive: true, force: true }); }
 		});
 	}

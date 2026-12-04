@@ -334,7 +334,7 @@ export default function (pi: ExtensionAPI): void {
 			const snap = await swarmController.start(ctx, { goal: trimmed });
 			ctx.ui.notify(`Swarm mode started: ${snap.title}. Use /swarm board to inspect or /swarm end to finish.`, "info");
 			pi.sendUserMessage(
-				`Swarm mode is active for the following goal. Set the title/plan with swarm({ action: "title", ... }), add lean disjoint workers and a read-only researcher verifier, coordinate over the board, post [done] <summary> when verified, and call swarm({ action: "end" }).\n\nGoal: ${trimmed}`,
+				`Swarm mode is active for the following goal. Set the title/plan with swarm({ action: "title", ... }), add lean disjoint workers, let the mandatory nitpicking verifier (role: "verifier", auto-added if you skip it) review their work, coordinate over the board, post [done] <summary> once the verifier approved, and call swarm({ action: "end" }).\n\nGoal: ${trimmed}`,
 				{ deliverAs: "followUp" },
 			);
 		},

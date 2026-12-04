@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 import { formatCompletionBlock, RESULT_LINE_CHARS } from "../src/presentation/format.ts";
 import { emptyUsage } from "../src/execution/run-control.ts";
 import type { SingleResult } from "../src/execution/spawn.ts";
-import { formatTaskSummary, runLabel } from "../src/presentation/monitor.ts";
+import { formatTaskSummary, resolveRunLabels, runLabel } from "../src/presentation/monitor.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
 
 function answer(text: string): SingleResult {
@@ -162,6 +162,55 @@ describe("formatCompletionBlock", () => {
 			assert.match(charBlock, /Result could not be saved/i);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+describe("concurrent run labels", () => {
+	it("ignores workspace roots, prose pairs, property accesses, and URLs", () => {
+		assert.equal(runLabel("Audit D:\\repo\\app. Inspect src/auth/login.ts"), "src/auth/login.ts");
+		assert.equal(runLabel("In repo /Users/dev/my-project, trace src/billing.ts"), "src/billing.ts");
+		assert.equal(runLabel("Audit read/write behavior in src/store.ts"), "src/store.ts");
+		assert.equal(runLabel("Fix run.label handling"), "Fix run.label handling");
+		assert.equal(runLabel("See https://a.b/c now"), "See https://a.b/c now");
+		assert.equal(runLabel("D:\\repo\\src\\a.ts and D:\\repo\\src\\b.ts", { cwd: "D:\\repo" }), "src\\a.ts");
+	});
+
+	it("gives every sibling shown together a distinct title inside the budget", () => {
+		for (const group of [
+			["检查 pi-subagents 里的面板渲染逻辑，定位标题重复问题", "检查 pi-subagents 里的任务调度逻辑，定位并发锁死问题", "检查 pi-subagents 里的临时目录清理逻辑，定位泄漏问题"],
+			["Read-only audit of src/presentation/panel-ui.ts: check keyboard navigation.", "Read-only audit of src/presentation/panel-ui.ts: check ANSI width clipping.", "Read-only audit of src/presentation/panel-ui.ts: check Swarm tab refresh."],
+			["Research best practices for TypeScript strict mode in mono-repo setups.", "Research best practices for Node test runner in mono-repo setups.", "Research best practices for ESLint flat config in mono-repo setups."],
+			["检查当前项目中关于用户认证登录流程的边界条件与错误处理逻辑", "检查当前项目中关于用户认证登录流程的边界条件与错误处理机制"],
+		]) {
+			const labels = resolveRunLabels(group.map((task) => ({ task })));
+			assert.equal(new Set(labels.map((label) => label.toLowerCase())).size, group.length, labels.join(" | "));
+			for (const label of labels) {
+				assert.ok(visibleWidth(label) <= 32, label);
+				assert.doesNotMatch(label, /\x1b/u);
+			}
+		}
+	});
+
+	it("keeps explicit labels, tells identical briefs apart by folder, and stays inside any width", () => {
+		assert.deepEqual(resolveRunLabels([{ task: "anything", explicitLabel: "@parser" }, { task: "anything" }]), ["@parser", "anything"]);
+		assert.deepEqual(resolveRunLabels([{ task: "Inspect package", cwd: "/repo/api" }, { task: "Inspect package", cwd: "/repo/web" }]), ["Inspect package (api)", "Inspect package (web)"]);
+
+		const previews = resolveRunLabels([
+			{ task: "Fix the cache in src/cache.ts.\nKeep unrelated keys.\nRun the regression suite." },
+			{ task: "检查哪些入口会读取派遣结果，并列出每个入口所在的文件和调用位置。" },
+		], { maxWidth: 48, preview: true });
+		assert.equal(previews[0], "Fix the cache in src/cache.ts.");
+		assert.doesNotMatch(previews.join("\n"), /Run the regression suite/u);
+		assert.match(previews[1]!, /^检查哪些入口/u);
+		assert.ok(visibleWidth(previews[1]!) <= 48);
+
+		for (const width of [1, 4, 12, 32, 60]) {
+			for (const label of resolveRunLabels([
+				{ task: "修复 src/认证配置.ts 与 👩‍💻 宽度" },
+				{ task: "修复 src/认证配置.ts 与 👩‍💻 高度" },
+			], { maxWidth: width })) {
+				assert.ok(visibleWidth(label) <= width, `${width}: ${label}`);
+			}
 		}
 	});
 });
