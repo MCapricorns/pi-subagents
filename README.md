@@ -18,7 +18,7 @@ Subagent delegation for [Pi](https://github.com/earendil-works/pi): the main mod
 - **Runs in parallel.** Up to five at once. Each worker edits its own Git worktree, so they cannot step on each other.
 - **Results come back as files.** Each run saves its full output and sends a short summary, so the main model reads results as they land.
 - **Fixes go to the same run.** A finished run keeps its session, so a correction continues it instead of starting over.
-- **Swarm mode for big jobs.** Named members coordinate on a shared board, and every Swarm keeps a nitpicking verifier.
+- **Swarm mode for big jobs.** Three or more live runs switch to it automatically. Named members coordinate on a shared board, and every Swarm keeps a nitpicking verifier.
 
 It saves main-model usage, not total tokens. Briefs, separate contexts, and review cost tokens too.
 
@@ -75,7 +75,7 @@ Subagents never delegate, commit, push, or release.
 | Tool | What it does |
 | --- | --- |
 | `subagent({ agent, task })` / `subagent({ tasks })` | Start one run, or up to five independent ones |
-| `subagent_status({ id })` | Progress, result, session, and recovery details; omit `id` to list all |
+| `subagent_status({ id })` | Progress, result, session, and worktree integration details; omit `id` to list all |
 | `subagent_message({ id, message })` | Steer a running run, or give a finished one its next step |
 
 - Runs start in the background and wake main when they finish. `wait: true` returns on the first finished run and leaves the rest running.
@@ -87,7 +87,7 @@ Subagents never delegate, commit, push, or release.
 
 Use it when one or two runs are not enough: three or more parallel streams, or work that needs an author and an independent reviewer.
 
-- **Start:** `/swarm <goal>`, or let main call `swarm({ action: "start", title, goal })`.
+- **Start:** by itself, as soon as a `subagent` call would leave three or more runs live; those tasks become named members. `/swarm <goal>` starts it by hand, and main can call `swarm({ action: "start", title, goal })` to set up the board first. A `subagent` call with `swarm: false` keeps plain runs.
 - **Members:** named `worker`, `researcher`, and `verifier` runs talk on a shared board with `@mention` wakeups and channels.
 - **A verifier is mandatory.** The verifier is read-only, hunts for defects and unverified claims, and tags the author with the fix. If you add authors first, a standing `@verifier` joins by itself and wakes on the first mention. The last verifier cannot be retired while other members remain.
 - **Finish:** post `[done] <summary>`, then `/swarm end` to stop members and bring back the normal tools.
@@ -100,14 +100,14 @@ Use it when one or two runs are not enough: three or more parallel streams, or w
 
 ## Panel and widget
 
-- **Alt+S** (or `/subagents`, `/swarm board`) opens the panel: `↑`/`↓` or `j`/`k` to move, Enter for details, Esc to go back, `q` to close. In Swarm mode, Tab or `1`–`3` switch Overview, Board, and Members.
+- **Alt+S** (or `/swarm board`) opens the panel: `↑`/`↓` or `j`/`k` to move, Enter for details, Esc to go back, `q` to close. In Swarm mode, Tab or `1`–`3` switch Overview, Board, and Members.
 - The widget above the editor shows up to four running jobs and what each is doing right now. Every row has its own title, so parallel runs never look the same.
 
 ## Isolation and stopping
 
 - Workers edit a temporary Git worktree by default; researchers stay read-only in your folder. Force a mode with `isolation: "worktree" | "shared"`.
 - Worktree changes apply one at a time per repository. If applying fails, the patch and worktree are kept and shown at startup.
-- **Escape** stops unfinished runs and keeps finished results for your next message. `/subagents-stop [id|all]` does the same from the background. `/tree` stops runs and drops their results; quitting saves interrupted work for recovery.
+- **Escape** stops unfinished runs and keeps finished results for your next message. `/subagents-stop [id|all]` does the same from the background. `/tree` stops runs and drops their results; quitting stops unfinished runs and keeps nothing from them.
 - A run with no activity for 30 minutes is stopped.
 - Subagents never approve confirmation dialogs on their own.
 
@@ -115,7 +115,7 @@ Use it when one or two runs are not enough: three or more parallel streams, or w
 
 Runtime files live in your OS temp folder (`<tmpdir>/ferris-pi-subagents-<scope>/`), grouped per project. `~/.pi/agent/` keeps only `pi-subagents.json`.
 
-- Old sessions, result files, and idle project folders are cleaned up automatically. Live runs and recovery artifacts are never deleted.
+- Old sessions, result files, and idle project folders are cleaned up automatically. Live runs and artifacts kept after a failed worktree integration are never deleted.
 - `/subagents-cleanup dry-run` reports usage; `/subagents-cleanup` reclaims what is no longer needed.
 
 ## Development

@@ -2,7 +2,7 @@
 
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -44,6 +44,23 @@ function isLiveOwnerName(owner: string): boolean {
 	const match = /^(\d+)-(\d+)-[0-9a-f-]+$/.exec(owner);
 	if (!match) return true;
 	return isSameBoot(Number(match[2])) && isProcessAlive(Number(match[1]));
+}
+
+/** True while a live process may hold the manifest's cross-process lock, so a
+ * caller never removes a lock another window still uses. A missing lock
+ * directory means nobody holds it; unreadable or unrecognized markers count as live. */
+export function hasLiveManifestLock(path: string): boolean {
+	const lockDir = `${path}.lock`;
+	let owners: string[];
+	let mtimeMs: number;
+	try {
+		owners = readdirSync(lockDir);
+		mtimeMs = statSync(lockDir).mtimeMs;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ENOENT";
+	}
+	if (owners.length === 0) return Date.now() - mtimeMs < EMPTY_LOCK_MAX_AGE_MS;
+	return owners.some((owner) => isLiveOwnerName(owner));
 }
 
 async function releaseLock(lockDir: string, owner: string): Promise<void> {

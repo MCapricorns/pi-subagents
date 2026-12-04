@@ -3,11 +3,10 @@ name: swarm
 description: >-
   Coordinate a parallel multi-agent Swarm over a shared message board with named
   workers, a mandatory nitpicking verifier, @mention wakeups, and Git worktree isolation.
-  Escalate to Swarm mode ONLY for high-complexity work: 3+ genuinely independent
-  parallel streams, or multi-module/multi-phase tasks needing dedicated author
-  and independent verifier loops over a shared board. Do not use for
-  quick lookups, 1–2 file edits, or tasks that 1–2 normal subagent runs handle
-  cleanly.
+  A `subagent` call that would leave 3+ runs live escalates here automatically;
+  start Swarm by hand only to set up the board before any member exists.
+  Do not use for quick lookups, 1–2 file edits, or tasks that 1–2 normal
+  subagent runs handle cleanly.
 ---
 
 # Swarm Mode Coordinator Guide
@@ -17,12 +16,16 @@ specialists coordinating over a shared board with independent verification.
 
 ## 1. Starting and Ending a Swarm
 
-Swarm mode can be started in two ways:
+Swarm mode starts in three ways:
 
+- **Automatic (fan-out):** a `subagent` call that would leave 3+ runs live
+  escalates: the tasks become named members (`@researcher-1`, `@worker-1`, ...)
+  and the standing verifier joins. Pass `swarm: false` on that call to keep
+  plain one-shot runs.
 - **Manual (user-triggered):** `/swarm <goal>` or `/skill:swarm <goal>`.
-- **Automatic (model-triggered):** call `swarm({ action: "start", title, goal, threads })`
-  only when the task genuinely crosses the complexity threshold (3+ independent
-  streams, or multi-module work requiring author + independent verifier loops).
+- **By hand (model-triggered):** call `swarm({ action: "start", title, goal, threads })`
+  to set up the board and plan before any member exists, then add members with
+  `swarm({ action: "add", ... })`.
 
 Starting Swarm mode activates `swarm_post` and `swarm_board` and pauses normal
 `subagent*` tools until the Swarm ends.

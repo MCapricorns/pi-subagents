@@ -6,7 +6,6 @@ import type { SingleResult } from "../execution/spawn.ts";
 import { persistRecoveryRecords, recoveryRecordFromFinalization, removeRecoveryRecord } from "../isolation/recovery.ts";
 import type { WorktreeFinalization } from "../isolation/worktree.ts";
 import { monitor } from "../presentation/monitor.ts";
-import { removeThreadRecord } from "./durable.ts";
 import { clearThreadLease } from "./lease-guard.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
 import { isActiveThread, quiesced } from "./thread-shared.ts";
@@ -114,11 +113,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		let wrotePendingRecovery = false;
 		let retainedId: string | undefined;
 		let pendingId: string | undefined;
-		if (
-			wasQueued ||
-			previousState === "parked" ||
-			!runtime.settledRuns.has(runId)
-		) {
+		if (wasQueued || !runtime.settledRuns.has(runId)) {
 			const prior = thread.lastResult;
 			// A settled child already produced its real result; stopping during
 			// integration retires the run but must not relabel finished work.
@@ -190,9 +185,6 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		clearThreadLease(runtime, runId);
 		monitor.removeRun(runId);
 		if (ready) runtime.retireThreadSession(thread);
-		// The destructive retire removes the durable record with the session;
-		// a stopped run id never resurrects.
-		if (thread.durableId) await removeThreadRecord(runtime.configPath, thread.durableId, thread.cwd).catch(() => undefined);
 		// Returning from a bounded stop retires context, but cannot release a
 		// writer or phase lease while a child or Git tail can still change files.
 		void Promise.allSettled([interruption.stopping, completion, finalizationCompletion]).then(async ([, , finalizationOutcome]) => {

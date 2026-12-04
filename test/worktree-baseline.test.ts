@@ -10,8 +10,6 @@ import { runCommand, type CommandRunner } from "../src/isolation/git-command.ts"
 import {
 	createWorktreeIsolation,
 	isPathInside,
-	restoreWorktreeIsolation,
-	worktreeSnapshot,
 	type WorktreeIsolation,
 } from "../src/isolation/worktree.ts";
 
@@ -94,16 +92,11 @@ describe("worktree caller baselines (real Git)", () => {
 			assert.equal(existsSync(join(worktree.worktreePath, "ignored.txt")), false);
 			assert.deepEqual(await callerState(repository), before);
 			assert.equal(await git(worktree.worktreePath, "rev-parse", "HEAD"), worktree.head);
-			assert.equal(worktree.integrationBaseHead, worktree.head);
 			assert.notEqual(worktree.head, before.head);
 			assert.equal(await git(repository, "rev-parse", worktree.head + "^"), before.head);
 			assert.equal(await pendingChanges(worktree), "");
 
-			const snapshot = worktreeSnapshot(worktree)!;
-			const restored = await restoreWorktreeIsolation(snapshot);
-			assert.ok(restored);
-			assert.equal(await pendingChanges(restored), "");
-			assert.deepEqual(await restored.finalize(), { status: "no_changes", integrated: false, hadChanges: false });
+			assert.deepEqual(await worktree.finalize(), { status: "no_changes", integrated: false, hadChanges: false });
 			assert.equal(existsSync(worktree.tempDir), false);
 			assert.deepEqual(await callerState(repository), before);
 			assert.equal(await readFile(join(repository, "tracked.txt"), "utf8"), "staged and unstaged version\n");
@@ -132,12 +125,6 @@ describe("worktree caller baselines (real Git)", () => {
 			assert.equal((await second.finalize()).status, "integrated");
 			assert.equal(await readFile(join(repository, "module.ts"), "utf8"), moduleB);
 			assert.deepEqual(await callerState(repository), before);
-			const snapshot = worktreeSnapshot(second)!;
-			const restored = await restoreWorktreeIsolation(snapshot);
-			assert.ok(restored);
-			assert.deepEqual(worktreeSnapshot(restored), snapshot, "a restored snapshot keeps its settled state");
-			assert.deepEqual(await restored.finalize(), { status: "integrated", integrated: true, hadChanges: true });
-			assert.equal(await readFile(join(repository, "module.ts"), "utf8"), moduleB);
 		});
 	});
 

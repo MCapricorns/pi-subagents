@@ -81,7 +81,7 @@ it("resets old settings and installs live orchestration without changing the sta
 	assert.deepEqual(await loadConfig(configPath), DEFAULT_CONFIG);
 	assert.ok(notices.some((message) => /replaced your older-format settings with defaults.*subagents-setup/u.test(message)));
 	assert.equal(await readFile(evidence, "utf8"), "preserved evidence");
-	assert.deepEqual(commands, ["subagents", "subagents-setup", "subagents-cleanup", "subagents-stop", "swarm"]);
+	assert.deepEqual(commands, ["subagents-setup", "subagents-cleanup", "subagents-stop", "swarm"]);
 	assert.deepEqual(shortcuts, ["alt+s"]);
 
 	// The swarm skill stays loadable, but Pi's generated `/skill:swarm` never competes
@@ -93,7 +93,7 @@ it("resets old settings and installs live orchestration without changing the sta
 			items: [
 				{ value: "swarm", label: "swarm" },
 				{ value: "skill:swarm", label: "skill:swarm" },
-				{ value: "subagents", label: "subagents" },
+				{ value: "subagents-setup", label: "subagents-setup" },
 			],
 		}),
 		applyCompletion: () => ({ lines: [""], cursorLine: 0, cursorCol: 0 }),
@@ -101,7 +101,7 @@ it("resets old settings and installs live orchestration without changing the sta
 	const suggestions = await filtered.getSuggestions([""], 0, 0, { signal: new AbortController().signal });
 	assert.deepEqual(
 		suggestions!.items.map((item: { value: string }) => item.value),
-		["swarm", "subagents"],
+		["swarm", "subagents-setup"],
 		"skill:swarm is dropped from the / menu while /swarm and other commands stay",
 	);
 
@@ -119,7 +119,7 @@ it("resets old settings and installs live orchestration without changing the sta
 	const stable = sections[DELEGATION_SECTION];
 	assert.match(stable!, /Stay on planning, judgment, and review in main/u);
 	assert.match(stable!, /Main owns the plan, review, final checks, and the answer/u);
-	assert.match(stable!, /Escalate to Swarm/u, "swarm escalation line is included while swarm tool is active");
+	assert.match(stable!, /escalates to Swarm automatically/u, "swarm escalation line is included while swarm tool is active");
 	assert.doesNotMatch(stable!, /codemode/iu, "codemode guidance is omitted when codemode is inactive");
 	const subagentTool = tools.get("subagent");
 	assert.match(subagentTool.promptSnippet, /researcher.*worker, auto worktree/u, "the tool is listed in Pi's tools section with worktree info");

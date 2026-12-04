@@ -44,13 +44,17 @@ async function checkWorkerModel(
 	}
 }
 
-export function registerAnnouncements(pi: ExtensionAPI, runtime: SubagentRuntime): void {
+export function registerAnnouncements(
+	pi: ExtensionAPI,
+	runtime: SubagentRuntime,
+	options: { waitForStartup?: () => Promise<void> } = {},
+): void {
 	pi.on("session_start", async (_event, ctx) => {
 		const checkModels = ensureDefaultConfig(ctx, runtime.configPath).then(() => checkWorkerModel(ctx, runtime));
-		// Bootstrap runs on session_start and prunes expired recovery records first;
-		// wait for restore/prune before announcing recovery notices, while running model
-		// checks in parallel.
-		const notifyRecovery = runtime.durableRestore.then(() =>
+		// The startup sweep prunes expired recovery records first; wait for it so a
+		// notice never points at artifacts this session is about to reclaim, while
+		// running model checks in parallel.
+		const notifyRecovery = (options.waitForStartup?.() ?? Promise.resolve()).then(() =>
 			announceRecoveryRecords(runtime.configPath, ctx).catch((error) => {
 				// Recovery readers must fail closed for cleanup, but a failed notice
 				// must not prevent the rest of the session UI from being installed.
@@ -58,14 +62,6 @@ export function registerAnnouncements(pi: ExtensionAPI, runtime: SubagentRuntime
 			}),
 		);
 		await Promise.all([checkModels, notifyRecovery, announceVersionOnce(ctx, runtime.configPath)]);
-		if (!runtime.restoredNotified && runtime.restoredRunIds.length > 0) {
-			runtime.restoredNotified = true;
-			const ids = runtime.restoredRunIds.map((id) => `#${id}`).join(", ");
-			ctx.ui.notify(
-				`pi-subagents: restored ${runtime.restoredRunIds.length} interrupted run${runtime.restoredRunIds.length === 1 ? "" : "s"} (${ids}) for recovery. Ask main to check them and finish the work.`,
-				"info",
-			);
-		}
 		installActiveRunsWidget(ctx);
 	});
 

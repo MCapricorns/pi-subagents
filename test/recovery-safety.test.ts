@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir, uptime } from "node:os";
+import fsPromises, { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { describe, it } from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { describe, it, mock } from "node:test";
 import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
+import { measureDurableUsage } from "../src/isolation/cleanup.ts";
+import { withManifestMutation } from "../src/isolation/manifest-mutation.ts";
 import {
 	announceRecoveryRecords,
 	getRecoveryManifestPath,
@@ -15,31 +17,11 @@ import {
 	readRecoveryRecords,
 	type RecoveryRecord,
 } from "../src/isolation/recovery.ts";
+import { runStartupCleanup } from "../src/isolation/startup.ts";
 import { TEMP_OWNER_FILE_NAME } from "../src/isolation/temp-hygiene.ts";
-import { createWorktreeIsolation, worktreeSnapshot } from "../src/isolation/worktree.ts";
-import { monitor } from "../src/presentation/monitor.ts";
-import {
-	PARKED_RECORD_MAX_AGE_MS,
-	PROJECT_ROOT_MAX_AGE_MS,
-	getThreadsManifestPath,
-	pruneStaleProjectRoots,
-	pruneThreadRecords,
-	readThreadRecords,
-	type ThreadRecord,
-} from "../src/lifecycle/durable.ts";
-import { createRuntime } from "../src/lifecycle/runtime.ts";
-import { bootstrapDurableState, restoreDurableThreads } from "../src/lifecycle/thread-restore.ts";
+import { PROJECT_ROOT_MAX_AGE_MS, pruneStaleProjectRoots } from "../src/lifecycle/durable.ts";
 
 const execFileAsync = promisify(execFile);
-
-function fakePi(): ExtensionAPI {
-	return {
-		getActiveTools: () => [],
-		getAllTools: () => [],
-		on: () => undefined,
-		sendMessage: () => undefined,
-	} as unknown as ExtensionAPI;
-}
 
 async function createRepository(root: string): Promise<{ cwd: string; repository: string }> {
 	const repository = join(root, "repository");
@@ -52,31 +34,6 @@ async function createRepository(root: string): Promise<{ cwd: string; repository
 	await execFileAsync("git", ["add", "."], { cwd: repository });
 	await execFileAsync("git", ["commit", "-m", "initial"], { cwd: repository });
 	return { cwd, repository };
-}
-
-function threadRecord(cwd: string, overrides: Partial<ThreadRecord>): ThreadRecord {
-	const now = Date.now();
-	return {
-		durableId: "fixture-71", runId: 71,
-		createdAt: now,
-		updatedAt: now,
-		generation: 1,
-		agentName: "worker",
-		task: "recover safely",
-		cwd,
-		executionCwd: cwd,
-		isolation: "shared",
-		state: "parked",
-		elapsedMs: 10,
-		childPids: [],
-		...overrides,
-	};
-}
-
-async function writeThreadManifest(configPath: string, cwd: string, records: ThreadRecord[]): Promise<void> {
-	const path = getThreadsManifestPath(configPath, cwd);
-	await mkdir(dirname(path), { recursive: true });
-	await writeFile(path, `${JSON.stringify({ version: 1, records }, null, 2)}\n`, "utf8");
 }
 
 async function createManagedRecovery(
@@ -112,201 +69,6 @@ async function withFixture(run: (root: string, configPath: string) => Promise<vo
 		await rm(root, { recursive: true, force: true });
 	}
 }
-
-describe("interrupted work without a retained session", () => {
-	it("keeps isolated edits and allows final integration without changing the parent's index", async () => {
-		await withFixture(async (root, configPath) => {
-			const { cwd, repository } = await createRepository(root);
-			await execFileAsync("git", ["config", "core.autocrlf", "false"], { cwd: repository });
-			await writeFile(join(repository, "tracked.txt"), "parent staged edit\n", "utf8");
-			await execFileAsync("git", ["add", "tracked.txt"], { cwd: repository });
-			const indexBefore = (await execFileAsync("git", ["diff", "--cached"], { cwd: repository })).stdout;
-			const projectRoot = getProjectRoot(configPath, cwd);
-			const worktree = await createWorktreeIsolation(cwd, { tempBaseDir: join(projectRoot, "worktrees") });
-			const pendingFile = join(worktree.cwd, "pending.txt");
-			await writeFile(pendingFile, "unmerged child edit\n", "utf8");
-			const sessionDir = join(projectRoot, "sessions", "pi-subagent-session-missing");
-			await mkdir(sessionDir, { recursive: true });
-			const record = threadRecord(cwd, {
-				isolation: "worktree", executionCwd: worktree.cwd, worktree: worktreeSnapshot(worktree),
-				sessionId: "missing", sessionDir,
-			});
-			const runtime = createRuntime(fakePi(), configPath);
-			try {
-				await writeThreadManifest(configPath, cwd, [record]);
-				assert.equal((await readThreadRecords(configPath)).length, 1, "the recovery record must pass path validation");
-				const restored = await restoreDurableThreads(runtime, cwd);
-				assert.equal(existsSync(pendingFile), true, "a missing session must not delete unintegrated edits");
-				assert.deepEqual(restored, [71]);
-				const thread = runtime.threads.get(71)!;
-				assert.equal(thread.sessionId, record.sessionId);
-				assert.equal(thread.sessionDir, record.sessionDir, "validated recovery paths survive temporary file unavailability");
-				assert.equal((await thread.finalizeIsolation(thread.generation))?.status, "integrated");
-				assert.equal(await readFile(join(cwd, "pending.txt"), "utf8"), "unmerged child edit\n");
-				assert.equal((await execFileAsync("git", ["diff", "--cached"], { cwd: repository })).stdout, indexBefore);
-			} finally {
-				await runtime.shutdown();
-				await worktree.discard().catch(() => undefined);
-				monitor.clear();
-			}
-		});
-	});
-});
-
-describe("durable thread path validation", () => {
-	it("does not restore a forged external session and removes its record", async () => {
-		await withFixture(async (root, configPath) => {
-			const { cwd } = await createRepository(root);
-			const externalSession = join(root, "external-session");
-			const sessionId = "external-session-id";
-			await mkdir(externalSession, { recursive: true });
-			await writeFile(join(externalSession, `2026-01-01T00-00-00.000Z_${sessionId}.jsonl`), "{}\n", "utf8");
-			const sentinel = join(externalSession, "sentinel.txt");
-			await writeFile(sentinel, "keep\n", "utf8");
-			await writeThreadManifest(configPath, cwd, [threadRecord(cwd, {
-				sessionId,
-				sessionDir: externalSession,
-			})]);
-
-			const runtime = createRuntime(fakePi(), configPath);
-			assert.deepEqual(await restoreDurableThreads(runtime, cwd), []);
-			assert.equal(runtime.threads.has(71), false);
-			assert.equal(existsSync(sentinel), true);
-			assert.deepEqual(await readThreadRecords(configPath), []);
-		});
-	});
-
-	it("does not delete forged external session and worktree targets during retention", async () => {
-		await withFixture(async (root, configPath) => {
-			const { cwd, repository } = await createRepository(root);
-			const externalSession = join(root, "external-expired-session");
-			const externalGroup = join(root, "pi-subagent-worktree-external");
-			const externalWorktree = join(externalGroup, "worktree");
-			await mkdir(externalSession, { recursive: true });
-			await mkdir(externalWorktree, { recursive: true });
-			const sessionSentinel = join(externalSession, "sentinel.txt");
-			const worktreeSentinel = join(externalWorktree, "sentinel.txt");
-			await writeFile(sessionSentinel, "keep session\n", "utf8");
-			await writeFile(worktreeSentinel, "keep worktree\n", "utf8");
-			const old = Date.now() - PARKED_RECORD_MAX_AGE_MS - 1;
-			await writeThreadManifest(configPath, cwd, [threadRecord(cwd, {
-				createdAt: old,
-				updatedAt: old,
-				sessionId: "expired",
-				sessionDir: externalSession,
-				isolation: "worktree",
-				executionCwd: externalWorktree,
-				worktree: {
-					originalCwd: cwd,
-					originalRoot: repository,
-					cwd: externalWorktree,
-					worktreePath: externalWorktree,
-					tempDir: externalGroup,
-					patchPath: join(externalGroup, "changes.patch"),
-					head: "abc",
-					integrationBaseHead: "abc",
-					state: "active",
-				},
-			})]);
-
-			await pruneThreadRecords(configPath, Date.now());
-			assert.equal(existsSync(sessionSentinel), true);
-			assert.equal(existsSync(worktreeSentinel), true);
-			assert.deepEqual(await readThreadRecords(configPath), []);
-		});
-	});
-
-	it("rejects a managed session path that escapes through a junction or symlink", async () => {
-		await withFixture(async (root, configPath) => {
-			const { cwd } = await createRepository(root);
-			const externalSession = join(root, "junction-target");
-			const sessionId = "junction-session-id";
-			await mkdir(externalSession, { recursive: true });
-			await writeFile(join(externalSession, `2026-01-01T00-00-00.000Z_${sessionId}.jsonl`), "{}\n", "utf8");
-			const managedSession = join(getProjectRoot(configPath, cwd), "sessions", "pi-subagent-session-forged");
-			await mkdir(dirname(managedSession), { recursive: true });
-			await symlink(externalSession, managedSession, process.platform === "win32" ? "junction" : "dir");
-			await writeThreadManifest(configPath, cwd, [threadRecord(cwd, {
-				sessionId,
-				sessionDir: managedSession,
-			})]);
-
-			const runtime = createRuntime(fakePi(), configPath);
-			assert.deepEqual(await restoreDurableThreads(runtime, cwd), []);
-			assert.equal(runtime.threads.has(71), false);
-			assert.equal(existsSync(join(externalSession, `2026-01-01T00-00-00.000Z_${sessionId}.jsonl`)), true);
-		});
-	});
-
-	it("rejects repository and restored-cwd mismatches inside a managed worktree layout", async () => {
-		await withFixture(async (root, configPath) => {
-			const { cwd, repository } = await createRepository(root);
-			const projectRoot = getProjectRoot(configPath, cwd);
-			const records: ThreadRecord[] = [];
-			for (const [runId, mismatch] of [[72, "repository"], [73, "cwd"]] as const) {
-				const sessionId = `managed-${runId}`;
-				const sessionDir = join(projectRoot, "sessions", `pi-subagent-session-${runId}`);
-				const group = join(projectRoot, "worktrees", `pi-subagent-worktree-${runId}`);
-				const worktreePath = join(group, "worktree");
-				const restoredCwd = mismatch === "cwd" ? join(worktreePath, "wrong") : join(worktreePath, "nested");
-				await mkdir(sessionDir, { recursive: true });
-				await mkdir(restoredCwd, { recursive: true });
-				await writeFile(join(sessionDir, `2026-01-01T00-00-00.000Z_${sessionId}.jsonl`), "{}\n", "utf8");
-				await writeFile(join(worktreePath, "sentinel.txt"), "keep\n", "utf8");
-				records.push(threadRecord(cwd, {
-					runId,
-					sessionId,
-					sessionDir,
-					isolation: "worktree",
-					executionCwd: restoredCwd,
-					worktree: {
-						originalCwd: cwd,
-						originalRoot: mismatch === "repository" ? root : repository,
-						cwd: restoredCwd,
-						worktreePath,
-						tempDir: group,
-						patchPath: join(group, "changes.patch"),
-						head: "abc",
-						integrationBaseHead: "abc",
-						state: "active",
-					},
-				}));
-			}
-			await writeThreadManifest(configPath, cwd, records);
-
-			const runtime = createRuntime(fakePi(), configPath);
-			assert.deepEqual(await restoreDurableThreads(runtime, cwd), []);
-			assert.equal(runtime.threads.has(72), false);
-			assert.equal(runtime.threads.has(73), false);
-			for (const runId of [72, 73]) {
-				assert.equal(existsSync(join(projectRoot, "worktrees", `pi-subagent-worktree-${runId}`, "worktree", "sentinel.txt")), true);
-			}
-			assert.deepEqual(await readThreadRecords(configPath), []);
-		});
-	});
-
-	it("accepts Windows case variants of canonical managed paths", { skip: process.platform !== "win32" }, async () => {
-		await withFixture(async (root, configPath) => {
-			const { cwd } = await createRepository(root);
-			const sessionId = "case-insensitive-session";
-			const sessionDir = join(getProjectRoot(configPath, cwd), "sessions", "pi-subagent-session-case");
-			await mkdir(sessionDir, { recursive: true });
-			await writeFile(join(sessionDir, `2026-01-01T00-00-00.000Z_${sessionId}.jsonl`), "{}\n", "utf8");
-			const caseVariantCwd = cwd.toUpperCase();
-			await writeThreadManifest(configPath, cwd, [threadRecord(caseVariantCwd, {
-				durableId: "fixture-74", runId: 74,
-				executionCwd: caseVariantCwd,
-				sessionId,
-				sessionDir: sessionDir.toUpperCase(),
-			})]);
-
-			const runtime = createRuntime(fakePi(), configPath);
-			assert.deepEqual(await restoreDurableThreads(runtime, cwd), [74]);
-			assert.equal(runtime.threads.has(74), true);
-			await runtime.shutdown();
-		});
-	});
-});
 
 describe("recovery manifest path validation and retention", () => {
 	it("drops forged cleanup paths without deleting their external target", async () => {
@@ -374,8 +136,7 @@ describe("recovery manifest path validation and retention", () => {
 			await writeFile(join(group, TEMP_OWNER_FILE_NAME), `${JSON.stringify({ pid: 2147483647, createdAt: 1 })}\n`, "utf8");
 			await persistRecoveryRecords(configPath, [record]);
 
-			const runtime = createRuntime(fakePi(), configPath);
-			await bootstrapDurableState(runtime, cwd);
+			await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
 			assert.equal(existsSync(group), true);
 			assert.equal(await readFile(join(group, "changes.patch"), "utf8"), "retained patch\n");
 		});
@@ -438,66 +199,69 @@ describe("cross-project session isolation", () => {
 			assert.equal((await readRecoveryRecords(configPath)).length, 1);
 		});
 	});
+});
 
-	it("does not restore or signal a checkpoint whose child is still alive", async () => {
-		await withFixture(async (root, configPath) => {
-			const project = await createRepository(join(root, "a"));
-			await writeThreadManifest(configPath, project.cwd, [threadRecord(project.cwd, {
-				durableId: "fixture-10", runId: 10, childPids: [process.pid], bootId: Math.round(Date.now() - uptime() * 1000),
-			})]);
-			const runtime = createRuntime(fakePi(), configPath);
+describe("recovery lock isolation", () => {
+	it("never treats a held root manifest lock as a project during concurrent scans", async () => {
+		await withFixture(async (_root, configPath) => {
+			const path = getRecoveryManifestPath(configPath);
+			const lockDir = `${path}.lock`;
+			await withManifestMutation(path, async () => {
+				assert.deepEqual(measureDurableUsage(getSubagentsRoot(configPath)).projects, []);
+			});
+			assert.equal(existsSync(lockDir), false, "successful mutation must release the root lock");
+			await withManifestMutation(path, async () => undefined);
+		});
+	});
+});
+
+describe("recovery announcement mutation", () => {
+	it("preserves a failure appended while announcement removes an older integrated artifact", async () => {
+		await withFixture(async (_root, configPath) => {
+			const cwd = process.cwd();
+			const group = (id: number) => join(getProjectRoot(configPath, cwd), "worktrees", `pi-subagent-worktree-${id}`);
+			const recovery = (id: number): RecoveryRecord => ({
+				durableId: `fixture-${id}`, runId: id, createdAt: Date.now(), integrated: id === 1, worktreePath: join(group(id), "worktree"), error: `failure ${id}`,
+			});
+			await mkdir(recovery(1).worktreePath!, { recursive: true });
+			await mkdir(recovery(2).worktreePath!, { recursive: true });
+			await persistRecoveryRecords(configPath, [recovery(1)]);
+			const originalRm = fsPromises.rm;
+			let appended = false;
+			const removal = mock.method(fsPromises, "rm", async (path: Parameters<typeof rm>[0], options: Parameters<typeof rm>[1]) => {
+				if (path === group(1)) {
+					await persistRecoveryRecords(configPath, [recovery(2)]);
+					appended = true;
+					assert.equal((await readRecoveryRecords(configPath)).length, 2);
+				}
+				return originalRm(path, options);
+			});
+			syncBuiltinESMExports();
 			try {
-				assert.deepEqual(await restoreDurableThreads(runtime, project.cwd), []);
-				assert.equal((await readThreadRecords(configPath)).length, 1);
-			} finally { await runtime.shutdown(); monitor.clear(); }
+				await announceRecoveryRecords(configPath, { cwd, hasUI: true, ui: { notify: () => undefined } });
+				assert.equal(appended, true);
+				assert.equal(existsSync(group(1)), false);
+				assert.equal(existsSync(group(2)), true);
+				assert.deepEqual((await readRecoveryRecords(configPath)).map((record) => record.runId), [2]);
+			} finally {
+				removal.mock.restore();
+				syncBuiltinESMExports();
+			}
 		});
 	});
 
-	it("does not restore another project's parked thread into this session", async () => {
+	it("reads only the current recovery manifest path", async () => {
 		await withFixture(async (root, configPath) => {
-			const projectA = await createRepository(join(root, "a"));
-			const projectB = await createRepository(join(root, "b"));
-			const sessionId = "project-a-session";
-			const sessionDir = join(getProjectRoot(configPath, projectA.cwd), "sessions", "pi-subagent-session-a");
-			await mkdir(sessionDir, { recursive: true });
-			await writeFile(join(sessionDir, `2026-01-01T00-00-00.000Z_${sessionId}.jsonl`), "{}\n", "utf8");
-			await writeThreadManifest(configPath, projectA.cwd, [threadRecord(projectA.cwd, {
-				durableId: "fixture-9", runId: 9,
-				sessionId,
-				sessionDir,
-			})]);
-
-			const runtimeB = createRuntime(fakePi(), configPath);
-			try {
-				assert.deepEqual(await restoreDurableThreads(runtimeB, projectB.cwd), []);
-				assert.equal(runtimeB.threads.has(9), false);
-				assert.equal((await readThreadRecords(configPath)).length, 1);
-			} finally {
-				await runtimeB.shutdown();
-				monitor.clear();
-			}
-
-			const runtimeA = createRuntime(fakePi(), configPath);
-			try {
-				assert.deepEqual(await restoreDurableThreads(runtimeA, projectA.cwd), [9]);
-				assert.equal(runtimeA.threads.has(9), true);
-			} finally {
-				await runtimeA.shutdown();
-				monitor.clear();
-			}
-		});
-	});
-
-	it("restores a working-directory override when reopening its parent project", async () => {
-		await withFixture(async (root, configPath) => {
-			const project = await createRepository(root);
-			await writeThreadManifest(configPath, project.cwd, [threadRecord(project.cwd, { parentCwd: project.repository })]);
-			const runtime = createRuntime(fakePi(), configPath);
-			try {
-				assert.deepEqual(await restoreDurableThreads(runtime, project.repository), [71]);
-				assert.equal(runtime.threads.get(71)?.cwd, project.cwd);
-			} finally { await runtime.shutdown(); }
-			assert.equal((await readThreadRecords(configPath))[0]?.parentCwd, project.repository);
+			const currentGroup = join(getProjectRoot(configPath, process.cwd()), "worktrees", "pi-subagent-worktree-2");
+			const current: RecoveryRecord = {
+				durableId: "fixture-2", runId: 2, createdAt: 2_000, integrated: false, worktreePath: join(currentGroup, "worktree"), error: "current",
+			};
+			await persistRecoveryRecords(configPath, [current]);
+			const legacyPath = join(root, "agent", "pi-subagents-recovery.json");
+			await mkdir(join(root, "agent"), { recursive: true });
+			await writeFile(legacyPath, JSON.stringify({ version: 1, records: [{ ...current, runId: 1, error: "legacy" }] }), "utf8");
+			assert.equal(existsSync(legacyPath), true);
+			assert.deepEqual(await readRecoveryRecords(configPath), [current]);
 		});
 	});
 });

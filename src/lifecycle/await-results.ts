@@ -45,10 +45,6 @@ type FirstWake =
 	| { kind: "own" }
 	| { kind: "external"; runId: number | undefined };
 
-function parkedNote(runId: number): string {
-	return `run #${runId} was interrupted; inspect retained work with subagent_status and finish it in main`;
-}
-
 function missingNote(runId: number): string {
 	return `run #${runId} was removed before its result was recorded (cancelled or session ended)`;
 }
@@ -106,9 +102,6 @@ async function awaitAllRunResults(
 	const waitForRun = (runId: number): Promise<RunOutcome> => {
 		const already = runtime.settledRuns.get(runId);
 		if (already) return Promise.resolve({ runId, result: already });
-		if (monitor.findRun(runId)?.status === "parked") {
-			return Promise.resolve({ runId, note: parkedNote(runId) });
-		}
 		return new Promise((resolve) => {
 			let done = false;
 			let unsub: (() => void) | undefined;
@@ -137,10 +130,6 @@ async function awaitAllRunResults(
 					return;
 				}
 				const live = monitor.findRun(runId);
-				if (live?.status === "parked") {
-					finish({ runId, note: parkedNote(runId) });
-					return;
-				}
 				if (!live && missingTimer === undefined) {
 					// Removal is followed synchronously by registerRunResult in the
 					// finishing task; re-check on the next tick so the result wins.
@@ -223,10 +212,6 @@ async function awaitFirstRunResult(
 					return;
 				}
 				const live = monitor.findRun(runId);
-				if (live?.status === "parked") {
-					finish({ kind: "own" });
-					return;
-				}
 				if (!live && !missingTimers.has(runId)) {
 					missingTimers.set(runId, setTimeout(() => {
 						missingTimers.delete(runId);
@@ -266,10 +251,6 @@ async function awaitFirstRunResult(
 		const settled = runtime.settledRuns.get(runId);
 		if (settled) {
 			completed.push({ runId, result: settled });
-			continue;
-		}
-		if (monitor.findRun(runId)?.status === "parked") {
-			completed.push({ runId, note: parkedNote(runId) });
 			continue;
 		}
 		if (removedIds.has(runId)) {

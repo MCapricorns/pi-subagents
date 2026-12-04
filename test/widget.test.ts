@@ -161,7 +161,7 @@ describe("widget clocks", () => {
 		before = renders;
 		t.mock.timers.tick(1000);
 		assert.equal(renders, before + 1);
-		monitor.setStatus(id, "parked");
+		monitor.setStatus(id, "failed");
 		before = renders;
 		t.mock.timers.tick(2000);
 		assert.equal(renders, before);

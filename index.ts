@@ -6,7 +6,7 @@
  *   - delegation/    — built-in roles, routing prompts, and tool contract
  *   - configuration/ — persisted settings, model routes, and setup UI
  *   - execution/     — background tasks, native RPC transport, and run control
- *   - lifecycle/     — durable threads, restoration, controls, and delivery
+ *   - lifecycle/     — logical threads, controls, and delivery
  *   - isolation/     — Git worktrees, recovery, and temporary-state hygiene
  *   - presentation/  — announcements, formatting, monitor, and the active-run
  *     widget
@@ -34,7 +34,6 @@ import { isSettlingThread, registerCancellationHooks } from "./src/lifecycle/can
 import { registerLeaseGuardHooks } from "./src/lifecycle/lease-guard.ts";
 import { createRuntime } from "./src/lifecycle/runtime.ts";
 import { parseExactRunId, stopThreads } from "./src/lifecycle/stop.ts";
-import { bootstrapDurableState } from "./src/lifecycle/thread-restore.ts";
 import { formatRuntimeCompletionBlock, isActiveThread, statusDisplayState } from "./src/lifecycle/thread-shared.ts";
 import { registerLookupTools } from "./src/lifecycle/tools.ts";
 import { registerAnnouncements } from "./src/presentation/announcements.ts";
@@ -42,8 +41,10 @@ import { monitor } from "./src/presentation/monitor.ts";
 import { openSubagentsPanel, readResultPreview } from "./src/presentation/panel-ui.ts";
 import { clearActiveRunsWidget, setSwarmWidgetSource } from "./src/presentation/widget.ts";
 import { formatBytes, measureStorageUsage, runStorageCleanup } from "./src/isolation/cleanup.ts";
+import { runStartupCleanup } from "./src/isolation/startup.ts";
 import { openSwarmBoardOverlay } from "./src/swarm/board-ui.ts";
 import { createSwarmController } from "./src/swarm/controller.ts";
+import { createSwarmEscalator } from "./src/swarm/escalate.ts";
 import { installSwarmSections, SWARM_SECTION } from "./src/swarm/prompt.ts";
 import { registerSwarmTools } from "./src/swarm/tools.ts";
 
@@ -103,6 +104,10 @@ export default function (pi: ExtensionAPI): void {
 
 	const configPath = getConfigPath(getAgentDir());
 	const runtime = createRuntime(pi, configPath);
+	// Announcements wait for the startup sweep; a deferred promise keeps that
+	// order regardless of how Pi schedules session_start handlers.
+	let resolveStartupSweep!: (sweep: Promise<void>) => void;
+	const startupSweep = new Promise<void>((resolve) => { resolveStartupSweep = resolve; });
 
 	pi.registerMessageRenderer("subagent-result", (message, options, theme) => {
 		const details = message.details as { totals?: string; resultFiles?: string[] } | undefined;
@@ -123,7 +128,7 @@ export default function (pi: ExtensionAPI): void {
 
 	const dispatchCore = createDispatchCore(runtime);
 	const swarmController = createSwarmController(pi, runtime, dispatchCore);
-	registerSubagentTool(pi, runtime, dispatchCore);
+	registerSubagentTool(pi, runtime, dispatchCore, { escalate: createSwarmEscalator(swarmController) });
 	registerLookupTools(pi, runtime, dispatchCore);
 	registerSwarmTools(pi, swarmController);
 	setSwarmWidgetSource(swarmController);
@@ -163,18 +168,11 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		// End Swarm mode first while the session is still active, so member runs are
-		// retired instead of being persisted as parked recovery threads by shutdown.
+		// retired and finalized before shutdown releases the runtime.
 		await swarmController.end("Parent session shut down.");
 		setSwarmWidgetSource(undefined);
 		clearActiveRunsWidget(ctx);
 		await runtime.shutdown();
-	});
-
-	pi.registerCommand("subagents", {
-		description: "Open the interactive subagents / swarm panel (↑/↓ select, Enter details, Esc back/close)",
-		handler: async (_args, ctx) => {
-			await openSubagentsPanel(ctx, runtime, swarmController);
-		},
 	});
 
 	pi.registerShortcut?.("alt+s", {
@@ -221,9 +219,7 @@ export default function (pi: ExtensionAPI): void {
 				const summary = [
 					`freed ${formatBytes(result.freedBytes)} (${formatBytes(result.before.totalBytes)} → ${formatBytes(result.after.totalBytes)})`,
 					...(result.removedProjects.length ? [`removed ${plural(result.removedProjects.length, "idle project root")}`] : []),
-					...(result.parkedRecords > 0
-						? [`kept ${plural(result.parkedRecords, "parked recovery record")} and every referenced artifact`]
-						: ["kept every referenced artifact"]),
+					"kept every referenced artifact",
 				].join("; ");
 				ctx.ui.notify(`pi-subagents cleanup: ${summary}.`, "info");
 			} catch (error) {
@@ -235,7 +231,6 @@ export default function (pi: ExtensionAPI): void {
 	pi.registerCommand("subagents-stop", {
 		description: "Stop active subagent runs immediately (/subagents-stop [id|all])",
 		handler: async (args, ctx) => {
-			await runtime.durableRestore;
 			if (!runtime.sessionActive) return;
 			const trimmed = args.trim();
 			const stopAll = trimmed === "" || trimmed.toLowerCase() === "all";
@@ -259,7 +254,7 @@ export default function (pi: ExtensionAPI): void {
 					ctx.ui.notify(`No subagent run matches #${requestedId}.`, "warning");
 					return;
 				}
-				if (thread.retired || thread.lifecycleOperation === "stop" || isSettlingThread(thread) || (!isActiveThread(thread) && thread.state !== "parked")) {
+				if (thread.retired || thread.lifecycleOperation === "stop" || isSettlingThread(thread) || !isActiveThread(thread)) {
 					ctx.ui.notify(`Run #${requestedId} is already ${statusDisplayState(thread)}.`, "info");
 					return;
 				}
@@ -342,16 +337,16 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx) => {
 		hideSkillCommands(ctx);
-		// Wait only for pruning + local thread restore so startup UI/widget setup
-		// is never blocked behind cross-project disk sweeps; serialize and drain the sweep on shutdown.
-		const sweep = bootstrapDurableState(runtime, ctx.cwd);
+		// Startup hygiene never blocks session start: serialize it on the cleanup
+		// chain and drain it on shutdown.
+		const sweep = runStartupCleanup(runtime);
 		const periodicCleanup = setInterval(() => dispatchCore.scheduleCleanup(), PERIODIC_CLEANUP_INTERVAL_MS);
 		periodicCleanup.unref();
 		runtime.shutdownHooks.push(() => { clearInterval(periodicCleanup); });
 		dispatchCore.trackCleanup(sweep);
-		await runtime.durableRestore;
+		resolveStartupSweep(sweep);
 	});
-	registerAnnouncements(pi, runtime);
+	registerAnnouncements(pi, runtime, { waitForStartup: () => startupSweep });
 
 	// Install the routing contract as replaceable prompt sections.
 	// A full systemPrompt return forces an opaque prompt and invalidates the cache.
@@ -359,13 +354,10 @@ export default function (pi: ExtensionAPI): void {
 		const activeTools = pi.getActiveTools();
 		if (swarmController.isActive()) {
 			swarmController.setContext(ctx);
-			const [, configResult] = await Promise.all([
-				runtime.durableRestore,
-				loadConfig(configPath).then(
-					(config) => ({ ok: true as const, config }),
-					(error) => ({ ok: false as const, error }),
-				),
-			]);
+			const configResult = await loadConfig(configPath).then(
+				(config) => ({ ok: true as const, config }),
+				(error) => ({ ok: false as const, error }),
+			);
 			const orchestration = configResult.ok
 				? buildOrchestrationSection(configResult.config, ctx)
 				: "Subagent dispatch is paused because settings could not be loaded: " + errorMessage(configResult.error)
@@ -377,18 +369,14 @@ export default function (pi: ExtensionAPI): void {
 		}
 		delete event.systemPromptOptions.sections[SWARM_SECTION];
 		if (!activeTools.includes("subagent")) {
-			await runtime.durableRestore;
 			installDelegationSections(event.systemPromptOptions.sections, [], [...runtime.threads.values()], "");
 			return;
 		}
 		const agents = loadBuiltinAgents();
-		const [, configResult] = await Promise.all([
-			runtime.durableRestore,
-			loadConfig(configPath).then(
-				(config) => ({ ok: true as const, config }),
-				(error) => ({ ok: false as const, error }),
-			),
-		]);
+		const configResult = await loadConfig(configPath).then(
+			(config) => ({ ok: true as const, config }),
+			(error) => ({ ok: false as const, error }),
+		);
 		const sources = [...runtime.threads.values()];
 		const orchestration = configResult.ok
 			? buildOrchestrationSection(configResult.config, ctx)

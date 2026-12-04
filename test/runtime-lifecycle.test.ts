@@ -1,17 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BackgroundTaskQueue, MAX_CONCURRENT_SUBAGENTS } from "../src/execution/background.ts";
-import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
+import { getSubagentsRoot } from "../src/execution/spawn.ts";
 import type { CompletionMessageItem } from "../src/lifecycle/completion.ts";
-import { readThreadRecords, upsertThreadRecord, type ThreadRecord } from "../src/lifecycle/durable.ts";
 import { monitor } from "../src/presentation/monitor.ts";
 import { createRuntime } from "../src/lifecycle/runtime.ts";
 import { emptyUsage } from "../src/execution/run-control.ts";
-import { restoreDurableThreads } from "../src/lifecycle/thread-restore.ts";
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
 	let resolve!: () => void;
@@ -257,75 +255,6 @@ describe("completion delivery ownership", () => {
 			await runtime.shutdown();
 			monitor.clear();
 			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
-		}
-	});
-});
-
-describe("durable worktree restoration", () => {
-	it("keeps a missing recorded worktree failure inspectable for recovery", async () => {
-		const root = await mkdtemp(join(tmpdir(), "pi-subagents-restore-"));
-		const configPath = join(root, "settings.json");
-		const cwd = await realpath(process.cwd());
-		const projectRoot = getProjectRoot(configPath, cwd);
-		const sessionDir = join(projectRoot, "sessions", "pi-subagent-session-retained");
-		const sessionId = "retained-session";
-		await mkdir(sessionDir, { recursive: true });
-		await writeFile(join(sessionDir, `2026-01-01T00-00-00.000Z_${sessionId}.jsonl`), "{}\n", "utf8");
-		const worktreeGroup = join(projectRoot, "worktrees", "pi-subagent-worktree-missing");
-		const missingWorktree = join(worktreeGroup, "worktree");
-		const lastActivity = Date.now() - 10 * 24 * 60 * 60 * 1_000;
-		const record: ThreadRecord = {
-			durableId: "fixture-41", runId: 41,
-			createdAt: lastActivity,
-			updatedAt: lastActivity,
-			generation: 1,
-			agentName: "worker",
-			task: "retained edits",
-			cwd,
-			executionCwd: missingWorktree,
-			isolation: "worktree",
-			state: "parked",
-			elapsedMs: 10,
-			sessionId,
-			sessionDir,
-			childPids: [],
-			worktree: {
-				originalCwd: cwd,
-				originalRoot: cwd,
-				cwd: missingWorktree,
-				worktreePath: missingWorktree,
-				tempDir: worktreeGroup,
-				patchPath: join(worktreeGroup, "changes.patch"),
-				head: "abc",
-				integrationBaseHead: "abc",
-				state: "active",
-			},
-		};
-
-		try {
-			await upsertThreadRecord(configPath, record);
-			const sent: Array<{ message: any; options: any }> = [];
-			const runtime = createRuntime(fakePi(sent), configPath);
-			const restored = await restoreDurableThreads(runtime, cwd);
-			assert.deepEqual(restored, []);
-			const thread = runtime.threads.get(41);
-			assert.ok(thread);
-			assert.equal(thread.state, "failed");
-			assert.equal(monitor.findRun(41)?.status, "failed");
-			assert.match(monitor.findRun(41)?.activity ?? "", /worktree.*could not be restored/i);
-			assert.equal(sent.length, 1);
-			assert.deepEqual(sent[0]?.options, { deliverAs: "nextTurn", triggerTurn: false });
-			assert.match(thread.lastResult?.errorMessage ?? "", /worktree.*could not be restored/i);
-			assert.equal(runtime.settledRuns.get(41), thread.lastResult);
-			await runtime.shutdown();
-			const retained = (await readThreadRecords(configPath)).find((candidate) => candidate.runId === 41);
-			assert.equal(retained?.state, "parked");
-			assert.equal(retained?.worktree?.worktreePath, missingWorktree);
-			assert.equal(retained?.updatedAt, lastActivity, "a reload must not restart the retention clock");
-		} finally {
-			monitor.clear();
-			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
-			await rm(root, { recursive: true, force: true });
 		}
 	});
 });

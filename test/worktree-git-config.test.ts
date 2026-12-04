@@ -10,8 +10,6 @@ import { runCommand, type CommandRunner } from "../src/isolation/git-command.ts"
 import {
 	createWorktreeIsolation,
 	removeWorktreeGroup,
-	restoreWorktreeIsolation,
-	worktreeSnapshot,
 	type WorktreeIsolation,
 } from "../src/isolation/worktree.ts";
 
@@ -224,31 +222,6 @@ describe("worktree Git config, symlink ignore, longpaths, and prune handling", (
 				if (prevGitDir === undefined) delete process.env.GIT_DIR;
 				else process.env.GIT_DIR = prevGitDir;
 			}
-		});
-	});
-
-	it("retries finalization on a restored retained worktree without EEXIST or double-apply", async () => {
-		await withRepo(async (repository, tempBaseDir, track) => {
-			let failApply = true;
-			const applyRunner: CommandRunner = (command, args, options) => {
-				if (failApply && args.includes("apply")) {
-					throw new Error("transient apply failure");
-				}
-				return runCommand(command, args, options);
-			};
-			const first = track(await createWorktreeIsolation(repository, { tempBaseDir, runner: applyRunner }));
-			await writeFile(join(first.cwd, "tracked.txt"), "restored edit\n");
-			const retained = await first.finalize();
-			assert.equal(retained.status, "retained");
-			assert.equal(existsSync(first.patchPath), true);
-
-			failApply = false;
-			const restored = await restoreWorktreeIsolation(worktreeSnapshot(first)!);
-			assert.ok(restored);
-			const retried = await restored.finalize();
-			assert.deepEqual(retried, { status: "integrated", integrated: true, hadChanges: true });
-			assert.equal(await readFile(join(repository, "tracked.txt"), "utf8"), "restored edit\n");
-			assert.equal(existsSync(first.tempDir), false);
 		});
 	});
 });

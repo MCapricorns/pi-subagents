@@ -15,7 +15,6 @@ import { ensureSafeSubagentsRoot, findSessionFile, getProjectRoot, getResultErro
 import { createOwnedTempDir, isMissingPathError, SESSION_DIR_PREFIX } from "../isolation/temp-hygiene.ts";
 import type { DispatchCore } from "./dispatch-core.ts";
 import { awaitRunResultsAndFinalize, FollowUpWaitSchema } from "./await-results.ts";
-import { findWriteScopeOwners } from "./lease-guard.ts";
 import { formatExpandedBrief } from "../presentation/format.ts";
 import { emptyUsage } from "../execution/run-control.ts";
 import { formatDuration, formatTaskSummary, monitor } from "../presentation/monitor.ts";
@@ -84,7 +83,6 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			id: Type.Optional(Type.Integer({ minimum: 1, description: "Exact run id; omit to list all runs in this session." })),
 		}),
 		async execute(_toolCallId, params) {
-			await runtime.durableRestore;
 			const selected = params.id === undefined ? undefined : runtime.threads.get(params.id);
 			const retainedResult = selected && (runtime.settledRuns.get(selected.id) ?? selected.lastResult);
 			const evidence = selected && retainedResult && retainedResult.exitCode !== -1
@@ -126,7 +124,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 					isolationNote: result?.isolationNote,
 					integrationStatus: live?.integrationStatus ?? result?.integrationStatus ?? thread.worktree?.state,
 					integrationError: result?.integrationError,
-					integrationWorktreePath: result?.integrationWorktreePath ?? (state === "interrupted" ? thread.worktree?.worktreePath : undefined),
+					integrationWorktreePath: result?.integrationWorktreePath,
 					integrationPatchPath: result?.integrationPatchPath,
 				};
 			});
@@ -182,7 +180,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 	pi.registerTool({
 		name: "subagent_message",
 		label: "Subagent Message",
-		description: "Steer a running child (returns its acknowledgement), or give a completed run its next bounded step in the same role and workspace (uses one dispatch slot and returns a new run id).",
+		description: "Steer a running child (returns its acknowledgement), or give a completed run its next bounded step in the same role and workspace (uses one dispatch slot and returns a new run id). A follow-up continues an existing run, so it never escalates to Swarm.",
 		promptSnippet: "Steer a running subagent or continue a completed run",
 		exposure: "model-only",
 		executionMode: "parallel",
@@ -193,7 +191,6 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			wait: FollowUpWaitSchema,
 		}),
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			await runtime.durableRestore;
 			const thread = runtime.threads.get(params.id);
 			const fail = (message: string) => ({ content: [{ type: "text" as const, text: message }], details: {}, isError: true });
 			if (signal?.aborted) return fail("Subagent message cancelled before delivery.");
@@ -214,7 +211,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			}
 			if (thread.state !== "completed" || thread.lifecycleOperation) {
 				const state = statusDisplayState(thread);
-				const terminal = !thread.lifecycleOperation && ["parked", "failed", "stopped"].includes(thread.state);
+				const terminal = !thread.lifecycleOperation && ["failed", "stopped"].includes(thread.state);
 				return fail(`Run #${thread.id} is ${state}; ${terminal
 					? "this run cannot be continued with subagent_message. Inspect retained results with subagent_status, then dispatch a corrected brief with subagent or finish the unfinished work in main."
 					: "messages require a running or successfully completed run. Results arrive automatically."}`);
@@ -223,8 +220,6 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			const task = `Follow-up to run #${thread.id}:\n${params.message}`;
 			const duplicate = duplicatePhaseConflict(runtime.threads.values(), task, thread.cwd);
 			if (duplicate) return fail(duplicate);
-			const { blocked } = findWriteScopeOwners(runtime, thread.agentName, task, thread.cwd);
-			if (blocked) return fail(blocked);
 			const context = params.context ?? "auto";
 			const sourceFile = context !== "summary" && thread.sessionDir && thread.sessionId
 				? findSessionFile(thread.sessionDir, thread.sessionId) : undefined;

@@ -27,19 +27,21 @@ describe("session-start recovery announcements", () => {
 			const path = getRecoveryManifestPath(configPath);
 			await mkdir(dirname(path), { recursive: true });
 			await writeFile(path, "{unfinished");
-			runtime.restoredRunIds = [9];
-			registerAnnouncements(pi, runtime);
-			await handlers.get("session_start")!({}, {
+			let releaseStartup!: () => void;
+			const startup = new Promise<void>((resolve) => { releaseStartup = resolve; });
+			registerAnnouncements(pi, runtime, { waitForStartup: () => startup });
+			const started = handlers.get("session_start")!({}, {
 				cwd: root, mode: "tui", hasUI: true, modelRegistry: { getAvailable: () => [] },
 				ui: { notify: (message: string) => notices.push(message), setWidget: (id: string) => widgets.push(id) },
 			} as unknown as ExtensionContext);
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.deepEqual(notices, [], "recovery notices wait for the startup sweep");
+			releaseStartup();
+			await started;
 			assert.deepEqual(widgets, ["pi-subagents"]);
-			assert.equal(runtime.restoredNotified, true);
 			assert.ok(notices.some((message) => /recovery inspection failed.*continuing startup/iu.test(message)));
-			assert.ok(notices.some((message) => /restored 1 interrupted run/u.test(message)));
 			assert.equal((await loadConfig(configPath)).worker.model, "fixture/missing");
 			assert.ok(notices.some((message) => /preserved.*dispatch is paused/iu.test(message)));
-			assert.ok(notices.some((message) => /Ask main to check them and finish the work/u.test(message)));
 			assert.equal(await readFile(path, "utf8"), "{unfinished", "startup must preserve the unreadable manifest");
 		} finally { await runtime.shutdown(); await rm(getSubagentsRoot(configPath), { recursive: true, force: true }); await rm(root, { recursive: true, force: true }); }
 	});

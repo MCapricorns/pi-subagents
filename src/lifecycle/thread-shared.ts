@@ -6,7 +6,6 @@ import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "../delegation/agents.ts";
 import { BUILTIN_AGENT_NAMES, type AgentName, type SubagentsConfig, type ThinkingLevel } from "../configuration/config.ts";
-import { removeThreadRecord, threadRecordFromThread, upsertThreadRecord } from "./durable.ts";
 import { availableModelsInScope, findModelByRef, resolveRoleModel, unavailableModelHint } from "../configuration/models.ts";
 import { monitor } from "../presentation/monitor.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
@@ -25,13 +24,6 @@ export function isActiveThread(
 		|| thread.state === "interrupting";
 }
 
-/** True while a thread is active or holding an interrupted checkpoint. */
-export function isActiveOrParkedThread(
-	thread: Pick<SubagentThread, "state" | "lifecycleOperation">,
-): boolean {
-	return isActiveThread(thread) || thread.state === "parked";
-}
-
 /** User- and model-facing lifecycle state shared by status and message controls. */
 export function statusDisplayState(
 	thread: Pick<SubagentThread, "state" | "lifecycleOperation" | "retired">,
@@ -39,7 +31,7 @@ export function statusDisplayState(
 	if (thread.lifecycleOperation === "stop" || thread.state === "interrupting") return "stopping";
 	if (thread.retired) return "stopped";
 	if (thread.lifecycleOperation === "settle") return "settling";
-	return thread.state === "parked" ? "interrupted" : thread.state;
+	return thread.state;
 }
 
 /** Best-effort UI toast; terminal/UI errors must never corrupt run settlement. */
@@ -56,8 +48,8 @@ export function safeNotify(
 }
 
 /** True while a logical thread holds one of the live concurrency slots.
- * Settling runs (child finished, only Git integration remains), stopped runs,
- * and restored parked records hold no live child process. */
+ * Settling runs (child finished, only Git integration remains) and stopped
+ * runs hold no live child process. */
 function isConcurrencyActiveThread(
 	thread: Pick<SubagentThread, "state" | "retired" | "lifecycleOperation">,
 ): boolean {
@@ -92,33 +84,19 @@ export function quiesced(promise: Promise<unknown>): Promise<boolean> {
 	]).finally(() => clearTimeout(timer));
 }
 
-/** Best-effort recovery checkpoint. Interrupted work retains its artifacts;
- * settled work drops the thread record. A failed write never stops the live run. */
-export function persistThreadCheckpoint(
-	runtime: SubagentRuntime,
-	thread: SubagentThread,
-	state: "parked" | "completed" | "failed",
-): void {
-	if (state !== "parked") {
-		if (thread.sessionDir) {
-			// Transcript appends do not touch the directory. Start the follow-up
-			// retention window at settlement, including slow isolation finalization.
-			try {
-				const now = new Date();
-				const target = resolveSessionArtifactPath(thread.sessionDir, thread.sessionId) ?? thread.sessionDir;
-				utimesSync(target, now, now);
-			} catch {
-				/* A missing or locked session must not prevent settlement. */
-			}
-		}
-		if (thread.durableId) {
-			void removeThreadRecord(runtime.configPath, thread.durableId, thread.cwd).catch(() => undefined);
-		}
-		return;
+/** Start the follow-up retention window at settlement. Pi appends a transcript
+ * in place without touching the directory, so refresh the session artifact's
+ * timestamp — including after slow isolation finalization. A missing or locked
+ * session must not prevent settlement. */
+export function markSessionSettled(thread: SubagentThread): void {
+	if (!thread.sessionDir) return;
+	try {
+		const now = new Date();
+		const target = resolveSessionArtifactPath(thread.sessionDir, thread.sessionId) ?? thread.sessionDir;
+		utimesSync(target, now, now);
+	} catch {
+		/* A missing or locked session must not prevent settlement. */
 	}
-	thread.elapsedMs = monitor.getElapsedMs(thread.id) ?? thread.elapsedMs;
-	const record = threadRecordFromThread(thread, "parked");
-	void upsertThreadRecord(runtime.configPath, record).catch(() => undefined);
 }
 
 /** Briefs name paths in the caller's checkout. Naming both roots lets an

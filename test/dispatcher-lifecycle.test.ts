@@ -11,10 +11,10 @@ import { formatPhaseLeaseReceipt } from "../src/delegation/prompt.ts";
 import { DEFAULT_CONFIG } from "../src/configuration/config.ts";
 import { createDispatchCore } from "../src/lifecycle/dispatch-core.ts";
 import { createRuntime } from "../src/lifecycle/runtime.ts";
-import { getThreadsManifestPath } from "../src/lifecycle/durable.ts";
 import { emptyUsage, RunControl } from "../src/execution/run-control.ts";
 import { getResultOutput, getSubagentsRoot } from "../src/execution/spawn.ts";
 import { noteAutomaticCleanupRun } from "../src/isolation/cleanup.ts";
+import { getRecoveryManifestPath } from "../src/isolation/recovery.ts";
 import { monitor, statusLabel } from "../src/presentation/monitor.ts";
 
 describe("dispatcher completion delivery", () => {
@@ -22,7 +22,7 @@ describe("dispatcher completion delivery", () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-cleanup-shutdown-"));
 		const pi = { on: () => undefined, getActiveTools: () => [], getAllTools: () => [], sendMessage: () => undefined } as unknown as ExtensionAPI;
 		const runtime = createRuntime(pi, join(root, "config.json"));
-		const manifest = getThreadsManifestPath(runtime.configPath, root);
+		const manifest = getRecoveryManifestPath(runtime.configPath);
 		await mkdir(dirname(manifest), { recursive: true });
 		await writeFile(manifest, JSON.stringify({ version: 1, records: [] }));
 		let entered!: () => void;

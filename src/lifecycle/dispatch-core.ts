@@ -13,7 +13,7 @@ import { getResultError, type SingleResult, type SubagentDetails, type SubagentL
 import { formatTaskSummary, formatToolActivity, monitor } from "../presentation/monitor.ts";
 import { clearThreadLease, recordChildToolStart } from "./lease-guard.ts";
 import type { StartBackgroundInternal, DispatchEnvironment } from "./thread-shared.ts";
-import { persistThreadCheckpoint, safeNotify } from "./thread-shared.ts";
+import { safeNotify } from "./thread-shared.ts";
 import type { SubagentRuntime } from "./runtime.ts";
 import { runAutomaticCleanup } from "../isolation/cleanup.ts";
 
@@ -62,7 +62,7 @@ export function createDispatchCore(runtime: SubagentRuntime): DispatchCore {
 		if (publishedEndedAt.get(run) === run.endedAt) return;
 		if (run.endedAt !== undefined) publishedEndedAt.set(run, run.endedAt);
 		// Settlement is the natural moment to reclaim disk: a burst of runs costs
-		// one paced sweep, and every live or parked thread stays protected.
+		// one paced sweep, and every live thread stays protected.
 		scheduleCleanup();
 		if (opts?.silent || !runtime.sessionActive) return;
 		const icon = status === "done" ? "✓" : "✗";
@@ -99,7 +99,6 @@ export function createDispatchCore(runtime: SubagentRuntime): DispatchCore {
 					if (thread) {
 						thread.sessionId = e.sessionId;
 						thread.sessionDir = e.sessionDir;
-						if (!thread.retired && runtime.sessionActive) persistThreadCheckpoint(runtime, thread, "parked");
 					}
 					break;
 				}

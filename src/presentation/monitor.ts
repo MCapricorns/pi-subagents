@@ -20,7 +20,11 @@ import type { IsolationMode, WorktreeFinalizationStatus } from "../isolation/wor
 // ---------------------------------------------------------------------------
 
 /** A queued run is waiting for a write owner, a concurrency slot, or child startup. */
-type RunStatus = "queued" | "running" | "interrupting" | "parked" | "done" | "failed";
+type RunStatus = "queued" | "running" | "interrupting" | "done" | "failed";
+
+/** Icon-only state for a row that is not executing (stopped, awaited, settled);
+ * no run ever carries it as its status. */
+export type RunIconStatus = RunStatus | "inactive";
 
 export function isRunActiveStatus(status: RunStatus): boolean {
 	return status === "queued" || status === "running" || status === "interrupting";
@@ -78,7 +82,7 @@ export interface RunView {
 	startedAt?: number;
 	/** Epoch ms when the current active segment started. */
 	activeSince?: number;
-	/** Cumulative active execution time from closed segments; parked time is excluded. */
+	/** Cumulative active execution time from closed segments; idle time is excluded. */
 	elapsedMs: number;
 	/** Epoch ms when the latest active segment stopped. */
 	endedAt?: number;
@@ -734,44 +738,17 @@ export class MonitorStore {
 	private subscribers = new Set<() => void>();
 
 	beginTurn(): void {
-		// Clear finished runs from a previous turn, but keep active and parked
-		// threads so concurrent work is not wiped between parent turns.
-		const next = this.runs.filter(
-			(r) => isRunActiveStatus(r.status) || r.status === "parked",
-		);
+		// Clear finished runs from a previous turn, but keep active threads so
+		// concurrent work is not wiped between parent turns.
+		const next = this.runs.filter((r) => isRunActiveStatus(r.status));
 		if (next.length === this.runs.length) return;
 		this.runs = next;
 		this.notify();
 	}
 
-	/** Reserve a stable id for a durable result that must remain independently
-	 * addressable without appearing as a live monitor row. */
+	/** Reserve the next run id. */
 	reserveRunId(): number {
 		return this.nextId++;
-	}
-
-	/** Keep newly allocated ids above a restored id so reload-restored threads
-	 * never collide with runs started in the current process. */
-	ensureNextIdAbove(id: number): void {
-		if (id >= this.nextId) this.nextId = id + 1;
-	}
-
-
-	/** Re-register a durable thread restored from a previous process. The row
-	 * keeps its stable id and historical elapsed time. */
-	restoreRun(view: Pick<RunView, "id" | "agent" | "task" | "status"> & Partial<RunView>): void {
-		if (this.find(view.id)) return;
-		const explicitLabel = view.label?.trim();
-		this.runs.push({
-			usage: emptyUsage(),
-			elapsedMs: 0,
-			...view,
-			label: explicitLabel || runLabel(view.task, { cwd: view.cwd }),
-			...(explicitLabel ? { explicitLabel: true } : {}),
-		});
-		this.ensureNextIdAbove(view.id);
-		this.refreshLabels();
-		this.notify();
 	}
 
 	addRun(
@@ -821,7 +798,7 @@ export class MonitorStore {
 		const run = this.find(id);
 		if (!run) return;
 		const previousStatus = run.status;
-		const terminal = status === "parked" || status === "done" || status === "failed";
+		const terminal = status === "done" || status === "failed";
 		if (previousStatus === status && (!terminal || run.endedAt !== undefined)) return;
 		const wasExecuting = previousStatus === "running" || previousStatus === "interrupting";
 		const isExecuting = status === "running" || status === "interrupting";
@@ -996,13 +973,13 @@ export const monitor = new MonitorStore();
 // Status icons
 // ---------------------------------------------------------------------------
 
-export function statusIcon(status: RunStatus, theme: Theme): string {
+export function statusIcon(status: RunIconStatus, theme: Theme): string {
 	switch (status) {
 		case "running":
 			return theme.fg("accent", "●");
 		case "interrupting":
 			return theme.fg("warning", "◐");
-		case "parked":
+		case "inactive":
 			return theme.fg("dim", "■");
 		case "done":
 			return theme.fg("success", "✓");
@@ -1018,6 +995,5 @@ export function statusLabel(run: RunView): string {
 	if (run.integrationStatus === "finalizing" && (run.status === "running" || run.status === "queued")) return "applying";
 	if (run.status === "queued") return run.activity?.startsWith("waiting for ") ? "queued" : "starting";
 	if (run.status === "interrupting") return "stopping";
-	if (run.status === "parked") return "interrupted";
 	return run.status;
 }

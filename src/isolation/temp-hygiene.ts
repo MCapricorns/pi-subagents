@@ -6,15 +6,15 @@
  * files (child prompt copies) sit in `tmp/`;
  * retained child sessions, isolated worktrees, and ephemeral swarm boards sit in
  * `sessions/`, `worktrees/`, and `swarm/`, while result excerpts live in
- * `results/`. Retained sessions and worktrees must outlive the process that made
- * them for manual recovery after reload. Every mkdtemp directory gets an owner marker with the
+ * `results/`. A worktree whose integration failed outlives the process that made
+ * it, until the user removes it. Every mkdtemp directory gets an owner marker with the
  * creating pid. At extension load, directories whose owner is dead are removed;
  * unmarked leftovers fall back to an age cap.
  *
  * Ownership keeps a live parent's retained sessions and worktrees intact even
  * when no manifest record claims them. Callers sweeping durable roots additionally
- * pass the paths their thread and recovery manifests still reference, so interrupted
- * and retained work survives even when its owner is gone.
+ * pass the paths the recovery manifest still references, so retained integration
+ * artifacts survive even when their owner is gone.
  *
  * A live sibling pi instance never loses its directories: `kill(pid, 0)` only
  * reports "no such process" when the pid genuinely does not exist, so a live
@@ -460,8 +460,8 @@ export function sweepProjectTempDirs(
  * leaves a full worktree checkout and its session behind until the whole project
  * goes idle for days — which never happens in a checkout still being worked in.
  *
- * `keep` must report every path the thread and recovery manifests still reference;
- * parked and retained recovery work outlives its owner by design. Removal is a
+ * `keep` must report every path the recovery manifest still references; retained
+ * integration artifacts outlive their owner by design. Removal is a
  * plain recursive delete, as in idle-project cleanup. An abandoned worktree may
  * leave a prunable registration in its origin repository, which
  * `git worktree prune` and routine gc clear on their own. */

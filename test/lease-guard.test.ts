@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -455,7 +454,7 @@ describe("runtime lease guard", () => {
 		} finally { await h.cleanup(); }
 	});
 
-	it("merges same-turn overlapping workers, keeps worktree pairs parallel, and rejects only interrupted owners", async () => {
+	it("merges same-turn overlapping workers, keeps worktree pairs parallel, and queues behind live owners", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-lease-writers-"));
 		const h = makeHarness(root);
 		const launched: Array<{ task: string; isolation: string }> = [];
@@ -463,8 +462,6 @@ describe("runtime lease guard", () => {
 			setEnvironment() {},
 			makeDetails: (mode: "single" | "parallel") => (results: any[]) => ({ mode, results }),
 			async startBackground(agentName: string, task: string, cwd: string, isolation: string) {
-				const { blocked } = findWriteScopeOwners(h.runtime, agentName, task, cwd);
-				if (blocked) return { agent: agentName, task, exitCode: 1, messages: [], stderr: blocked, errorMessage: blocked, usage: emptyUsage(), dispatchFailed: true };
 				launched.push({ task, isolation });
 				const id = 50 + launched.length;
 				h.runtime.threads.set(id, makeThread(id, agentName as "worker", task, cwd, "running"));
@@ -592,28 +589,6 @@ describe("runtime lease guard", () => {
 			const owners = findWriteScopeOwners(h.runtime, "worker", "Refactor src/a.ts", root);
 			assert.deepEqual(owners, { waitFor: [{ id: 51, path: "src/a.ts" }] });
 			assert.deepEqual(findWriteScopeOwners(h.runtime, "worker", "Refactor src/z.ts", root), { waitFor: [] });
-
-			// An interrupted owner never releases on its own, so it still blocks a new worker and follow-up without copying sessions.
-			h.runtime.threads.set(52, makeThread(52, "worker", "Edit src/p.ts", root, "parked"));
-			await assert.rejects(
-				subagent.execute("s1", { agent: "worker", task: "Refactor src/p.ts" }, new AbortController().signal, undefined, ctx),
-				/Interrupted run #52 \(worker\) still owns writes to src\/p\.ts\. Inspect it with subagent_status, finish from that evidence, or ask the user to retire it with \/subagents-stop 52 before another worker takes that path\./u,
-			);
-			await assert.rejects(
-				subagent.execute("b3", { tasks: [{ agent: "worker", task: "Refactor src/p.ts" }, { agent: "worker", task: "Edit src/q.ts" }] }, new AbortController().signal, undefined, ctx),
-				/Parallel admission rejected: tasks\[0\]: Interrupted run #52/u,
-			);
-			const completed = makeThread(10, "worker", "Earlier work on src/other.ts", root, "completed");
-			completed.sessionId = "retained";
-			completed.sessionDir = join(root, "source-session");
-			await mkdir(completed.sessionDir, { recursive: true });
-			await writeFile(join(completed.sessionDir, "2026_retained.jsonl"), "history");
-			h.runtime.threads.set(10, completed);
-			const msgResp = await h.tools.get("subagent_message").execute("m1", { id: 10, message: "Also edit src/p.ts" }, new AbortController().signal, undefined, ctx);
-			assert.equal(msgResp.isError, true);
-			assert.match(msgResp.content[0].text, /Interrupted run #52 \(worker\) still owns writes to src\/p\.ts/u);
-			assert.equal(existsSync(join(getProjectRoot(h.configPath, root), "sessions")), false, "rejected follow-up must not create sessions directory or copy files");
-			assert.equal(launched.length, 0);
 		} finally { await h.cleanup(); }
 	});
 
@@ -651,8 +626,6 @@ describe("runtime lease guard", () => {
 			assert.equal(waited, true);
 			assert.equal(findUnresolvedWriteOwner(h.runtime, [{ id: 61, path: "src/a.ts" }]), undefined);
 
-			owner.state = "parked";
-			assert.match(findUnresolvedWriteOwner(h.runtime, [{ id: 61, path: "src/a.ts" }]) ?? "", /Interrupted run #61/u);
 			owner.state = "failed";
 			owner.lastResult = {
 				agent: "worker", task: owner.task, exitCode: 1, messages: [], stderr: "", usage: emptyUsage(),

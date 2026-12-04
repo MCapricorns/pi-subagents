@@ -33,6 +33,7 @@ import {
 	statusIcon,
 	statusLabel,
 	type MonitorStore,
+	type RunIconStatus,
 	type RunView,
 } from "./monitor.ts";
 
@@ -89,7 +90,6 @@ interface PanelDetailModel {
 
 export interface SubagentsPanelRuntime {
 	threads: ReadonlyMap<number, SubagentThread>;
-	durableRestore?: Promise<void>;
 }
 
 type PanelSwarmController = Pick<
@@ -112,7 +112,7 @@ interface PanelRunEntry {
 	/** True when §label§ came from the caller (a Swarm "@member"). */
 	explicitLabel?: boolean;
 	stateLabel: string;
-	iconStatus: RunView["status"];
+	iconStatus: RunIconStatus;
 	priority: number;
 	order: number;
 	model?: string;
@@ -248,7 +248,7 @@ function sectionHeading(theme: Theme, label: string, width: number, color: "acce
 	return theme.fg(color, theme.bold(text)) + theme.fg(RULE_COLOR, "─".repeat(fill));
 }
 
-function statusColor(status: RunView["status"]): "error" | "warning" | "accent" | "success" | "dim" {
+function statusColor(status: RunIconStatus): "error" | "warning" | "accent" | "success" | "dim" {
 	if (status === "failed") return "error";
 	if (status === "interrupting" || status === "queued") return "warning";
 	if (status === "running") return "accent";
@@ -298,9 +298,9 @@ function rightTelemetry(entry: PanelRunEntry, width: number, theme: Theme): stri
 function resolveRunPresentation(
 	thread: SubagentThread | undefined,
 	runView: RunView | undefined,
-): { stateLabel: string; iconStatus: RunView["status"]; priority: number } {
+): { stateLabel: string; iconStatus: RunIconStatus; priority: number } {
 	if (thread && runView) {
-		if (thread.retired) return { stateLabel: "stopped", iconStatus: "parked", priority: 4 };
+		if (thread.retired) return { stateLabel: "stopped", iconStatus: "inactive", priority: 4 };
 		if (thread.lifecycleOperation === "stop" || runView.status === "interrupting") {
 			return { stateLabel: "stopping", iconStatus: "interrupting", priority: 1 };
 		}
@@ -318,7 +318,7 @@ function resolveRunPresentation(
 		const label = statusDisplayState(thread);
 		if (label === "settling") return { stateLabel: "settling", iconStatus: "running", priority: 2 };
 		if (label === "completed") return { stateLabel: "completed", iconStatus: "done", priority: 4 };
-		return { stateLabel: label, iconStatus: "parked", priority: 4 };
+		return { stateLabel: label, iconStatus: "inactive", priority: 4 };
 	}
 	if (thread) {
 		const label = statusDisplayState(thread);
@@ -327,7 +327,7 @@ function resolveRunPresentation(
 		if (label === "running" || label === "settling") return { stateLabel: label, iconStatus: "running", priority: 2 };
 		if (label === "queued") return { stateLabel: label, iconStatus: "queued", priority: 3 };
 		if (label === "completed") return { stateLabel: label, iconStatus: "done", priority: 4 };
-		return { stateLabel: label, iconStatus: "parked", priority: 4 };
+		return { stateLabel: label, iconStatus: "inactive", priority: 4 };
 	}
 	const view = runView!;
 	const label = statusLabel(view);
@@ -613,7 +613,7 @@ export class SubagentsPanelComponent implements Component {
 		const width = cardGeometry(panelWidth).content;
 		const counts = new Map<string, number>();
 		for (const entry of entries) counts.set(entry.stateLabel, (counts.get(entry.stateLabel) ?? 0) + 1);
-		const summaryParts = ["failed", "stopping", "running", "applying", "settling", "starting", "queued", "interrupted", "completed", "stopped"]
+		const summaryParts = ["failed", "stopping", "running", "applying", "settling", "starting", "queued", "completed", "stopped"]
 			.filter((state) => counts.has(state))
 			.map((state) => counts.get(state) + " " + state);
 		const summary = entries.length === 0
@@ -1576,7 +1576,6 @@ export async function openSubagentsPanel(
 	runtime: SubagentsPanelRuntime,
 	swarmController?: PanelSwarmController,
 ): Promise<void> {
-	if (runtime.durableRestore) await runtime.durableRestore;
 	if (ctx.mode !== "tui") {
 		if (swarmController?.isActive()) {
 			ctx.ui.notify(swarmController.formatCompactStatus(), "info");

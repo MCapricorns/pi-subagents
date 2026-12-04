@@ -97,21 +97,6 @@ interface WorktreeTarget {
 	head: string;
 }
 
-/** Persistable projection of one worktree handle for crash/reload recovery. */
-export interface WorktreeSnapshot {
-	originalCwd: string;
-	originalRoot: string;
-	cwd: string;
-	worktreePath: string;
-	tempDir: string;
-	patchPath: string;
-	head: string;
-	integrationBaseHead: string;
-	state: "active" | "retained" | "integrated" | "no_changes";
-	/** Present when a retained worktree already applied its patch and only cleanup failed. */
-	integrated?: boolean;
-}
-
 interface WorktreeCreateOptions {
 	runner?: CommandRunner;
 	/** Parent directory for the worktree group: the project-scoped worktrees root. */
@@ -140,11 +125,7 @@ export interface WorktreeIsolation {
 	readonly tempDir: string;
 	readonly patchPath: string;
 	readonly head: string;
-	/** Diff base retained in snapshots so recovery never reapplies integrated work. */
-	readonly integrationBaseHead: string;
 	readonly state: "active" | "finalizing" | WorktreeFinalizationStatus;
-	/** True once the patch has been applied to the original working tree. */
-	readonly integrated?: boolean;
 	/** Remove an unused worktree whose dispatch was cancelled. */
 	discard(): Promise<void>;
 	/** Idempotent across stale generations and repeated stop/shutdown paths. */
@@ -321,10 +302,6 @@ async function resolveRepositoryLocation(
 	return { originalCwd, originalRoot, indexPath };
 }
 
-export async function resolveRepositoryRoot(cwd: string): Promise<string> {
-	return (await resolveRepositoryLocation(cwd, runCommand)).originalRoot;
-}
-
 /** Resolve and validate the Git repository/worktree that contains cwd. */
 async function resolveWorktreeTarget(
 	cwd: string,
@@ -355,7 +332,6 @@ async function resolveWorktreeTarget(
 
 class GitWorktreeIsolation implements WorktreeIsolation {
 	private currentState: WorktreeIsolation["state"] = "active";
-	private alreadyIntegrated = false;
 	private finalization?: Promise<WorktreeFinalization>;
 	private discardPromise?: Promise<void>;
 	readonly originalCwd: string;
@@ -366,8 +342,6 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 	readonly patchPath: string;
 	readonly head: string;
 	private readonly runner: CommandRunner;
-	/** A restored base may represent work already integrated into the parent. */
-	readonly integrationBaseHead: string;
 
 	constructor(
 		originalCwd: string,
@@ -378,11 +352,6 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		patchPath: string,
 		head: string,
 		runner: CommandRunner,
-		integrationBaseHead: string = head,
-		restored?: {
-			state: WorktreeIsolation["state"];
-			integrated?: boolean;
-		},
 	) {
 		this.originalCwd = originalCwd;
 		this.originalRoot = originalRoot;
@@ -392,23 +361,10 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		this.patchPath = patchPath;
 		this.head = head;
 		this.runner = runner;
-		this.integrationBaseHead = integrationBaseHead;
-		if (restored) {
-			this.currentState = restored.state;
-			this.alreadyIntegrated = restored.state === "integrated" || restored.integrated === true;
-			if (restored.state === "integrated" || restored.state === "no_changes") {
-				const integrated = restored.state === "integrated";
-				this.finalization = Promise.resolve({ status: restored.state, integrated, hadChanges: integrated });
-			}
-		}
 	}
 
 	get state(): WorktreeIsolation["state"] {
 		return this.currentState;
-	}
-
-	get integrated(): boolean {
-		return this.alreadyIntegrated;
 	}
 
 	discard(): Promise<void> {
@@ -477,8 +433,7 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 		);
 	}
 
-	/** Replace any earlier attempt's patch atomically so retrying finalization on
-	 * a restored worktree never fails with EEXIST or leaves a partial patch. */
+	/** Write the patch atomically so a concurrent reader never sees a partial file. */
 	private async writePatchAtomically(content: Buffer): Promise<void> {
 		const temporaryPath = `${this.patchPath}.${process.pid}.${Date.now()}.tmp`;
 		try {
@@ -490,20 +445,6 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 	}
 
 	private async finalizeOnce(): Promise<WorktreeFinalization> {
-		// If a previous attempt already applied the patch and only cleanup failed,
-		// retry removal without re-applying the patch to the caller's working tree.
-		if (this.alreadyIntegrated) {
-			try {
-				const cleanupError = await removeWorktreeGroup(
-					{ originalRoot: this.originalRoot, worktreePath: this.worktreePath, tempDir: this.tempDir },
-					this.runner,
-				);
-				if (cleanupError) return this.retainedResult(true, true, cleanupError);
-				return { status: "integrated", integrated: true, hadChanges: true };
-			} catch (error) {
-				return this.retainedResult(true, true, errorMessage(error));
-			}
-		}
 		let hadChanges = false;
 		let integrated = false;
 		try {
@@ -511,10 +452,7 @@ class GitWorktreeIsolation implements WorktreeIsolation {
 			hadChanges = diff.stdout.length > 0;
 			if (hadChanges) await this.writePatchAtomically(diff.stdout);
 			const cleanupError = await runInRepositoryWorktreeLock(this.originalRoot, async () => {
-				if (hadChanges) {
-					integrated = await this.applyPatchThreeWay();
-					this.alreadyIntegrated = integrated;
-				}
+				if (hadChanges) integrated = await this.applyPatchThreeWay();
 				return removeWorktreeGroupUnlocked(
 					{ originalRoot: this.originalRoot, worktreePath: this.worktreePath, tempDir: this.tempDir },
 					this.runner,
@@ -721,7 +659,7 @@ export async function createWorktreeIsolation(
 	const target = await resolveWorktreeTarget(cwd, runner);
 	const tempBase = resolve(options.tempBaseDir);
 	// Ownership is how a later load tells a worktree still in use from one a
-	// crash abandoned, since neither has a durable record until it checkpoints.
+	// crash abandoned.
 	const tempDir = await createOwnedTempDir(tempBase, WORKTREE_DIR_PREFIX);
 	registerWorktreeLock(tempDir, acquireDirectoryOccupancyLock(tempDir, `.active-${process.pid}-worktree.lock`));
 	const worktreePath = join(tempDir, "worktree");
@@ -773,94 +711,3 @@ export async function createWorktreeIsolation(
 	}
 }
 
-/** Snapshot only states whose filesystem or repository objects still exist.
- * Transient (`finalizing`) and discarded handles are not persistable. */
-export function worktreeSnapshot(worktree: WorktreeIsolation): WorktreeSnapshot | undefined {
-	const state = worktree.state;
-	if (state !== "active" && state !== "retained" && state !== "integrated" && state !== "no_changes") {
-		return undefined;
-	}
-	return {
-		originalCwd: worktree.originalCwd,
-		originalRoot: worktree.originalRoot,
-		cwd: worktree.cwd,
-		worktreePath: worktree.worktreePath,
-		tempDir: worktree.tempDir,
-		patchPath: worktree.patchPath,
-		head: worktree.head,
-		integrationBaseHead: worktree.integrationBaseHead,
-		state,
-		...(state === "retained" && worktree.integrated ? { integrated: true } : {}),
-	};
-}
-
-/** Validate an untrusted persisted snapshot; null when it is unusable. */
-export function normalizeWorktreeSnapshot(value: unknown): WorktreeSnapshot | null {
-	if (!value || typeof value !== "object") return null;
-	const raw = value as Record<string, unknown>;
-	const fields: Record<string, string> = {};
-	for (const key of [
-		"originalCwd",
-		"originalRoot",
-		"cwd",
-		"worktreePath",
-		"tempDir",
-		"patchPath",
-		"head",
-		"integrationBaseHead",
-	] as const) {
-		if (typeof raw[key] !== "string" || !raw[key]) return null;
-		fields[key] = raw[key] as string;
-	}
-	if (raw.state !== "active" && raw.state !== "retained" && raw.state !== "integrated" && raw.state !== "no_changes") {
-		return null;
-	}
-	return {
-		originalCwd: fields.originalCwd!,
-		originalRoot: fields.originalRoot!,
-		cwd: fields.cwd!,
-		worktreePath: fields.worktreePath!,
-		tempDir: fields.tempDir!,
-		patchPath: fields.patchPath!,
-		head: fields.head!,
-		integrationBaseHead: fields.integrationBaseHead!,
-		state: raw.state,
-		...(raw.state === "retained" && raw.integrated === true ? { integrated: true } : {}),
-	};
-}
-
-/** Rebuild a handle from a persisted snapshot. Returns undefined when the
- * on-disk worktree that an active/retained snapshot promises is gone; settled
- * states (integrated/no_changes) intentionally need no filesystem. */
-export async function restoreWorktreeIsolation(
-	snapshot: WorktreeSnapshot,
-): Promise<WorktreeIsolation | undefined> {
-	const needsWorktree = snapshot.state === "active" || (snapshot.state === "retained" && !snapshot.integrated);
-	if (needsWorktree && !existsSync(snapshot.worktreePath)) {
-		return undefined;
-	}
-	if (
-		snapshot.state === "retained" &&
-		snapshot.integrated &&
-		!existsSync(snapshot.worktreePath) &&
-		!existsSync(snapshot.patchPath) &&
-		!existsSync(snapshot.tempDir)
-	) {
-		return undefined;
-	}
-	return new GitWorktreeIsolation(
-		snapshot.originalCwd,
-		snapshot.originalRoot,
-		snapshot.cwd,
-		snapshot.worktreePath,
-		snapshot.tempDir,
-		snapshot.patchPath,
-		snapshot.head,
-		runCommand,
-		snapshot.integrationBaseHead,
-		{
-			state: snapshot.state,
-			integrated: snapshot.integrated,
-		},
-	);
-}

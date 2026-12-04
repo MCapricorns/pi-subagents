@@ -14,7 +14,7 @@ import { formatRuntimeCompletionBlock } from "../src/lifecycle/thread-shared.ts"
 import { registerLookupTools } from "../src/lifecycle/tools.ts";
 import { createDispatchCore, type DispatchCore } from "../src/lifecycle/dispatch-core.ts";
 import { formatCompletionBlock } from "../src/presentation/format.ts";
-import { monitor } from "../src/presentation/monitor.ts";
+import { monitor, type RunView } from "../src/presentation/monitor.ts";
 
 type RegisteredTool = {
 	exposure?: string;
@@ -46,6 +46,11 @@ function harness(configPath = join(tmpdir(), `pi-subagents-control-${process.pid
 
 function resultText(result: any): string {
 	return result.content.map((part: { text?: string }) => part.text ?? "").join("\n");
+}
+
+/** Seed a monitor row with an exact id, as a run started in this session would have. */
+function seedRun(view: { id: number; agent: string; task: string; status: RunView["status"]; elapsedMs?: number }): void {
+	monitor.getRuns().push({ usage: emptyUsage(), elapsedMs: 0, ...view });
 }
 
 function makeThread(id: number, state: ThreadState = "running"): SubagentThread {
@@ -122,26 +127,6 @@ describe("subagent_status", () => {
 		} finally { await shutdown(runtime); }
 	});
 
-	it("waits for existing durable restoration before reporting a run missing", async () => {
-		const { runtime, tools } = harness();
-		const restored = deferred();
-		runtime.durableRestore = restored.promise;
-		let answered = false;
-		const lookup = execute(tools.get("subagent_status")!, { id: 6 }).then((response) => {
-			answered = true;
-			return response;
-		});
-		try {
-			await Promise.resolve();
-			assert.equal(answered, false);
-			runtime.threads.set(6, makeThread(6, "parked"));
-			restored.resolve();
-			const response = await lookup;
-			assert.equal(response.isError, undefined);
-			assert.equal(response.details.runs[0].state, "interrupted");
-		} finally { restored.resolve(); await shutdown(runtime); }
-	});
-
 	it("returns the existing full-result artifact without rewriting it or redelivering completion", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-status-result-"));
 		const { runtime, tools, sent } = harness(join(root, "config.json"));
@@ -201,7 +186,7 @@ describe("subagent_status", () => {
 		let stops = 0;
 		attachRunning(thread.control, { stop: async () => { stops++; } });
 		runtime.threads.set(thread.id, thread);
-		monitor.restoreRun({ id: 7, agent: "worker", task: thread.task, status: "running", elapsedMs: 1200 });
+		seedRun({ id: 7, agent: "worker", task: thread.task, status: "running", elapsedMs: 1200 });
 		monitor.recordToolStart(7, "read", "read src/index.ts");
 		try {
 			assert.ok(tools.has("subagent_status"), "the status interface must be registered");
@@ -234,7 +219,7 @@ describe("subagent_status", () => {
 		runtime.threads.set(1, thread);
 		runtime.threads.set(10, makeThread(10, "queued"));
 		runtime.registerRunResult(1, thread.lastResult);
-		monitor.restoreRun({ id: 1, agent: "worker", task: thread.task, status: "failed" });
+		seedRun({ id: 1, agent: "worker", task: thread.task, status: "failed" });
 		monitor.beginTurn();
 		try {
 			assert.ok(tools.has("subagent_status"), "the status interface must be registered");
@@ -252,7 +237,7 @@ describe("subagent_status", () => {
 		} finally { await shutdown(runtime); }
 	});
 
-	it("distinguishes queue waits, Git settlement, and recovered interrupted work", async () => {
+	it("distinguishes queue waits, Git settlement, and stopping work", async () => {
 		const { runtime, tools } = harness();
 		const queued = makeThread(21, "queued");
 		const settling = makeThread(22);
@@ -260,16 +245,15 @@ describe("subagent_status", () => {
 		settling.isolation = "worktree";
 		runtime.threads.set(21, queued);
 		runtime.threads.set(22, settling);
-		runtime.threads.set(23, makeThread(23, "parked"));
 		const stopping = makeThread(24, "stopped");
 		stopping.retired = true;
 		stopping.lifecycleOperation = "stop";
 		runtime.threads.set(24, stopping);
-		monitor.restoreRun({ id: 21, agent: "worker", task: queued.task, status: "queued" });
+		seedRun({ id: 21, agent: "worker", task: queued.task, status: "queued" });
 		try {
 			assert.ok(tools.has("subagent_status"), "the status interface must be registered");
 			const response = await execute(tools.get("subagent_status")!);
-			assert.deepEqual(response.details.runs.map((run: any) => run.state), ["queued", "settling", "interrupted", "stopping"]);
+			assert.deepEqual(response.details.runs.map((run: any) => run.state), ["queued", "settling", "stopping"]);
 			assert.match(resultText(response), /^#21 worker · queued · \S+ — starting$/mu);
 		} finally { await shutdown(runtime); }
 	});
@@ -463,10 +447,10 @@ describe("subagent_message", () => {
 		} finally { await shutdown(runtime); await rm(root, { recursive: true, force: true }); }
 	});
 
-	it("gives recovery guidance for interrupted and failed runs without waiting or restarting", async () => {
+	it("gives recovery guidance for stopped and failed runs without waiting or restarting", async () => {
 		const { runtime, tools } = harness();
 		try {
-			for (const state of ["parked", "failed"] as const) {
+			for (const state of ["stopped", "failed"] as const) {
 				runtime.threads.set(69, makeThread(69, state));
 				const response = await execute(tools.get("subagent_message")!, { id: 69, message: "Continue" });
 				assert.equal(response.isError, true);
@@ -592,7 +576,7 @@ describe("stopThreads and parseExactRunId", () => {
 		let stops = 0;
 		attachRunning(thread.control, { stop: async () => { stops++; } });
 		runtime.threads.set(31, thread);
-		monitor.restoreRun({ id: 31, agent: "worker", task: thread.task, status: "running" });
+		seedRun({ id: 31, agent: "worker", task: thread.task, status: "running" });
 		try {
 			const outcome = await stopThreads(runtime, [31], "Stopped by /subagents-stop.");
 			assert.equal(thread.state, "stopped");

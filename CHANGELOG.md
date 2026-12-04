@@ -1,5 +1,11 @@
 # Changelog
 
+## 7.0.23
+
+- Escalate to Swarm automatically: a `subagent` call that would leave three or more runs live starts Swarm mode and adds the tasks as named members, and the standing verifier joins with the first one. Pass `swarm: false` on that call to keep plain runs; headless sessions never escalate. Before, the only nudge was one hint line in a launch receipt, so a fan-out of five runs could run without Swarm.
+- Remove the `/subagents` command from the menu. `Alt+S` and `/swarm board` still open the panel.
+- Stop recovering interrupted runs across sessions. When the process ends, unfinished runs are gone: nothing is saved, nothing comes back on the next start, and no notice is shown. Quitting now deletes this session's run sessions and result files, and leftover run-recovery manifests from older versions are discarded so their artifacts are reclaimed. A finished run whose worktree integration failed is still kept and shown at startup.
+
 ## 7.0.22
 
 - Give every concurrent subagent its own title. Labels now ignore workspace roots, prose pairs (`read/write`), property accesses (`run.label`), and URLs; colliding labels are re-cut from what differs between the briefs (a unique path or symbol, else the text after the longest common prefix); identical briefs in different folders get the folder name.

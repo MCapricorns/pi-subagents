@@ -17,7 +17,7 @@ import { formatCatalogEntry } from "./agents.ts";
 import { ORCHESTRATION_SECTION } from "./orchestration.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
 import { comparablePath } from "../isolation/managed-paths.ts";
-import { dispatchCapacity, isActiveOrParkedThread } from "../lifecycle/thread-shared.ts";
+import { dispatchCapacity, isActiveThread } from "../lifecycle/thread-shared.ts";
 import type { ThreadLifecycleOperation, ThreadState } from "../lifecycle/runtime.ts";
 
 export interface PhaseLeaseSource {
@@ -65,7 +65,7 @@ export function findDuplicateDispatch(
 	let settled: PhaseLeaseSource | undefined;
 	for (const source of sources) {
 		if (comparablePath(source.cwd) !== cwdKey || normalizeTaskText(source.task) !== taskKey) continue;
-		if (isActiveOrParkedThread(source)) return { source, kind: "active" };
+		if (isActiveThread(source)) return { source, kind: "active" };
 		if (!settled && isSettledLease(source)) settled = source;
 	}
 	return settled ? { source: settled, kind: "settled" } : undefined;
@@ -81,8 +81,6 @@ export function duplicateDispatchRemedy(owner: PhaseLeaseSource): string {
 			return "It is still starting. Continue disjoint work or pause for its result.";
 		case "interrupting":
 			return "It is being interrupted. Inspect the retained result with subagent_status once the interruption finishes.";
-		case "parked":
-			return `That interrupted run keeps the phase claimed. Inspect its retained result with subagent_status and finish from that evidence, or ask the user to retire it with /subagents-stop ${owner.id} if discarding its retained session is intended.`;
 		case "completed":
 			return `Reuse its result via subagent_status({ id: ${owner.id} }); use subagent_message({ id: ${owner.id}, message: "<bounded next step>" }) for additional work. A new deliverable needs its own brief.`;
 		case "failed":
@@ -95,8 +93,7 @@ export function duplicateDispatchRemedy(owner: PhaseLeaseSource): string {
 function displayLeaseState(source: Pick<PhaseLeaseSource, "state" | "lifecycleOperation" | "waitingFor">): string {
 	return source.lifecycleOperation === "settle" ? "settling"
 		: source.lifecycleOperation === "stop" ? "stopping"
-			: source.state === "parked" ? "interrupted"
-				: source.state === "queued" && source.waitingFor ? `queued after ${source.waitingFor}` : source.state;
+			: source.state === "queued" && source.waitingFor ? `queued after ${source.waitingFor}` : source.state;
 }
 
 /** A follow-up can check ownership before copying history. Fresh admission
@@ -123,8 +120,8 @@ function leaseLine(source: PhaseLeaseSource): string {
 /** Prompt-section view of active leases, bounded so a wide batch cannot grow
  * every later prompt. */
 function formatActivePhaseLeases(sources: Iterable<PhaseLeaseSource>, slotOwners: ReadonlySet<number>): string {
-	const priority = (source: PhaseLeaseSource) => slotOwners.has(source.id) ? 0 : source.state === "parked" ? 2 : 1;
-	const active = [...sources].filter(isActiveOrParkedThread)
+	const priority = (source: PhaseLeaseSource) => slotOwners.has(source.id) ? 0 : 1;
+	const active = [...sources].filter(isActiveThread)
 		.sort((left, right) => priority(left) - priority(right));
 	if (active.length === 0) return "";
 	const lines = active.slice(0, MAX_ACTIVE_LEASES).map(leaseLine);
@@ -134,13 +131,6 @@ function formatActivePhaseLeases(sources: Iterable<PhaseLeaseSource>, slotOwners
 	return lines.join("\n");
 }
 
-
-/** One-line nudge for a fan-out that has outgrown one-off subagents. */
-export function formatSwarmEscalationHint(runCount: number): string {
-	return runCount >= 3
-		? "\nIf these streams must coordinate or review each other's work, use Swarm instead: `swarm({ action: \"start\" })` — every Swarm keeps a nitpicking verifier."
-		: "";
-}
 
 export const BACKGROUND_RECEIPT_TAIL =
 
@@ -188,7 +178,7 @@ function delegationBody(agents: AgentConfig[], options: DelegationPromptOptions 
 		...agents.flatMap((agent) => TYPICAL_WORK[agent.name] ? [`Typical ${agent.name} work: ${TYPICAL_WORK[agent.name]}`] : []),
 		`Also stay in main for user-facing design choices, explicit "do it yourself" requests, or steps cheaper to do than brief. ${hasWorker ? "Keep related edits with their tests in one worker; questions" : "Questions"} and review-only requests authorize research, not edits.`,
 		...(options.swarmAvailable
-			? ['Escalate to Swarm (`swarm({ action: "start" })`) only for heavy multi-stream work (3+ independent streams that must coordinate, or an author + independent verifier loop); every Swarm keeps a nitpicking verifier. Keep routine work in `subagent`.']
+			? ['A `subagent` call that would leave 3+ runs live escalates to Swarm automatically: the tasks become named members and a verifier joins. Pass `swarm: false` only when plain runs are clearly better, or call `swarm({ action: "start" })` to set up the board first.']
 			: []),
 		...(options.codemodeActive
 			? [options.swarmAvailable

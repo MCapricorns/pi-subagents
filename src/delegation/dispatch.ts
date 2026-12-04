@@ -21,11 +21,13 @@ import {
 	resolveRunLabels,
 	statusIcon,
 } from "../presentation/monitor.ts";
-import { duplicateDispatchRemedy, findDuplicateDispatch, formatPhaseLeaseReceipt, formatSwarmEscalationHint } from "./prompt.ts";
+import { duplicateDispatchRemedy, findDuplicateDispatch, formatPhaseLeaseReceipt } from "./prompt.ts";
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
 import { awaitRunResultsAndFinalize, SubagentWaitSchema } from "../lifecycle/await-results.ts";
 import { createDispatchCore, type DispatchCore } from "../lifecycle/dispatch-core.ts";
-import { findBatchWriteOverlaps, findWriteScopeOwners, formatMergedWorkerTask, releasePendingDispatch } from "../lifecycle/lease-guard.ts";
+import { dispatchCapacity } from "../lifecycle/thread-shared.ts";
+import { formatEscalationReceipt, shouldEscalateToSwarm, type SwarmEscalation } from "../swarm/escalate.ts";
+import { findBatchWriteOverlaps, formatMergedWorkerTask, pendingDispatchTaskCount, releasePendingDispatch } from "../lifecycle/lease-guard.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
 import {
 	getResultError,
@@ -69,6 +71,9 @@ const SubagentParams = Type.Object({
 		description: "Usually omit. Workers default to a temporary Git worktree (applied back to your checkout on finish; falls back to checkout if no commit yet); researchers always read the checkout. worktree = require isolation (worker only); shared = edit checkout directly. Not a sandbox. Default for tasks in a batch.",
 	})),
 	wait: SubagentWaitSchema,
+	swarm: Type.Optional(Type.Boolean({
+		description: "false keeps plain subagent runs even when the call would leave 3+ runs live; the default (and true) escalates such a fan-out to Swarm automatically.",
+	})),
 });
 
 /** Explicit overrides win. Implementation uses a worktree even for a single
@@ -129,8 +134,6 @@ function parallelAdmissionConflict(
 			const owner = duplicate.source;
 			return `tasks[${task.index}] duplicates ${duplicate.kind} run #${owner.id} (${owner.agentName}). ${duplicateDispatchRemedy(owner)}`;
 		}
-		const { blocked } = findWriteScopeOwners(runtime, task.agent, task.task, task.cwd);
-		if (blocked) return `tasks[${task.index}]: ${blocked}`;
 	}
 	return undefined;
 }
@@ -227,7 +230,7 @@ function formatResultRow(
 	const failed = !pending && isFailedResult(result);
 	const status = pending ? (handedOff ? "running in background" : awaited ? "incomplete" : "accepted")
 		: failed ? (result.runId === undefined ? "not started" : "failed") : "done";
-	const icon = statusIcon(pending ? (handedOff ? "running" : awaited ? "parked" : "queued") : failed ? "failed" : "done", theme);
+	const icon = statusIcon(pending ? (handedOff ? "running" : awaited ? "inactive" : "queued") : failed ? "failed" : "done", theme);
 	const identity = result.runId === undefined ? result.agent : `#${result.runId} ${result.agent}`;
 	const error = getResultError(result);
 	const isolation = result.isolation === "worktree" ? formatWorktreeStatus(result.integrationStatus, result.integrationApplied) : undefined;
@@ -246,13 +249,15 @@ export function registerSubagentTool(
 	pi: ExtensionAPI,
 	runtime: SubagentRuntime,
 	core: Pick<DispatchCore, "setEnvironment" | "startBackground" | "makeDetails"> = createDispatchCore(runtime),
+	options: { escalate?: SwarmEscalation } = {},
 ): void {
 	const { startBackground, makeDetails } = core;
+	const escalation = options.escalate;
 
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
-		description: `Start background \`researcher\` or \`worker\` runs on their own models. Pass \`{ agent, task }\` for one run (default) or \`{ tasks }\` for up to ${MAX_CONCURRENT_SUBAGENTS} independent runs. In interactive sessions this returns a receipt immediately and delivers each result as it finishes.`,
+		description: `Start background \`researcher\` or \`worker\` runs on their own models. Pass \`{ agent, task }\` for one run (default) or \`{ tasks }\` for up to ${MAX_CONCURRENT_SUBAGENTS} independent runs. In interactive sessions this returns a receipt immediately and delivers each result as it finishes. A call that would leave 3+ runs live escalates to Swarm automatically; pass \`swarm: false\` to keep plain runs.`,
 		promptSnippet: "Delegate research (researcher) or bounded edits/checks (worker, auto worktree) to background subagents",
 		promptGuidelines: [
 			"Prefer subagent over main-agent tools for multi-file exploration, bounded implementation, tests/docs, or check fixes; default to a single { agent, task } run.",
@@ -288,10 +293,7 @@ export function registerSubagentTool(
 					throw new Error(`${field} must contain at least one non-whitespace character. No runs were started.`);
 				}
 				const wait = params.wait ?? (ctx.hasUI === false);
-				// Run ids are allocated below; restore raises the allocator above every
-				// id a durable record still owns, so a dispatch racing it could hand a
-				// fresh run the id of a parked thread and overwrite its record.
-				const [, config] = await Promise.all([runtime.durableRestore, loadConfig(runtime.configPath)]);
+				const config = await loadConfig(runtime.configPath);
 				if (signal?.aborted) throw new Error("Subagent dispatch cancelled before any run started.");
 				let launch: MergedDispatch = { tasks: prepared, notes: [] };
 				if (mode === "parallel") {
@@ -304,6 +306,30 @@ export function registerSubagentTool(
 				}
 
 				core.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
+				if (escalation && shouldEscalateToSwarm({
+					// Other calls in this turn reserved their tasks but have not started them
+					// yet; counting those keeps two concurrent two-task calls from both
+					// seeing only two live runs.
+					liveAfter: dispatchCapacity(runtime.threads.values()).activeIds.size
+						+ pendingDispatchTaskCount(runtime, toolCallId)
+						+ launch.tasks.length,
+					requested: params.swarm,
+					interactive: ctx.hasUI !== false,
+				})) {
+					// Swarm members skip the per-run duplicate check, so admission runs here for both modes.
+					const conflict = parallelAdmissionConflict(launch.tasks, runtime);
+					if (conflict) throw new Error(`Swarm escalation rejected: ${conflict} No swarm members were started.`);
+					if (params.wait === true) launch.notes.push("wait: true was ignored: Swarm members finish on the board, not in this tool result.");
+					const escalated = await escalation.escalate(ctx, launch.tasks);
+					if (!escalated.startError) {
+						return {
+							content: [{ type: "text", text: formatEscalationReceipt(escalated, launch.notes) }],
+							details: makeDetails(mode)([]),
+							...(escalated.members.length === 0 ? { isError: true } : {}),
+						};
+					}
+					launch.notes.push(`Swarm escalation failed (${escalated.startError}); started plain subagent runs instead.`);
+				}
 				const baselineCache = launch.tasks.length > 1 ? new Map<string, string>() : undefined;
 				// Reserve the whole batch in this turn before any other tool admission runs.
 				const results = await Promise.all(launch.tasks.map((item) => startBackground(
@@ -330,8 +356,7 @@ export function registerSubagentTool(
 				const details = makeDetails(mode)(results);
 
 				if (!wait) {
-					const swarmHint = formatSwarmEscalationHint(ids.length);
-					return { content: [{ type: "text", text: formatPhaseLeaseReceipt(ids, runtime.threads) + swarmHint + mergeNotes + failureNotes }], details };
+					return { content: [{ type: "text", text: formatPhaseLeaseReceipt(ids, runtime.threads) + mergeNotes + failureNotes }], details };
 				}
 
 

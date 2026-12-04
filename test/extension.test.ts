@@ -2,12 +2,11 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { it } from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
 import registerExtension from "../index.ts";
 import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
-import { upsertThreadRecord } from "../src/lifecycle/durable.ts";
 import { monitor } from "../src/presentation/monitor.ts";
 
 type CommandHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
@@ -84,31 +83,16 @@ it("deletes storage only for /subagents-cleanup without an unknown argument", as
 	const projectDir = join(root, "project");
 	await mkdir(projectDir, { recursive: true });
 	const configPath = join(root, "pi-subagents.json");
-	await upsertThreadRecord(configPath, {
-		durableId: "ext-parked-7",
-		runId: 7,
-		createdAt: Date.now(),
-		updatedAt: Date.now(),
-		generation: 1,
-		agentName: "worker",
-		task: "stopped parked test",
-		cwd: projectDir,
-		executionCwd: projectDir,
-		isolation: "shared",
-		state: "parked",
-		elapsedMs: 1,
-		childPids: [],
-	});
+	const legacyManifest = join(getProjectRoot(configPath, projectDir), "pi-subagents-threads.json");
+	await mkdir(dirname(legacyManifest), { recursive: true });
+	await writeFile(legacyManifest, JSON.stringify({ version: 1, records: [{ durableId: "ext-7", runId: 7 }] }));
 	const startCtx = { cwd: projectDir, hasUI: false, mode: "print", scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: ctx.ui };
 	for (const handler of startHandlers) await handler({}, startCtx);
+	assert.equal(existsSync(legacyManifest), false, "session start discards a leftover run-recovery manifest");
 	await stopCmd("", { ...ctx, cwd: projectDir } as unknown as ExtensionCommandContext);
 	assert.match(notices.at(-1)!.message, /No active subagent runs to stop/u);
 	await stopCmd("#7", { ...ctx, cwd: projectDir } as unknown as ExtensionCommandContext);
-	assert.match(notices.at(-1)!.message, /Stopped 1 subagent run: #7 worker/u);
-	assert.equal(sent.at(-1)?.message.customType, "subagent-cancelled");
-	assert.deepEqual(sent.at(-1)?.message.details, { runIds: [7] });
-	await stopCmd("#7", { ...ctx, cwd: projectDir } as unknown as ExtensionCommandContext);
-	assert.match(notices.at(-1)!.message, /Run #7 is already stopped\./u);
+	assert.match(notices.at(-1)!.message, /No subagent run matches #7/u);
 
 	const renderer = renderers.get("subagent-result");
 	assert.ok(renderer);

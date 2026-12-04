@@ -103,8 +103,8 @@ describe("duplicate dispatch", () => {
 		assert.equal(findDuplicateDispatch(active, "Trace dispatch phase ownership", process.cwd()), undefined);
 	});
 
-	it("treats every live, parked, and settling state as an active lease", () => {
-		for (const state of ["queued", "running", "interrupting", "parked"] as const) {
+	it("treats every live and settling state as an active lease", () => {
+		for (const state of ["queued", "running", "interrupting"] as const) {
 			const duplicate = findDuplicateDispatch([source({ state })], "Trace dispatch ownership", process.cwd());
 			assert.equal(duplicate?.kind, "active", state);
 			assert.equal(duplicate?.source.id, 41, state);
@@ -175,14 +175,6 @@ describe("duplicate dispatch", () => {
 		assert.equal(result.exitCode, 1);
 		assert.match(result.errorMessage ?? "", /still stopping; dispatch the phase again after the stop finishes/u);
 		assert.doesNotMatch(result.errorMessage ?? "", /\/subagents-stop/u);
-	});
-
-	it("gives interrupted owners a user-facing retirement command", async (t) => {
-		const { start } = dispatcher(t, [source({ state: "parked" })]);
-		const result = await start("worker", "Trace dispatch ownership", process.cwd(), "shared");
-		assert.equal(result.exitCode, 1);
-		const remedy = result.errorMessage ?? "";
-		assert.match(remedy, /ask the user to retire it with \/subagents-stop 41/u);
 	});
 
 	it("rejects duplicate tasks inside a parallel batch before allocating any run", async () => {
@@ -300,12 +292,11 @@ describe("duplicate dispatch", () => {
 			sendMessage: () => undefined,
 		} as unknown as ExtensionAPI;
 		const runtime = createRuntime(pi, `${process.cwd()}/.pi-test/config.json`);
-		// 3 live runs + non-active settling/parked/completed/stopped threads => 2 free slots.
+		// 3 live runs + non-active settling/completed/stopped threads => 2 free slots.
 		runtime.threads.set(1, source({ id: 1, task: "Active 1", state: "running" }) as unknown as SubagentThread);
 		runtime.threads.set(2, source({ id: 2, task: "Active 2", state: "queued" }) as unknown as SubagentThread);
 		runtime.threads.set(3, source({ id: 3, task: "Active 3", state: "interrupting" }) as unknown as SubagentThread);
 		runtime.threads.set(4, source({ id: 4, task: "Settling 4", state: "running", lifecycleOperation: "settle" }) as unknown as SubagentThread);
-		runtime.threads.set(5, source({ id: 5, task: "Parked 5", state: "parked" }) as unknown as SubagentThread);
 		runtime.threads.set(6, settledSource({ id: 6, task: "Completed 6" }) as unknown as SubagentThread);
 		runtime.threads.set(7, source({ id: 7, task: "Stopped 7", state: "stopped", retired: true, lifecycleOperation: "stop" }) as unknown as SubagentThread);
 		let startedCount = 0;

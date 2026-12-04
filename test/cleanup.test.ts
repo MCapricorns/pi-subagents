@@ -5,14 +5,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { cleanupLegacySubagentsRoot, formatBytes, measureDurableUsage, measureStorageUsage, noteAutomaticCleanupRun, runAutomaticCleanup, runStorageCleanup } from "../src/isolation/cleanup.ts";
-import { acquireDirectoryOccupancyLock, sweepProjectTempDirs } from "../src/isolation/temp-hygiene.ts";
+import { acquireDirectoryOccupancyLock, currentBootId, sweepProjectTempDirs } from "../src/isolation/temp-hygiene.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
-import { formatRuntimeCompletionBlock, persistThreadCheckpoint } from "../src/lifecycle/thread-shared.ts";
+import { formatRuntimeCompletionBlock, markSessionSettled } from "../src/lifecycle/thread-shared.ts";
 import { emptyUsage, RunControl } from "../src/execution/run-control.ts";
 import { getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, writeResultArtifact, type SingleResult } from "../src/execution/spawn.ts";
 import { getRecoveryManifestPath, persistRecoveryRecords, pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS } from "../src/isolation/recovery.ts";
-import { PARKED_RECORD_MAX_AGE_MS, getThreadsManifestPath, PROJECT_ROOT_MAX_AGE_MS } from "../src/lifecycle/durable.ts";
+import { PROJECT_ROOT_MAX_AGE_MS } from "../src/lifecycle/durable.ts";
 import { isPathInside } from "../src/isolation/worktree.ts";
 import { dirname } from "node:path";
 
@@ -59,29 +59,55 @@ describe("storage cleanup", () => {
 		});
 	});
 
-	it("keeps parked recovery work and everything a manifest still claims", async () => {
+	it("deletes a leftover run-recovery manifest and reclaims what it referenced", async () => {
 		await fixture(async (configPath, cwd) => {
 			const projectRoot = getProjectRoot(configPath, cwd);
-			const session = join(projectRoot, "sessions", "pi-subagent-session-parked");
+			const session = join(projectRoot, "sessions", "pi-subagent-session-legacy");
 			await mkdir(session, { recursive: true });
 			await writeFile(join(session, "owner.json"), JSON.stringify({ pid: 999_999, createdAt: 0 }));
-			const sessionId = "parked-session";
-			await writeFile(join(session, `2026-01-01T00-00-00.000Z_${sessionId}.jsonl`), "{}\n");
-			const now = Date.now();
-			const manifest = getThreadsManifestPath(configPath, cwd);
-			await mkdir(dirname(manifest), { recursive: true });
+			const sessionId = "legacy-session";
+			const transcript = join(session, `2026-01-01T00-00-00.000Z_${sessionId}.jsonl`);
+			await writeFile(transcript, "{}\n");
+			const manifest = join(projectRoot, "pi-subagents-threads.json");
 			await writeFile(manifest, JSON.stringify({
 				version: 1,
-				records: [{
-					durableId: "fixture-11", runId: 11, createdAt: now, updatedAt: now, generation: 1, agentName: "worker",
-					task: "parked work", cwd, executionCwd: cwd, isolation: "shared", state: "parked",
-					elapsedMs: 1, childPids: [], sessionId, sessionDir: session,
-				}],
+				records: [{ durableId: "fixture-11", runId: 11, sessionId, sessionDir: session }],
 			}));
+			const lock = `${manifest}.lock`;
+			await mkdir(lock, { recursive: true });
+			// A lock left behind by a window that is gone is stale; it protects nothing.
+			const stale = new Date(Date.now() - 5 * 60 * 1_000);
+			utimesSync(lock, stale, stale);
 
 			const result = await runStorageCleanup(configPath);
-			assert.equal(existsSync(join(session, `2026-01-01T00-00-00.000Z_${sessionId}.jsonl`)), true);
-			assert.equal(result.parkedRecords, 1);
+			assert.equal(existsSync(manifest), false);
+			assert.equal(existsSync(lock), false);
+			assert.equal(existsSync(transcript), false);
+			assert.ok(result.freedBytes > 0);
+		});
+	});
+
+	it("keeps a leftover run-recovery manifest while another window holds its lock", async () => {
+		await fixture(async (configPath, cwd) => {
+			const projectRoot = getProjectRoot(configPath, cwd);
+			await mkdir(projectRoot, { recursive: true });
+			const manifest = join(projectRoot, "pi-subagents-threads.json");
+			await writeFile(manifest, JSON.stringify({ version: 1, records: [] }));
+			const lock = `${manifest}.lock`;
+			await mkdir(lock, { recursive: true });
+			await writeFile(join(lock, `${process.pid}-${currentBootId()}-11111111-1111-1111-1111-111111111111`), "");
+
+			await runStorageCleanup(configPath);
+			assert.equal(existsSync(manifest), true, "a live lock owner may still be checkpointing");
+			assert.equal(existsSync(lock), true);
+
+			// A dead owner cannot write anything, so the next pass removes both.
+			await rm(lock, { recursive: true, force: true });
+			await mkdir(lock, { recursive: true });
+			await writeFile(join(lock, `999999-${currentBootId()}-22222222-2222-2222-2222-222222222222`), "");
+			await runStorageCleanup(configPath);
+			assert.equal(existsSync(manifest), false);
+			assert.equal(existsSync(lock), false);
 		});
 	});
 
@@ -139,23 +165,23 @@ describe("storage cleanup", () => {
 describe("automatic cleanup", () => {
 	function thread(id: number, state: SubagentThread["state"], sessionDir: string): SubagentThread {
 		return {
-			id, generation: 1, agentName: "researcher", task: "parked research",
+			id, generation: 1, agentName: "researcher", task: "research",
 			cwd: process.cwd(), executionCwd: process.cwd(), isolation: "shared",
-			state, control: new RunControl("parked research"),
+			state, control: new RunControl("research"),
 			generationCompletion: Promise.resolve(), lifecycleVersion: 0, elapsedMs: 0,
 			sessionDir, sessionId: "session-" + id,
 			finalizeIsolation: async () => undefined,
 		};
 	}
 
-	it("reclaims old settled sessions but keeps live and parked work", async () => {
+	it("reclaims old settled sessions but keeps live work", async () => {
 		await fixture(async (configPath, cwd) => {
 			const root = join(getProjectRoot(configPath, cwd), "sessions");
 			const old = new Date(Date.now() - 2 * 60 * 60 * 1_000);
 			const settled = join(root, "pi-subagent-session-settled");
-			const parked = join(root, "pi-subagent-session-parked");
+			const queued = join(root, "pi-subagent-session-queued");
 			const live = join(root, "pi-subagent-session-live");
-			for (const dir of [settled, parked, live]) {
+			for (const dir of [settled, queued, live]) {
 				await mkdir(dir, { recursive: true });
 				await writeFile(join(dir, "owner.json"), JSON.stringify({ pid: process.pid, createdAt: 1 }));
 				await writeFile(join(dir, "transcript.jsonl"), "x".repeat(2_048));
@@ -166,7 +192,7 @@ describe("automatic cleanup", () => {
 			const runtime = {
 				configPath,
 				threads: new Map<number, SubagentThread>([
-					[1, thread(1, "parked", parked)],
+					[1, thread(1, "queued", queued)],
 					[2, thread(2, "running", live)],
 				]),
 			};
@@ -175,7 +201,7 @@ describe("automatic cleanup", () => {
 			assert.equal(result.skipped, false);
 			assert.ok(result.freedBytes > 0, "the settled session is reclaimed");
 			assert.equal(existsSync(settled), false);
-			assert.equal(existsSync(parked), true);
+			assert.equal(existsSync(queued), true);
 			assert.equal(existsSync(live), true);
 		});
 	});
@@ -211,7 +237,7 @@ describe("automatic cleanup", () => {
 			const settled = thread(1, "completed", session);
 			settled.cwd = settled.executionCwd = cwd;
 			runtime.threads.set(1, settled);
-			persistThreadCheckpoint(runtime, settled, "completed");
+			markSessionSettled(settled);
 			const now = Date.now();
 			await runAutomaticCleanup(runtime, { force: true, now: now + 60_000 });
 			assert.equal(existsSync(session), true);
@@ -269,17 +295,24 @@ describe("automatic cleanup", () => {
 			assert.ok(freed > 0);
 			assert.equal(existsSync(legacyRoot), false, "drained legacy root is removed completely");
 
-			// Fail closed: a legacy project with a manifest keeps both its sessions and results untouched.
-			const protectedLegacyProject = join(legacyRoot, "parked-0123456789ab");
-			await mkdir(join(protectedLegacyProject, "sessions", "pi-subagent-session-parked"), { recursive: true });
-			await mkdir(join(protectedLegacyProject, "results"), { recursive: true });
-			const protectedResult = join(protectedLegacyProject, "results", "pi-subagent-1700000000000-abcdef012345-worker.md");
-			await writeFile(protectedResult, "protected legacy result\n");
-			utimesSync(protectedResult, oldDate, oldDate);
-			await writeFile(join(protectedLegacyProject, "pi-subagents-threads.json"), JSON.stringify({ version: 1, records: [] }));
-			assert.equal(cleanupLegacySubagentsRoot(configPath), 0);
-			assert.equal(existsSync(protectedLegacyProject), true);
-			assert.equal(existsSync(protectedResult), true, "protected legacy project keeps its results");
+			// A leftover run-recovery manifest protects nothing now: it is deleted and
+			// the project's expired results are reclaimed.
+			const legacyProject = join(legacyRoot, "legacy-0123456789ab");
+			await mkdir(join(legacyProject, "sessions", "pi-subagent-session-legacy"), { recursive: true });
+			await mkdir(join(legacyProject, "results"), { recursive: true });
+			const legacyResult = join(legacyProject, "results", "pi-subagent-1700000000000-abcdef012345-worker.md");
+			await writeFile(legacyResult, "legacy result\n");
+			utimesSync(legacyResult, oldDate, oldDate);
+			const legacyManifest = join(legacyProject, "pi-subagents-threads.json");
+			await writeFile(legacyManifest, JSON.stringify({ version: 1, records: [] }));
+			const legacyLock = `${legacyManifest}.lock`;
+			await mkdir(legacyLock, { recursive: true });
+			const staleLock = new Date(Date.now() - 5 * 60 * 1_000);
+			utimesSync(legacyLock, staleLock, staleLock);
+			assert.ok(cleanupLegacySubagentsRoot(configPath) > 0);
+			assert.equal(existsSync(legacyManifest), false);
+			assert.equal(existsSync(`${legacyManifest}.lock`), false);
+			assert.equal(existsSync(legacyResult), false);
 		});
 	});
 
@@ -399,45 +432,36 @@ describe("automatic cleanup", () => {
 			assert.equal(existsSync(victimFile), true, "symlink target contents must remain untouched");
 			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
 
-			// 2. Corrupt recovery manifest must abort before deleting expired thread artifacts.
+			// 2. Corrupt recovery manifest must abort before deleting expired artifacts.
 			const expiredSession = join(getProjectRoot(configPath, cwd), "sessions", "pi-subagent-session-expired");
 			await mkdir(expiredSession, { recursive: true });
 			await writeFile(join(expiredSession, "2026_expired.jsonl"), "expired transcript\n");
-			const threadManifest = getThreadsManifestPath(configPath, cwd);
-			await writeFile(threadManifest, JSON.stringify({
-				version: 1,
-				records: [{
-					durableId: "expired-1", runId: 1, createdAt: 1,
-					updatedAt: Date.now() - PARKED_RECORD_MAX_AGE_MS - 60_000,
-					generation: 1, agentName: "worker", task: "expired", cwd, executionCwd: cwd,
-					isolation: "shared", state: "parked", elapsedMs: 1, childPids: [],
-					sessionId: "expired", sessionDir: expiredSession,
-				}],
-			}));
 			await writeFile(getRecoveryManifestPath(configPath), "{corrupt");
 
 			await assert.rejects(runStorageCleanup(configPath));
 			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, true);
-			assert.equal(existsSync(expiredSession), true, "expired thread artifact stays untouched when recovery manifest is corrupt");
+			assert.equal(existsSync(expiredSession), true, "expired session stays untouched when recovery manifest is corrupt");
 		});
 	});
 
-	it("manages flat per-project sessions without deleting parked siblings on shutdown or cleanup", async () => {
+	it("removes only the flat per-project sessions this runtime retained on shutdown", async () => {
 		await fixture(async (configPath, cwd) => {
 			const projectRoot = getProjectRoot(configPath, cwd);
 			const sessionsDir = join(projectRoot, "sessions");
 			await mkdir(sessionsDir, { recursive: true });
-			const parkedFile = join(sessionsDir, "2026-01-01T00-00-00.000Z_flat-parked.jsonl");
-			const expiredFile = join(sessionsDir, "2026-01-01T00-00-00.000Z_flat-expired.jsonl");
-			await writeFile(parkedFile, "parked\n".repeat(100));
-			await writeFile(expiredFile, "expired\n".repeat(100));
+			const runningFile = join(sessionsDir, "2026-01-01T00-00-00.000Z_flat-running.jsonl");
+			const settledFile = join(sessionsDir, "2026-01-01T00-00-00.000Z_flat-settled.jsonl");
+			const siblingFile = join(sessionsDir, "2026-01-01T00-00-00.000Z_flat-sibling.jsonl");
+			await writeFile(runningFile, "running\n".repeat(100));
+			await writeFile(settledFile, "settled\n".repeat(100));
+			await writeFile(siblingFile, "sibling\n".repeat(100));
 			const oldDate = new Date(Date.now() - 2 * 60 * 60 * 1_000);
-			utimesSync(parkedFile, oldDate, oldDate);
-			utimesSync(expiredFile, oldDate, oldDate);
+			utimesSync(runningFile, oldDate, oldDate);
+			utimesSync(settledFile, oldDate, oldDate);
 
 			const usage = measureDurableUsage(getSubagentsRoot(configPath));
 			assert.equal(usage.projects.length, 1);
-			assert.equal(usage.projects[0]!.sessions, 2);
+			assert.equal(usage.projects[0]!.sessions, 3);
 
 			const pi = {
 				on: () => undefined,
@@ -447,35 +471,36 @@ describe("automatic cleanup", () => {
 			} as unknown as ExtensionAPI;
 			const runtime = createRuntime(pi, configPath);
 			runtime.threads.set(1, {
-				id: 1, durableId: "flat-parked-1", generation: 1, agentName: "researcher", task: "parked flat",
-				cwd, executionCwd: cwd, isolation: "shared", state: "parked",
-				control: new RunControl("parked flat"), generationCompletion: Promise.resolve(),
-				lifecycleVersion: 0, elapsedMs: 1, sessionDir: sessionsDir, sessionId: "flat-parked",
+				id: 1, durableId: "flat-running-1", generation: 1, agentName: "researcher", task: "running flat",
+				cwd, executionCwd: cwd, isolation: "shared", state: "running",
+				control: new RunControl("running flat"), generationCompletion: Promise.resolve(),
+				lifecycleVersion: 0, elapsedMs: 1, sessionDir: sessionsDir, sessionId: "flat-running",
 				finalizeIsolation: async () => undefined,
 			});
 			runtime.threads.set(2, {
 				id: 2, durableId: "flat-done-2", generation: 1, agentName: "researcher", task: "done flat",
 				cwd, executionCwd: cwd, isolation: "shared", state: "completed",
 				control: new RunControl("done flat"), generationCompletion: Promise.resolve(),
-				lifecycleVersion: 0, elapsedMs: 1, sessionDir: sessionsDir, sessionId: "flat-expired",
+				lifecycleVersion: 0, elapsedMs: 1, sessionDir: sessionsDir, sessionId: "flat-settled",
 				finalizeIsolation: async () => undefined,
 			});
-			runtime.retainSession({ sessionDir: sessionsDir, sessionId: "flat-parked" });
-			runtime.retainSession({ sessionDir: sessionsDir, sessionId: "flat-expired" });
+			runtime.retainSession({ sessionDir: sessionsDir, sessionId: "flat-running" });
+			runtime.retainSession({ sessionDir: sessionsDir, sessionId: "flat-settled" });
 
 			await runtime.shutdown();
-			assert.equal(existsSync(parkedFile), true, "parked flat session survives shutdown");
-			assert.equal(existsSync(expiredFile), false, "completed flat session is removed on shutdown without deleting sessions/");
+			assert.equal(existsSync(runningFile), false, "an interrupted flat session is removed on shutdown");
+			assert.equal(existsSync(settledFile), false, "a completed flat session is removed on shutdown");
+			assert.equal(existsSync(siblingFile), true, "a session this runtime never retained survives");
 			assert.equal(existsSync(sessionsDir), true);
 
-			// Re-create expired flat session and confirm automatic cleanup reclaims only the unreferenced file.
-			await writeFile(expiredFile, "expired\n".repeat(100));
-			utimesSync(expiredFile, oldDate, oldDate);
+			// Re-create the settled flat session and confirm automatic cleanup reclaims it once expired.
+			await writeFile(settledFile, "settled\n".repeat(100));
+			utimesSync(settledFile, oldDate, oldDate);
 			noteAutomaticCleanupRun(0);
 			const auto = await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true });
 			assert.equal(auto.skipped, false);
-			assert.equal(existsSync(parkedFile), true, "manifest-claimed flat session stays protected");
-			assert.equal(existsSync(expiredFile), false, "unclaimed expired flat session is reclaimed");
+			assert.equal(existsSync(siblingFile), true, "a recent flat session stays protected");
+			assert.equal(existsSync(settledFile), false, "unclaimed expired flat session is reclaimed");
 		});
 	});
 

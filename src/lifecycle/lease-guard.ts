@@ -17,7 +17,7 @@ import { getSubagentsRoot } from "../execution/spawn.ts";
 import { comparablePath } from "../isolation/managed-paths.ts";
 import { isPathInside } from "../isolation/worktree.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
-import { isActiveOrParkedThread, isActiveThread, statusDisplayState } from "./thread-shared.ts";
+import { isActiveThread, statusDisplayState } from "./thread-shared.ts";
 
 interface ExtractedTargets {
 	files: Set<string>;
@@ -578,10 +578,6 @@ function isLiveLeaseThread(thread: Pick<SubagentThread, "state" | "lifecycleOper
 	return !thread.retired && isActiveThread(thread);
 }
 
-function isWriteConflictThread(thread: Pick<SubagentThread, "state" | "lifecycleOperation" | "retired">): boolean {
-	return !thread.retired && isActiveOrParkedThread(thread);
-}
-
 function targetSetOverlaps(left: ExtractedTargets, right: ExtractedTargets): string | undefined {
 	for (const file of left.files) {
 		if (right.files.has(file)) return file;
@@ -639,18 +635,11 @@ export function findBatchWriteOverlaps(
 interface WriteScopeOwners {
 	/** Live owners (queued, running, interrupting, or settling) the new run waits for. */
 	waitFor: Array<{ id: number; path: string }>;
-	/** Set when an interrupted (parked) owner holds the scope; it never releases on its own. */
-	blocked?: string;
 }
 
-function interruptedOwnerMessage(id: number, path: string): string {
-	return `Interrupted run #${id} (worker) still owns writes to ${path}. Inspect it with subagent_status, finish from that evidence, or ask the user to retire it with /subagents-stop ${id} before another worker takes that path.`;
-}
-
-/** Find the workers a new worker brief must wait for. Rejection is reserved for
- * interrupted owners: waiting is cheaper than making main rewrite the brief.
- * Pass `beforeRunId` when re-checking from inside a queued run so only earlier
- * runs are considered (preserving strict DAG ordering without cycles). */
+/** Find the workers a new worker brief must wait for. Pass `beforeRunId` when
+ * re-checking from inside a queued run so only earlier runs are considered
+ * (preserving strict DAG ordering without cycles). */
 export function findWriteScopeOwners(
 	runtime: SubagentRuntime,
 	agentName: string,
@@ -665,7 +654,7 @@ export function findWriteScopeOwners(
 	const state = guardStates.get(runtime);
 	for (const thread of runtime.threads.values()) {
 		if (beforeRunId !== undefined && thread.id >= beforeRunId) continue;
-		if (thread.agentName !== "worker" || !isWriteConflictThread(thread)) continue;
+		if (thread.agentName !== "worker" || !isLiveLeaseThread(thread)) continue;
 		const ownerTargets = extractBriefTargets(thread.task, thread.cwd, "write");
 		const live = state?.threadLeases.get(thread.id);
 		if (live) {
@@ -673,12 +662,7 @@ export function findWriteScopeOwners(
 		}
 		const overlap = targetSetOverlaps(candidate, ownerTargets);
 		if (!overlap) continue;
-		const label = displayRelativePath(overlap, cwd);
-		if (isLiveLeaseThread(thread)) {
-			owners.waitFor.push({ id: thread.id, path: label });
-		} else if (!owners.blocked) {
-			owners.blocked = interruptedOwnerMessage(thread.id, label);
-		}
+		owners.waitFor.push({ id: thread.id, path: displayRelativePath(overlap, cwd) });
 	}
 	return owners;
 }
@@ -698,7 +682,7 @@ export function writeOwnersToWait(
 }
 
 /** Return an actionable error when an awaited write owner settled without
- * cleanly releasing its scope (interrupted/parked or retained failed worktree). */
+ * cleanly releasing its scope (a retained failed worktree). */
 export function findUnresolvedWriteOwner(
 	runtime: SubagentRuntime,
 	owners: ReadonlyArray<{ id: number; path: string }>,
@@ -706,9 +690,6 @@ export function findUnresolvedWriteOwner(
 	for (const { id, path } of owners) {
 		const owner = runtime.threads.get(id);
 		if (!owner) continue;
-		if (owner.state === "parked" && !owner.retired) {
-			return interruptedOwnerMessage(owner.id, path);
-		}
 		if (owner.lastResult?.integrationStatus === "retained") {
 			return `Run #${owner.id} (worker) failed to integrate its worktree changes for ${path} (retained for recovery). Inspect it with subagent_status before another worker edits that path.`;
 		}
@@ -760,6 +741,17 @@ export async function waitForWriteOwners(
 
 export function releasePendingDispatch(runtime: SubagentRuntime, toolCallId: string): void {
 	guardStates.get(runtime)?.pendingDispatches.delete(toolCallId);
+}
+
+/** Tasks other in-flight `subagent` calls in this turn reserved but have not started yet. */
+export function pendingDispatchTaskCount(runtime: SubagentRuntime, exceptToolCallId: string): number {
+	const state = guardStates.get(runtime);
+	if (!state) return 0;
+	let count = 0;
+	for (const [toolCallId, tasks] of state.pendingDispatches) {
+		if (toolCallId !== exceptToolCallId) count += tasks.length;
+	}
+	return count;
 }
 
 function runOwnerLabel(thread: Pick<SubagentThread, "id" | "agentName" | "state" | "lifecycleOperation" | "retired">): string {

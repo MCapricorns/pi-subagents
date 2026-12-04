@@ -20,17 +20,16 @@ import {
 	type CompletionMessageItem,
 } from "./completion.ts";
 import { type ThinkingLevel } from "../configuration/config.ts";
-import { removeThreadRecord, threadRecordFromThread, upsertThreadRecord, type ThreadRecord } from "./durable.ts";
 import { isRunActiveStatus, monitor, statusLabel } from "../presentation/monitor.ts";
 import type { RunControl, SteeringReceipt } from "../execution/run-control.ts";
-import { getSubagentsRoot, isFailedResult, removeSessionArtifact, resolveSessionArtifactPath, type SingleResult } from "../execution/spawn.ts";
+import { getSubagentsRoot, removeSessionArtifact, type SingleResult } from "../execution/spawn.ts";
 import { comparablePath, isFlatSessionsContainer } from "../isolation/managed-paths.ts";
 import { pruneEmptyProjectDirs, type DirectoryOccupancyLock } from "../isolation/temp-hygiene.ts";
-import { releaseWorktreeLock, worktreeSnapshot, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../isolation/worktree.ts";
+import { releaseWorktreeLock, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../isolation/worktree.ts";
 
 export const CANCELLATION_STATS_ENTRY = "subagent-cancellation-stats";
 
-export type ThreadState = "queued" | "running" | "interrupting" | "parked" | "completed" | "failed" | "stopped";
+export type ThreadState = "queued" | "running" | "interrupting" | "completed" | "failed" | "stopped";
 
 export type ThreadLifecycleOperation = "stop" | "settle";
 
@@ -50,12 +49,6 @@ export interface SubagentThread {
 	thinkingLevel?: ThinkingLevel;
 	isolation: IsolationMode;
 	worktree?: WorktreeIsolation;
-	/** Original durable evidence retained when its worktree handle is unavailable. */
-	restorationRecord?: ThreadRecord;
-	/** Last-activity time of the restored checkpoint. A restored thread never
-	 * runs again, so rewriting its record keeps this time and the record still
-	 * reaches its retention age. */
-	restoredUpdatedAt?: number;
 	state: ThreadState;
 	control: RunControl;
 	/** Last child acknowledgement; queued delivery does not prove model execution. */
@@ -101,17 +94,6 @@ export interface SubagentRuntime {
 	releaseRunDelivery: (runId: number) => void;
 	/** Show optional terminal stats and queue the cancellation receipt for the next user turn. */
 	recordCancellation: (runIds: number[], stats?: string[]) => void;
-	/** Resolves when the load-time durable restore pass has finished. Everything
-	 * that answers "which threads exist" awaits it — the lookup tools, a fresh
-	 * dispatch before it allocates a run id, and the restored-thread notice — so
-	 * a reload can never report parked work as missing, or hand a new run an id a
-	 * record still owns, while the manifest is being read. Resolved by default;
-	 * `bootstrapDurableState` publishes the real pass. */
-	durableRestore: Promise<void>;
-	/** Run ids restored from the durable manifest at load; consumed by the
-	 * one-time session-start notice. */
-	restoredRunIds: number[];
-	restoredNotified: boolean;
 	/** Deliver a batch at the next safe parent turn boundary and wake an idle parent. */
 	sendCompletionGroup: (items: CompletionMessageItem[]) => void;
 	/** Claim the sole delivery route before a generation can settle. */
@@ -263,9 +245,6 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			runDeliveries.delete(runId);
 			deferredRuns.delete(runId);
 		},
-		durableRestore: Promise.resolve(),
-		restoredRunIds: [],
-		restoredNotified: false,
 		sendCompletionGroup: (items) => {
 			if (!runtime.sessionActive || runtime.suppressCompletions || items.length === 0) return;
 			// Direct (immediate-failure/stop) delivery must follow successes already
@@ -403,13 +382,10 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			if (!runtime.sessionActive) return;
 			runtime.sessionActive = false;
 			const shutdownThreads = [...runtime.threads.values()];
-			const stateAtShutdown = new Map<SubagentThread, ThreadState>(
-				shutdownThreads.map((thread) => [thread, thread.state]),
-			);
 			const liveStates = new Set<ThreadState>(["queued", "running", "interrupting"]);
 			// Invalidate pending lifecycle claims synchronously before the first await.
 			// A generation already inside its settlement keeps its own claim: it
-			// finalizes its worktree and persists its terminal record itself.
+			// finalizes its worktree and persists its own recovery record.
 			const interrupting = shutdownThreads.filter((thread) =>
 				!thread.retired &&
 				thread.lifecycleOperation !== "settle" &&
@@ -418,8 +394,6 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			for (const thread of shutdownThreads) {
 				if (thread.lifecycleOperation === "settle") continue;
 				thread.lifecycleVersion++;
-				// Unlike /subagents-stop, shutdown interrupts to the last checkpoint and
-				// preserves session/worktree artifacts for manual recovery.
 				thread.lifecycleOperation = "stop";
 				if (!thread.retired && liveStates.has(thread.state)) thread.state = "stopped";
 			}
@@ -429,85 +403,23 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			compactionInFlight = false;
 			runtime.backgroundQueue.cancelAll();
 			// Quiesce child processes, in-flight stop/settlement finalizations, and
-			// owned queue work before persisting records or releasing state.
+			// owned queue work before deleting anything this session created.
 			await Promise.all([
 				...interrupting.map((thread) => thread.control.stop("Parent session shut down").catch(() => undefined)),
 				...shutdownThreads.map((thread) => thread.generationCompletion?.catch(() => undefined)),
 				runtime.backgroundQueue.waitForIdle(),
 			]);
-			// Only interrupted work keeps recovery artifacts across reloads:
-			// each keeps its durable record and retained artifacts. Settled
-			// threads drop their record — the manifest exists only while
-			// unfinished work needs it — and their sessions are deleted now. A
-			// thread whose settlement finished during the wait above already
-			// wrote (or removed) its own record; the lastResult-derived state
-			// below matches it.
-			const settled: Array<{ identity: string; cwd: string }> = [];
-			const records: ThreadRecord[] = [];
-			for (const thread of runtime.threads.values()) {
-				if (thread.retired) continue;
-				thread.elapsedMs = monitor.getElapsedMs(thread.id) ?? thread.elapsedMs;
-				if (thread.restorationRecord) {
-					// Keep recovery evidence until an explicit destructive stop retires
-					// it; its stored updatedAt keeps the retention clock running.
-					records.push({
-						...thread.restorationRecord,
-						elapsedMs: thread.elapsedMs,
-					});
-					continue;
-				}
-				let state: "parked" | "completed" | "failed";
-				if (thread.state === "completed" || thread.state === "failed") {
-					state = thread.state;
-				} else if (thread.lifecycleOperation === "settle" && thread.lastResult) {
-					state = isFailedResult(thread.lastResult) ? "failed" : "completed";
-				} else {
-					state = "parked";
-				}
-				if (state === "parked") {
-					const neverStarted = stateAtShutdown.get(thread) === "queued"
-						&& !thread.sessionDir && !thread.worktree && !thread.lastResult;
-					const missingWorktree = thread.isolation === "worktree"
-						&& (!thread.worktree || !worktreeSnapshot(thread.worktree));
-					if (neverStarted || missingWorktree) {
-						if (thread.durableId) settled.push({ identity: thread.durableId, cwd: thread.cwd });
-						continue;
-					}
-					records.push(threadRecordFromThread(thread, state));
-				} else if (thread.durableId) {
-					settled.push({ identity: thread.durableId, cwd: thread.cwd });
-				}
-			}
-			await Promise.all([
-				...records.map((record) => upsertThreadRecord(runtime.configPath, record).catch(() => undefined)),
-				...settled.map(({ identity, cwd }) => removeThreadRecord(runtime.configPath, identity, cwd).catch(() => undefined)),
-			]);
-			// Retained-failure recovery records are persisted by the finalization
-			// itself; shutdown drops sessions and result excerpts no parked record
-			// needs anymore.
-			const referenced = new Set<string>();
-			const referencedFlatKeys = new Set<string>();
-			for (const record of records) {
-				if (record.worktree?.tempDir) referenced.add(record.worktree.tempDir);
-				const artifact = resolveSessionArtifactPath(record.sessionDir, record.sessionId);
-				if (artifact) referenced.add(artifact);
-				if (record.sessionDir && record.sessionId && isFlatSessionsContainer(record.sessionDir)) {
-					referencedFlatKeys.add(flatSessionKey(record.sessionDir, record.sessionId));
-				}
-			}
-			const parkedResultFiles = new Set<string>();
-			for (const thread of runtime.threads.values()) {
-				if (thread.durableId && records.some((record) => record.durableId === thread.durableId)) {
-					if (thread.lastResult?.resultFile) parkedResultFiles.add(thread.lastResult.resultFile);
-				}
-			}
+			// Nothing outlives the parent process: every session and result excerpt
+			// this session created is deleted now, whether or not its run finished.
+			// Retained integration-failure artifacts are not among them; the
+			// finalization persisted their recovery records, which keep them for a
+			// later session.
 			const deletions: Array<Promise<unknown>> = [];
 			for (const sessionDir of runtime.sessionDirs) {
-				if (referenced.has(sessionDir) || isFlatSessionsContainer(sessionDir)) continue;
+				if (isFlatSessionsContainer(sessionDir)) continue;
 				deletions.push(rm(sessionDir, { recursive: true, force: true }).catch(() => undefined));
 			}
-			for (const [key, entry] of retainedFlatSessions.entries()) {
-				if (referencedFlatKeys.has(key)) continue;
+			for (const entry of retainedFlatSessions.values()) {
 				try {
 					removeSessionArtifact(entry.sessionDir, entry.sessionId);
 				} catch {
@@ -515,7 +427,6 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 				}
 			}
 			for (const resultFile of runtime.resultFiles) {
-				if (parkedResultFiles.has(resultFile)) continue;
 				deletions.push(rm(resultFile, { force: true }).catch(() => undefined));
 			}
 			await Promise.all([
@@ -533,8 +444,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			runtime.anySettledListeners.clear();
 			runDeliveries.clear();
 			deferredRuns.clear();
-			// sessionDirs entries still referenced by records stay owned by the
-			// manifest; the next process re-registers them at restore.
+			// Every session tracked here was deleted above.
 			runtime.sessionDirs.clear();
 			retainedFlatSessions.clear();
 			runtime.resultFiles.clear();

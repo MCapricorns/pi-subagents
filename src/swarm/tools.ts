@@ -17,7 +17,7 @@ import { stringEnum } from "../configuration/schema.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
 import { formatTaskSummary } from "../presentation/monitor.ts";
 import { formatBoardPage } from "./board.ts";
-import type { SwarmController } from "./controller.ts";
+import { SWARM_INACTIVE_HINT, type SwarmController } from "./controller.ts";
 
 const THINKING_VALUES = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -30,7 +30,7 @@ const PlanThreadSchema = Type.Object({
 
 const SwarmParams = Type.Object({
 	action: stringEnum(["start", "end", "title", "add", "model", "retire", "channel", "status"] as const, {
-		description: "Swarm control action: start (activate Swarm mode for heavy multi-stream tasks), title (set title/goal/plan), add (spawn member or sharded group), model (switch waiting/failed member model), retire (stop and remove member), channel (create/subscribe/unsubscribe/list/archive), status, or end (stop Swarm and restore normal subagent tools).",
+		description: "Swarm control action: start (activate Swarm mode; a subagent fan-out of 3+ runs does this automatically), title (set title/goal/plan), add (spawn member or sharded group), model (switch waiting/failed member model), retire (stop and remove member), channel (create/subscribe/unsubscribe/list/archive), status, or end (stop Swarm and restore normal subagent tools).",
 	}),
 	title: Type.Optional(Type.String({ description: 'Swarm title (action: "start" or "title").' })),
 	goal: Type.Optional(Type.String({ description: 'High-level swarm goal (action: "start" or "title").' })),
@@ -74,12 +74,11 @@ function failResult(message: string) {
 }
 
 export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController): void {
-	const INACTIVE_HINT = 'Swarm mode is not active. Call swarm({ action: "start", title, goal }) for heavy multi-stream work, or ask the user to run /swarm <goal>.';
 
 	pi.registerTool({
 		name: "swarm",
 		label: "Swarm",
-		description: 'Start or manage a multi-agent Swarm over a shared board. Use action: "start" ONLY when a task spans 3+ genuinely independent parallel streams or needs dedicated author + read-only verifier board coordination; use normal subagent for simpler work. Every Swarm keeps a nitpicking verifier (auto-added with the first member). Other actions (title, add, model, retire, channel, status, end) require an active Swarm.',
+		description: 'Start or manage a multi-agent Swarm over a shared board. `subagent` escalates to Swarm automatically once a call would leave 3+ runs live; call action: "start" by hand only to set up the board (title, goal, threads) before any member exists. Every Swarm keeps a nitpicking verifier (auto-added with the first member). Other actions (title, add, model, retire, channel, status, end) require an active Swarm.',
 		promptSnippet: "Start or manage a multi-agent Swarm (shared board, named workers, verifiers) for heavy multi-stream tasks",
 		defaultActive: true,
 		exposure: "model-only",
@@ -121,7 +120,7 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 					};
 				}
 				if (!controller.isActive()) {
-					return failResult(INACTIVE_HINT);
+					return failResult(SWARM_INACTIVE_HINT);
 				}
 				switch (params.action) {
 					case "end": {
@@ -259,7 +258,7 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (!controller.isActive()) {
-				return failResult(INACTIVE_HINT);
+				return failResult(SWARM_INACTIVE_HINT);
 			}
 			try {
 				const res = await controller.postAsCoordinator(params.text, params.channel, ctx);
@@ -311,7 +310,7 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (!controller.isActive()) {
-				return failResult(INACTIVE_HINT);
+				return failResult(SWARM_INACTIVE_HINT);
 			}
 			controller.setContext(ctx);
 			try {

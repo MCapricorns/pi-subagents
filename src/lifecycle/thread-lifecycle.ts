@@ -32,7 +32,7 @@ import {
 } from "../execution/spawn.ts";
 import {
 	formatRuntimeCompletionBlock,
-	persistThreadCheckpoint,
+	markSessionSettled,
 	resolveDispatchModelRoute,
 	safeNotify,
 	withWorktreeSystemPrompt,
@@ -110,9 +110,8 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 			if (duplicate) return failedStartResult(agentName, task, duplicate);
 		}
 		// Overlapping live writers queue this run instead of rejecting it, so main
-		// never rewrites a brief; only an interrupted owner still blocks.
+		// never rewrites a brief.
 		const writeOwners = findWriteScopeOwners(runtime, agent.name, task, originalCwd);
-		if (writeOwners.blocked) return failedStartResult(agentName, task, writeOwners.blocked);
 		try {
 			ensureSafeSubagentsRoot(runtime.configPath);
 		} catch (error) {
@@ -156,9 +155,6 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 							? "stopped"
 							: "running";
 			thread.state = state;
-			if (phase === "starting" && !thread.retired && thread.sessionId && thread.sessionDir) {
-				persistThreadCheckpoint(runtime, thread, "parked");
-			}
 			if (state === "queued") monitor.setStatus(runId, "queued");
 			else if (state === "interrupting") monitor.setStatus(runId, "interrupting");
 			else if (state === "running") monitor.setStatus(runId, "running");
@@ -229,10 +225,9 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 				// path a fixed endedAt even when the row is removed immediately.
 				monitor.setStatus(runId, failed ? "failed" : "done");
 				thread.elapsedMs = monitor.getElapsedMs(runId) ?? thread.elapsedMs;
-				// Persist before the sessionActive check: a shutdown that won the
-				// lifecycle race must still leave the settled record on disk.
-				persistThreadCheckpoint(runtime, thread, failed ? "failed" : "completed");
 				if (!runtime.sessionActive || !ownsSettlement()) return;
+				// The run keeps its session for follow-ups; start that retention window here.
+				markSessionSettled(thread);
 
 				const modelLevel = !crashed && failed && isModelLevelFailure(result);
 				const dispatchFailed = crashed || result.dispatchFailed === true;
@@ -311,7 +306,6 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 			/** Hold this run until overlapping earlier writers settle; false when stopped or replaced meanwhile. */
 			const awaitWriteOwners = async (ownWorktree: boolean): Promise<boolean> => {
 				const dynamic = findWriteScopeOwners(runtime, agent.name, task, originalCwd, runId);
-				if (dynamic.blocked) throw new Error(dynamic.blocked);
 				const merged = new Map<number, { id: number; path: string }>();
 				for (const owner of writeOwners.waitFor) merged.set(owner.id, owner);
 				for (const owner of dynamic.waitFor) {
@@ -447,11 +441,6 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 			// settles. Never replace the stable top-level session with an
 			// aborted partial.
 			if (backgroundSignal.aborted || !runtime.sessionActive) return;
-			// Only isolated runs have slow post-child Git integration where a crash
-			// needs a fresh pre-integration checkpoint on disk.
-			if (thread.isolation === "worktree" && thread.worktree && result.sessionId && result.sessionDir) {
-				persistThreadCheckpoint(runtime, thread, "parked");
-			}
 			enteredSettlement = true;
 			await settleTerminalResult(result, false);
 			} finally {
@@ -516,8 +505,8 @@ export function createBackgroundDispatcher(options: BackgroundDispatcherOptions)
 	return startBackground;
 }
 
-/** Install the shared settlement hook for a fresh run or recovered worktree. */
-export function installThreadLifecycle(thread: SubagentThread, deps: ThreadLifecycleDeps): void {
+/** Install the shared settlement hook for a fresh run. */
+function installThreadLifecycle(thread: SubagentThread, deps: ThreadLifecycleDeps): void {
 	const { runtime } = deps;
 	thread.durableId ??= randomUUID();
 	const runId = thread.id;
@@ -553,7 +542,7 @@ export function installThreadLifecycle(thread: SubagentThread, deps: ThreadLifec
 				monitor.setIsolation(runId, "worktree", finalization.status, worktreeGroupId(generationWorktree));
 				if (finalization.status === "retained") {
 					notifyIsolationFailure(finalization);
-					// Save recovery before any caller removes the parked checkpoint.
+					// Save recovery before any caller deletes the run's artifacts.
 					await persistRecoveryRecords(runtime.configPath, [
 						recoveryRecordFromFinalization(runId, finalization, thread.durableId!, Date.now(), generationWorktree.originalRoot),
 					]).catch(() => undefined);

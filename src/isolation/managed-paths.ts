@@ -1,11 +1,10 @@
-/** Canonical filesystem guards for paths recovered from durable manifests. */
+/** Canonical filesystem guards for paths read from the recovery manifest. */
 
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { getProjectRoot, getSubagentsRoot } from "../execution/spawn.ts";
+import { getSubagentsRoot } from "../execution/spawn.ts";
 import { isMissingPathError } from "./temp-hygiene.ts";
 
-const SESSION_DIR_NAME = /^pi-subagent-session-(?:fork-)?.+$/i;
 const WORKTREE_DIR_NAME = /^pi-subagent-worktree-.+$/i;
 const PROJECT_DIR_NAME = /^.+-[0-9a-f]{12}$/i;
 
@@ -84,58 +83,10 @@ async function isTrustedRoot(root: string): Promise<boolean> {
 	}
 }
 
-async function hasCanonicalProjectRoot(configPath: string, cwd: string, projectRoot: string): Promise<boolean> {
-	const subagentsRoot = getSubagentsRoot(configPath);
-	if (!await isTrustedRoot(subagentsRoot)) return false;
-	if (!samePath(projectRoot, getProjectRoot(configPath, cwd))) return false;
-	if (!isAbsolute(projectRoot) || !samePath(dirname(projectRoot), subagentsRoot)) return false;
-	return isOptionalPlainDirectChild(subagentsRoot, projectRoot, "directory");
-}
-
 /** True when `sessionDir` is the fixed per-project `sessions/` container rather
  * than a dedicated per-run `pi-subagent-session-*` subdirectory. */
 export function isFlatSessionsContainer(sessionDir: string): boolean {
 	return basename(resolve(sessionDir)).toLowerCase() === "sessions";
-}
-
-export async function isManagedSessionDir(
-	configPath: string,
-	cwd: string,
-	sessionDir: string,
-): Promise<boolean> {
-	const projectRoot = getProjectRoot(configPath, cwd);
-	if (!await hasCanonicalProjectRoot(configPath, cwd, projectRoot)) return false;
-	const sessionsRoot = join(projectRoot, "sessions");
-	if (!await isManagedContainer(projectRoot, sessionsRoot, "sessions")) return false;
-	if (isCanonicalAbsolute(sessionDir) && samePath(sessionDir, sessionsRoot)) return true;
-	return isManagedDirectory(sessionsRoot, sessionDir, SESSION_DIR_NAME);
-}
-
-interface PersistedWorktreePaths {
-	cwd: string;
-	worktreePath: string;
-	tempDir: string;
-	patchPath: string;
-}
-
-export async function isManagedWorktreeLayout(
-	configPath: string,
-	cwd: string,
-	worktree: PersistedWorktreePaths,
-): Promise<boolean> {
-	const projectRoot = getProjectRoot(configPath, cwd);
-	if (!await hasCanonicalProjectRoot(configPath, cwd, projectRoot)) return false;
-	const worktreesRoot = join(projectRoot, "worktrees");
-	if (!await isManagedContainer(projectRoot, worktreesRoot, "worktrees")) return false;
-	if (!await isManagedDirectory(worktreesRoot, worktree.tempDir, WORKTREE_DIR_NAME)) return false;
-	if (!isCanonicalAbsolute(worktree.worktreePath) || !samePath(worktree.worktreePath, join(worktree.tempDir, "worktree"))) return false;
-	if (!isCanonicalAbsolute(worktree.patchPath) || !samePath(worktree.patchPath, join(worktree.tempDir, "changes.patch"))) return false;
-	if (!isCanonicalAbsolute(worktree.cwd)) return false;
-	const [validWorktree, validPatch] = await Promise.all([
-		isOptionalPlainDirectChild(worktree.tempDir, worktree.worktreePath, "directory"),
-		isOptionalPlainDirectChild(worktree.tempDir, worktree.patchPath, "file"),
-	]);
-	return validWorktree && validPatch;
 }
 
 /** Return a recovery group only when every persisted artifact has the fixed

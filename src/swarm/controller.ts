@@ -76,6 +76,9 @@ const STANDING_VERIFIER_BRIEF = [
 	"Cite evidence (paths, #seq posts, command output) and tag the author with the exact fix required; approve only when the evidence holds.",
 ].join("\n");
 
+/** Shared answer for every tool that needs Swarm mode while it is off. */
+export const SWARM_INACTIVE_HINT = 'Swarm mode is not active. A `subagent` fan-out of 3+ runs starts it automatically; call swarm({ action: "start", title, goal }) to set up the board first, or ask the user to run /swarm <goal>.';
+
 interface SwarmMemberInternal extends SwarmMemberRecord {
 	/** Explicitly configured per-member model override (undefined = follow role config). */
 	modelOverride?: string;
@@ -743,7 +746,7 @@ export function createSwarmController(
 
 	const requireActive = (): string => {
 		if (!active || !swarmDir) {
-			throw new Error('Swarm mode is not active. Call swarm({ action: "start", title, goal }) for heavy multi-stream work, or ask the user to run /swarm <goal>.');
+			throw new Error(SWARM_INACTIVE_HINT);
 		}
 		return swarmDir;
 	};

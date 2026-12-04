@@ -72,7 +72,7 @@ describe("renderSections", () => {
 		assert.equal(withoutCodemode, directive);
 		assert.doesNotMatch(withoutCodemode, /codemode/iu);
 
-		assert.doesNotMatch(directive, /Escalate to Swarm/u);
+		assert.doesNotMatch(directive, /Swarm/u);
 
 		const withCodemode = renderSections(roles, [], { codemodeActive: true });
 		assert.ok(withCodemode.length < 2_900, `directive with codemode is ${withCodemode.length} characters`);
@@ -80,7 +80,8 @@ describe("renderSections", () => {
 
 		const withSwarm = renderSections(roles, [], { swarmAvailable: true });
 		assert.ok(withSwarm.length < 2_900, `directive with swarm is ${withSwarm.length} characters`);
-		assert.match(withSwarm, /Escalate to Swarm \(`swarm\(\{ action: "start" \}\)`\) only for heavy multi-stream work/u);
+		assert.match(withSwarm, /A `subagent` call that would leave 3\+ runs live escalates to Swarm automatically: the tasks become named members and a verifier joins\./u);
+		assert.match(withSwarm, /Pass `swarm: false` only when plain runs are clearly better/u);
 		assert.doesNotMatch(withSwarm, /codemode/iu);
 
 		const withBoth = renderSections(roles, [], { codemodeActive: true, swarmAvailable: true });
@@ -123,7 +124,6 @@ describe("renderSections", () => {
 
 	it("shows all five concurrent active leases and five recent settled phases while bounding overflow", () => {
 		const directive = renderSections(loadBuiltinAgents(), [
-			lease({ id: 8, state: "parked", task: "An older interrupted owner" }),
 			lease({ id: 1, state: "completed" }),
 			lease({ id: 2, state: "completed" }),
 			lease({ id: 3, state: "completed" }),
@@ -142,15 +142,14 @@ describe("renderSections", () => {
 			assert.match(directive, new RegExp(`#${id} `, "u"));
 		}
 		assert.match(directive, /Dispatch slots: 0\/5 free/u);
-		assert.match(directive, /3 more active leases omitted/u);
-		assert.doesNotMatch(directive, /#8 |#13 |#19 /u);
+		assert.match(directive, /2 more active leases omitted/u);
+		assert.doesNotMatch(directive, /#13 |#19 /u);
 		assert.doesNotMatch(directive, /#1 /u);
 		assert.match(directive, /Finished recently[\s\S]*#2 [\s\S]*#3 [\s\S]*#4 [\s\S]*#12 researcher \(completed\)[\s\S]*#16 researcher \(failed\)/u);
 	});
 
 	it("counts other calls' occupied slots while listing only the newly accepted run", () => {
 		const threads = new Map([
-			[18, lease({ id: 18, state: "parked" })],
 			[19, lease({ id: 19, lifecycleOperation: "settle" })],
 			[20, lease({ id: 20, state: "interrupting" })],
 			[21, lease({ id: 21, agentName: "worker", task: "Implement duplicate rejection" })],
@@ -159,7 +158,7 @@ describe("renderSections", () => {
 		assert.match(single, /^Accepted 1 subagent run$/mu);
 		assert.match(single, /#21 worker \(running\): Implement duplicate rejection/u);
 		assert.match(single, /Dispatch slots: 3\/5 free/u);
-		assert.doesNotMatch(single, /#18|#19|#20/u);
+		assert.doesNotMatch(single, /#19|#20/u);
 		assert.match(single, /Do only work that touches none of these runs' files/u);
 		assert.match(single, /end your turn now with no tool calls and no polling/u);
 		assert.match(single, /Each result arrives as soon as its run finishes; read it right away\./u);
@@ -185,7 +184,6 @@ describe("duplicateDispatchRemedy", () => {
 		const failed = duplicateDispatchRemedy(lease({ id: 5, state: "failed" }));
 		assert.match(failed, /dispatch a corrected brief/u);
 		assert.match(failed, /Do not repeat the same brief/u);
-		assert.match(duplicateDispatchRemedy(lease({ id: 6, state: "parked" })), /ask the user to retire it with \/subagents-stop 6/u);
 		assert.match(duplicateDispatchRemedy(lease({ id: 7, state: "completed", retired: true })), /still stopping/u);
 		assert.match(duplicateDispatchRemedy(lease({ id: 8 })), /let it finish or steer it/u);
 		assert.match(duplicateDispatchRemedy(lease({ id: 9, lifecycleOperation: "settle" })), /after integration/u);
