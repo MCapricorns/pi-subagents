@@ -10,7 +10,10 @@ import {
 	buildModelPickerItems,
 	CURRENT_MAIN_MODEL,
 	findModelByRef,
+	FOLLOW_WORKER_MODEL,
 	resolveAgentModelRoute,
+	resolveVerifierModel,
+	strongestThinkingLevel,
 	type AgentModelRouteInput,
 	type ResolvedAgentModelRoute,
 } from "../src/configuration/models.ts";
@@ -104,5 +107,52 @@ describe("setup model catalog", () => {
 		assert.deepEqual(availableModelsInScope(context), [live]);
 		assert.equal(buildModelPickerItems({ models: availableModelsInScope(context) })[1]?.value, "configured-proxy/one");
 		assert.deepEqual(availableModelsInScope({ ...context, scopedModels: [] }), [live, outside]);
+	});
+
+	it("resolves verifier model to Worker's strongest mode by default, supports Follow main / pinned / fail-closed", () => {
+		const main = model("test", "main");
+		const worker = { ...model("openai", "gpt-5.4"), reasoning: true };
+		const plain = { ...model("test", "plain"), reasoning: false };
+		const ctx = { model: main, scopedModels: [], modelRegistry: { getAvailable: () => [main, worker, plain] } } as unknown as ExtensionContext;
+
+		// Default: follow worker at strongest thinking level.
+		const cfgWorker = { ...DEFAULT_CONFIG, worker: { model: "openai/gpt-5.4", thinking: "low" as const } };
+		const def = resolveVerifierModel(cfgWorker, ctx);
+		assert.equal(def.ref, "openai/gpt-5.4");
+		assert.equal(def.modelSource, "worker");
+		assert.equal(def.thinkingSource, "strongest");
+		assert.equal(def.thinkingLevel, strongestThinkingLevel(worker));
+		assert.equal(strongestThinkingLevel(plain), "off");
+
+		// Fail-closed when worker model is unavailable and verifier follows worker.
+		const missingWorker = { ...DEFAULT_CONFIG, worker: { model: "test/missing", thinking: "medium" as const } };
+		const blocked = resolveVerifierModel(missingWorker, ctx);
+		assert.equal(blocked.ref, undefined);
+		assert.equal(blocked.unavailableSelectedRef, "test/missing");
+
+		// Follow main with explicit thinking.
+		const followMain = resolveVerifierModel({ ...cfgWorker, verifier: { model: "main", thinking: "medium" } }, ctx);
+		assert.equal(followMain.ref, "test/main");
+		assert.equal(followMain.modelSource, "main");
+		assert.equal(followMain.thinkingSource, "configured");
+		assert.equal(followMain.thinkingLevel, "medium");
+
+		// Pinned verifier model with strongest default.
+		const pinned = resolveVerifierModel({ ...cfgWorker, verifier: { model: "test/plain" } }, ctx);
+		assert.equal(pinned.ref, "test/plain");
+		assert.equal(pinned.modelSource, "pinned");
+		assert.equal(pinned.thinkingLevel, "off");
+
+		// Model picker places Follow worker first when requested.
+		const picker = buildModelPickerItems({
+			models: [main, worker],
+			mainRef: "test/main",
+			workerRef: "openai/gpt-5.4",
+			includeFollowWorker: true,
+			followWorkerSelected: true,
+		});
+		assert.equal(picker[0]?.value, FOLLOW_WORKER_MODEL);
+		assert.equal(picker[0]?.saved, true);
+		assert.equal(picker[1]?.value, CURRENT_MAIN_MODEL);
 	});
 });

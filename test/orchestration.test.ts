@@ -134,6 +134,7 @@ it("resets old settings and installs live orchestration without changing the sta
 	assert.equal(sections[DELEGATION_SECTION], stable);
 	assert.match(sections[ORCHESTRATION_SECTION]!, /Main model: fixture\/main/u);
 	assert.match(sections[ORCHESTRATION_SECTION]!, /worker: fixture\/worker · thinking low/u);
+	assert.match(sections[ORCHESTRATION_SECTION]!, /verifier: fixture\/worker \(follows worker\) · thinking \w+ \(strongest\)/u);
 	assert.equal(sections.custom, "Preserve another extension");
 
 	const scoped = { ...ctx, scopedModels: [{ model: main, thinkingLevel: "high" }] } as ExtensionContext;
@@ -180,4 +181,12 @@ it("resets old settings and installs live orchestration without changing the sta
 	await before(event, ctx);
 	assert.equal(sections[SWARM_SECTION], undefined, "swarm section removed after /swarm end");
 	assert.ok(sections[DELEGATION_SECTION], "normal delegation section restored after /swarm end");
+
+	// When coordinator posts [done] and ends its turn with no live members, agent_settled auto-ends Swarm so panel/widget never lingers.
+	await swarmCommand("Auto-end test", ctx);
+	assert.ok(activeTools.includes("swarm_post"));
+	await tools.get("swarm_post").execute("done-post", { text: "[done] Everything verified." }, undefined, undefined, ctx);
+	for (const handler of handlers.get("agent_settled") ?? []) await handler({}, ctx);
+	assert.equal(activeTools.includes("swarm_post"), false, "agent_settled auto-ended the [done] swarm");
+	assert.deepEqual(activeTools, ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"]);
 });

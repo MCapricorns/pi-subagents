@@ -92,11 +92,16 @@ describe("buildReadOnlyGitArgs", () => {
 			["worktree", "add", "../wt"],
 			["worktree", "prune"],
 			["reflog", "expire"],
+			["reflog", "--all", "delete", "HEAD@{0}"],
 			["remote", "add", "origin", "https://example.invalid/repo.git"],
 			["notes", "add", "-m", "hi"],
+			["notes", "--ref=foo", "add", "-m", "hi"],
 			["submodule", "update", "--init"],
 		]) {
 			assert.throws(() => buildReadOnlyGitArgs(blocked), Error, `Expected rejection for ${JSON.stringify(blocked)}`);
+		}
+		for (const proto of [["toString"], ["constructor", "x"]]) {
+			assert.throws(() => buildReadOnlyGitArgs(proto), /git_read only permits read-only git inspection/u);
 		}
 	});
 });

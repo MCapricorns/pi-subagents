@@ -642,4 +642,69 @@ describe("runtime lease guard", () => {
 			await aborted;
 		} finally { await h.cleanup(); }
 	});
+
+	it("enforces Swarm Coordinator Hard Guard dynamically across any shell, codemode, workspace, and MCP tools", async () => {
+		const root = await mkdtemp(join(tmpdir(), "pi-lease-swarm-guard-"));
+		const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+		const pi = {
+			on: (event: string, cb: (event: any, ctx: any) => any) => {
+				handlers.set(event, [...(handlers.get(event) ?? []), cb]);
+			},
+			getActiveTools: () => ["read", "edit", "write", "bash", "powershell", "my_custom_shell", "codemode", "custom_script", "swarm", "swarm_post", "swarm_board"],
+			getAllTools: () => [
+				{ name: "custom_script", reachesTools: true },
+				{ name: "codemode", reachesTools: true },
+			],
+			sendMessage: () => undefined,
+		} as unknown as ExtensionAPI;
+		const configPath = join(root, "pi-subagents.json");
+		const runtime = createRuntime(pi, configPath);
+		let swarmActive = true;
+		registerLeaseGuardHooks(pi, runtime, {
+			getSwarmGuard: () => ({
+				active: swarmActive,
+				verifiers: ["verifier"],
+				workers: ["builder"],
+				members: ["builder", "verifier"],
+			}),
+		});
+		const emitTool = async (toolName: string, input: Record<string, unknown> = {}) => {
+			for (const cb of handlers.get("tool_call") ?? []) {
+				const out = await cb({ type: "tool_call", toolCallId: "tc-" + toolName, toolName, input }, { cwd: root });
+				if (out !== undefined) return out;
+			}
+			return undefined;
+		};
+		try {
+			// Allowed coordination tools during active Swarm:
+			assert.equal(await emitTool("swarm", { action: "status" }), undefined);
+			assert.equal(await emitTool("swarm_post", { text: "@verifier check" }), undefined);
+			assert.equal(await emitTool("swarm_board", {}), undefined);
+
+			// Reading retained subagent artifacts inside getSubagentsRoot is allowed; workspace reads are blocked.
+			const artifactFile = join(getProjectRoot(configPath, root), "results", "out.md");
+			assert.equal(await emitTool("read", { path: artifactFile }), undefined);
+			assert.equal((await emitTool("read", { path: "src/app.ts" }))?.block, true);
+
+			// All shells (bash, powershell, custom shell), workspace writes, codemode, and MCP tools are blocked dynamically.
+			for (const toolName of ["edit", "write", "grep", "bash", "powershell", "my_custom_shell", "codemode", "custom_script", "mcp__db__query"]) {
+				const res = await emitTool(toolName, { path: "src/app.ts", command: "echo hi", code: "tools.read()" });
+				assert.equal(res?.block, true, `${toolName} must be blocked while Swarm is active`);
+				assert.match(res?.reason ?? "", /Swarm mode is active/u);
+			}
+
+			// Once Swarm ends, normal tool calls proceed — and custom script tools with reachesTools still block direct model-only tool calls!
+			swarmActive = false;
+			assert.equal(await emitTool("read", { path: "src/app.ts" }), undefined);
+			const badCustomScript = await emitTool("custom_script", { code: 'await tools.subagent({ agent: "worker", task: "x" })' });
+			assert.equal(badCustomScript?.block, true);
+			assert.match(badCustomScript?.reason ?? "", /direct model-only tool/u);
+		} finally {
+			runtime.threads.clear();
+			await runtime.shutdown();
+			monitor.clear();
+			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 });

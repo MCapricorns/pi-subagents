@@ -220,6 +220,28 @@ describe("swarm escalator", () => {
 		assert.equal(result.startError, undefined);
 		assert.deepEqual(result.failures, ["@researcher-1: model unavailable"]);
 	});
+
+	it("serializes concurrent escalate() calls and derives meaningful title and plan threads", async (t) => {
+		const h = await createHarness(t);
+		const escalator = createSwarmEscalator(h.controller);
+		const [first, second] = await Promise.all([
+			escalator.escalate(h.ctx, [
+				{ agent: "researcher", task: "Audit parser edge cases", cwd: h.root },
+				{ agent: "worker", task: "Fix cache race condition", cwd: h.root },
+			]),
+			escalator.escalate(h.ctx, [
+				{ agent: "researcher", task: "Audit storage cleanup", cwd: h.root },
+			]),
+		]);
+		assert.equal(first.started, true);
+		assert.equal(second.started, false);
+		const allNames = [...first.members, ...second.members].map((m) => m.name);
+		assert.deepEqual(allNames, ["researcher-1", "worker-1", "researcher-2"]);
+		const snap = h.controller.getSnapshot();
+		assert.ok(snap.title && snap.title !== "Subagent fan-out", "derived title reflects actual tasks");
+		assert.equal(snap.plan?.threads.length, 2);
+		assert.deepEqual(snap.plan?.threads[0]?.members, ["researcher-1"]);
+	});
 });
 
 describe("subagent dispatch escalation", () => {

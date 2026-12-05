@@ -1,16 +1,7 @@
-/**
- * Shared Swarm message board, mention parser, channel/member state, and
- * cross-process atomic append/read helpers.
- *
- * Every Swarm's runtime files live inside an owner-marked temporary directory
- * under `<tmpdir>/ferris-pi-subagents-<scope>/<project>/swarm/pi-subagent-swarm-*`:
- *   - board.jsonl   — append-only JSONL message log
- *   - board.lock    — short-lived exclusive lockfile for cross-process appends
- *   - members.json  — atomic metadata, channels, and member roster
- *   - plan.json     — optional structured overview plan (goal + threads)
- */
+/** Shared Swarm message board, mention parser, state persistence, and cross-process atomic append/read helpers. */
 
-import { appendFile, open, readFile, stat, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { appendFile, mkdir, open, readdir, readFile, rm, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ThinkingLevel } from "../configuration/config.ts";
@@ -18,467 +9,291 @@ import { writeJsonAtomically } from "../isolation/manifest-mutation.ts";
 import { isProcessAlive } from "../isolation/temp-hygiene.ts";
 
 export const SWARM_CHILD_TOOL_NAMES = ["swarm_post", "swarm_board"] as const;
+export const SWARM_HELPER_TOOL_NAME = "swarm_spawn";
 export const SWARM_ALL_TOOL_NAMES = ["swarm", "swarm_post", "swarm_board"] as const;
-
 export const DEFAULT_CHANNEL = "main";
 export const BOARD_FILE_NAME = "board.jsonl";
-const BOARD_LOCK_FILE_NAME = "board.lock";
-const MEMBERS_FILE_NAME = "members.json";
-const PLAN_FILE_NAME = "plan.json";
 export const DEFAULT_READ_MAX_BYTES = 16_384;
 
-const BOARD_LOCK_TIMEOUT_MS = 4_000;
-const BOARD_LOCK_STALE_MS = 15_000;
-const BOARD_LOCK_PID_GRACE_MS = 250;
-const WIN_RETRYABLE_LOCK_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const [REQUESTS_DIR, LOCK_FILE, MEMBERS_FILE, PLAN_FILE] = ["requests", "board.lock", "members.json", "plan.json"] as const;
+const [LOCK_TIMEOUT_MS, LOCK_STALE_MS, LOCK_PID_GRACE_MS] = [4_000, 15_000, 250] as const;
+const WIN_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const IDENTIFIER_PATTERN = "^[a-z][a-z0-9-]{0,31}$";
+const IDENTIFIER_RE = /^[a-z][a-z0-9-]{0,31}$/u;
+const RESERVED_NAMES = new Set(["coordinator", "all"]);
+// Allow whitespace, punctuation, Markdown emphasis, and CJK before `@`, while
+// rejecting email local-parts (`alice@example.com`) and scoped packages (`@scope/pkg`).
+const MENTION_RE = /(?<![a-zA-Z0-9.%+\-/\\])(?<![a-zA-Z0-9]_)@(#?[a-zA-Z][a-zA-Z0-9-]{0,31})(?![a-zA-Z0-9_/-]|\.[a-zA-Z0-9])/gu;
 const inProcessBoardQueues = new Map<string, Promise<unknown>>();
 
-const IDENTIFIER_RE = /^[a-z][a-z0-9-]{0,31}$/u;
-const RESERVED_MEMBER_NAMES = new Set(["coordinator", "all"]);
-const MENTION_RE = /(?:^|[\s([{"'`<,;:*_~（【「『《])@(#?[a-zA-Z][a-zA-Z0-9-]{0,31})(?![a-zA-Z0-9_/-]|\.[a-zA-Z0-9])/gu;
-
-export interface BoardPost {
-	seq: number;
-	time: string;
-	from: string;
-	channel: string;
-	text: string;
-	mentions: string[];
-	all: boolean;
-	channelMentions: string[];
-}
-
-export interface SwarmChannelRecord {
-	topic?: string;
-	creator: string;
-	archived?: boolean;
-	createdAt: string;
-}
-
+export interface SwarmSpawnRequest { id: string; from: string; name: string; role: "worker" | "researcher"; brief: string; isolation?: "shared" | "worktree"; createdAt: string }
+export interface BoardPost { seq: number; time: string; from: string; channel: string; text: string; mentions: string[]; all: boolean; channelMentions: string[] }
+export interface SwarmChannelRecord { topic?: string; creator: string; archived?: boolean; createdAt: string }
 export type SwarmMemberStatus = "queued" | "working" | "waiting" | "failed" | "retired";
-
-/** Authors write in their own worktree; `verifier` is the mandatory
- * read-only nitpicker; `researcher` is read-only research. */
 export type SwarmMemberRole = "worker" | "researcher" | "verifier";
-
 export interface SwarmMemberRecord {
-	name: string;
-	role: SwarmMemberRole;
-	state: SwarmMemberStatus;
-	cwd: string;
-	isolation: "shared" | "worktree";
-	channels: string[];
-	model?: string;
-	thinking?: ThinkingLevel;
-	brief: string;
-	lastReadSeq: number;
-	lastPostSeq: number;
-	createdAt: string;
-	runId?: number;
-	lastError?: string;
+	name: string; role: SwarmMemberRole; state: SwarmMemberStatus; cwd: string; isolation: "shared" | "worktree";
+	channels: string[]; model?: string; thinking?: ThinkingLevel; brief: string;
+	lastReadSeq: number; lastPostSeq: number; createdAt: string; runId?: number; lastError?: string;
 }
+export interface SwarmMembersState { title: string; goal?: string; done?: boolean; channels: Record<string, SwarmChannelRecord>; members: Record<string, SwarmMemberRecord> }
+export interface SwarmPlanThread { id: string; title: string; goal: string; members: string[]; status?: "pending" | "in_progress" | "verifying" | "done" | "blocked" }
+export interface SwarmPlanState { goal?: { title: string; line: string }; threads: SwarmPlanThread[] }
+export interface ReadBoardOptions { since?: number; seqs?: readonly number[]; channel?: string; from?: string; memberName?: string; memberChannels?: readonly string[]; limit?: number; tail?: number; maxBytes?: number }
+export interface ReadBoardResult { posts: BoardPost[]; head: number; lastReturnedSeq: number; truncated: boolean; remaining: number }
 
-export interface SwarmMembersState {
-	title: string;
-	goal?: string;
-	done?: boolean;
-	channels: Record<string, SwarmChannelRecord>;
-	members: Record<string, SwarmMemberRecord>;
-}
+export const normalizeMemberName = (raw: string): string => raw.trim().replace(/^@/u, "").toLowerCase();
+export const normalizeChannelName = (raw: string): string => raw.trim().replace(/^#/u, "").toLowerCase();
+export const primaryChannelFor = (
+	channels: readonly string[],
+	channelRecords?: Readonly<Record<string, Pick<SwarmChannelRecord, "archived">>>,
+): string => channels.find((ch) => ch !== DEFAULT_CHANNEL && !channelRecords?.[ch]?.archived) ?? DEFAULT_CHANNEL;
+export const matchesMemberTarget = (mention: string, memberName: string): boolean =>
+	mention === memberName || (memberName.startsWith(`${mention}-`) && /^\d+$/u.test(memberName.slice(mention.length + 1)));
+export const validateChannelName = (name: string): string | undefined =>
+	IDENTIFIER_RE.test(name) ? undefined : `Invalid channel name "${name}": must match ${IDENTIFIER_PATTERN}.`;
+export const validateMemberName = (name: string): string | undefined =>
+	!IDENTIFIER_RE.test(name) ? `Invalid member name "${name}": must match ${IDENTIFIER_PATTERN}.` : RESERVED_NAMES.has(name) ? `Member name "${name}" is reserved.` : undefined;
 
-export interface SwarmPlanThread {
-	id: string;
-	title: string;
-	goal: string;
-	members: string[];
-}
-
-export interface SwarmPlanState {
-	goal?: { title: string; line: string };
-	threads: SwarmPlanThread[];
-}
-
-interface ParsedMentions {
-	mentions: string[];
-	all: boolean;
-	channelMentions: string[];
-}
-
-export interface ReadBoardOptions {
-	since?: number;
-	seqs?: readonly number[];
-	channel?: string;
-	memberName?: string;
-	memberChannels?: readonly string[];
-	limit?: number;
-	maxBytes?: number;
-}
-
-export interface ReadBoardResult {
-	posts: BoardPost[];
-	head: number;
-	lastReturnedSeq: number;
-	truncated: boolean;
-	remaining: number;
-}
-
-/** Validate a swarm member name; returns an error message or undefined if valid. */
-export function validateMemberName(name: string): string | undefined {
-	if (!IDENTIFIER_RE.test(name)) {
-		return `Invalid member name "${name}": must match ^[a-z][a-z0-9-]{0,31}$.`;
+export function countSwarmMemberStates(members: ReadonlyArray<{ state: SwarmMemberStatus | string }>) {
+	const counts = { working: 0, waiting: 0, failed: 0, retired: 0 };
+	for (const { state } of members) {
+		if (state === "working" || state === "queued") counts.working++;
+		else if (state === "waiting" || state === "failed" || state === "retired") counts[state]++;
 	}
-	if (RESERVED_MEMBER_NAMES.has(name)) {
-		return `Member name "${name}" is reserved.`;
+	return counts;
+}
+
+export function findInvalidMentionWarnings(
+	post: Pick<BoardPost, "mentions" | "channelMentions">,
+	state: { members: ReadonlyArray<{ name: string; state: SwarmMemberStatus }>; channels: Readonly<Record<string, Pick<SwarmChannelRecord, "archived">>> },
+): string[] {
+	const warnings: string[] = [];
+	const active = state.members.filter((m) => m.state !== "retired").map((m) => m.name);
+	const retired = new Set(state.members.filter((m) => m.state === "retired").map((m) => m.name));
+	const openCh = Object.entries(state.channels).filter(([, rec]) => !rec.archived).map(([n]) => `#${n}`).join(", ");
+	for (const mention of post.mentions) {
+		if (mention === "coordinator" || active.some((n) => matchesMemberTarget(mention, n))) continue;
+		warnings.push(retired.has(mention)
+			? `@${mention} is retired and will not wake`
+			: `unknown member @${mention}${active.length ? ` (active: ${active.map((n) => `@${n}`).join(", ")})` : ""}`);
 	}
-	return undefined;
-}
-
-/** Validate a swarm channel name; returns an error message or undefined if valid. */
-export function validateChannelName(name: string): string | undefined {
-	if (!IDENTIFIER_RE.test(name)) {
-		return `Invalid channel name "${name}": must match ^[a-z][a-z0-9-]{0,31}$.`;
+	for (const ch of post.channelMentions) {
+		const meta = state.channels[ch];
+		if (!meta) warnings.push(`unknown channel @#${ch}${openCh ? ` (available: ${openCh})` : ""}`);
+		else if (meta.archived) warnings.push(`channel @#${ch} is archived`);
 	}
-	return undefined;
+	return warnings;
 }
 
-/** Match an `@mention` token against an exact member name or a numbered shard
- * group prefix (`@worker` matches `worker-1`, `worker-2`, etc.). */
-export function matchesMemberTarget(mention: string, memberName: string): boolean {
-	if (mention === memberName) return true;
-	if (!memberName.startsWith(`${mention}-`)) return false;
-	return /^\d+$/u.test(memberName.slice(mention.length + 1));
-}
-
-/** Parse `@name`, `@#channel`, and `@all` mentions while ignoring emails,
- * scoped packages, and `@#main`. Case-insensitive, deduplicated in order. */
-export function parseMentions(text: string): ParsedMentions {
-	const mentions: string[] = [];
-	const seenMentions = new Set<string>();
-	const channelMentions: string[] = [];
-	const seenChannels = new Set<string>();
+export function parseMentions(text: string): { mentions: string[]; all: boolean; channelMentions: string[] } {
+	const mentions = new Set<string>(), channelMentions = new Set<string>();
 	let all = false;
 	MENTION_RE.lastIndex = 0;
 	for (const match of text.matchAll(MENTION_RE)) {
 		const raw = match[1]!.toLowerCase();
-		if (raw === "all") {
-			all = true;
-			continue;
-		}
-		if (raw.startsWith("#")) {
-			const channel = raw.slice(1);
-			if (channel === DEFAULT_CHANNEL) continue;
-			if (!seenChannels.has(channel)) {
-				seenChannels.add(channel);
-				channelMentions.push(channel);
-			}
-			continue;
-		}
-		if (!seenMentions.has(raw)) {
-			seenMentions.add(raw);
-			mentions.push(raw);
-		}
+		if (raw === "all") all = true;
+		else if (raw.startsWith("#")) { const ch = raw.slice(1); if (ch !== DEFAULT_CHANNEL) channelMentions.add(ch); }
+		else mentions.add(raw);
 	}
-	return { mentions, all, channelMentions };
+	return { mentions: [...mentions], all, channelMentions: [...channelMentions] };
 }
 
-function parseBoardLines(raw: string): { posts: BoardPost[]; head: number } {
+export async function writeSpawnRequest(swarmDir: string, input: Omit<SwarmSpawnRequest, "id" | "createdAt">): Promise<SwarmSpawnRequest> {
+	const dir = join(swarmDir, REQUESTS_DIR);
+	await mkdir(dir, { recursive: true, mode: 0o700 });
+	const id = `${Date.now()}-${randomUUID().slice(0, 8)}`;
+	const request: SwarmSpawnRequest = { ...input, id, createdAt: new Date().toISOString() };
+	await writeJsonAtomically(join(dir, `${id}.json`), request);
+	return request;
+}
+
+export async function readSpawnRequests(swarmDir: string): Promise<Array<{ filePath: string; request: SwarmSpawnRequest }>> {
+	const dir = join(swarmDir, REQUESTS_DIR);
+	let entries: string[];
+	try { entries = (await readdir(dir)).filter((n) => n.endsWith(".json")).sort(); } catch { return []; }
+	const out: Array<{ filePath: string; request: SwarmSpawnRequest }> = [];
+	for (const name of entries) {
+		const filePath = join(dir, name);
+		try {
+			const p = JSON.parse(await readFile(filePath, "utf8")) as Partial<SwarmSpawnRequest>;
+			if (typeof p.id === "string" && typeof p.from === "string" && typeof p.name === "string" && (p.role === "worker" || p.role === "researcher") && typeof p.brief === "string") {
+				out.push({ filePath, request: p as SwarmSpawnRequest });
+				continue;
+			}
+		} catch { /* malformed */ }
+		await rm(filePath, { force: true }).catch(() => undefined);
+	}
+	return out;
+}
+
+async function readAllBoardPosts(swarmDir: string): Promise<{ posts: BoardPost[]; head: number; endsWithNewline: boolean }> {
+	let raw: string;
+	try { raw = await readFile(join(swarmDir, BOARD_FILE_NAME), "utf8"); } catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { posts: [], head: 0, endsWithNewline: true };
+		throw error;
+	}
 	const posts: BoardPost[] = [];
 	let head = 0;
+	const strs = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 	for (const line of raw.split("\n")) {
 		const trimmed = line.trim();
 		if (!trimmed) continue;
 		try {
-			const parsed = JSON.parse(trimmed) as Partial<BoardPost>;
-			if (
-				typeof parsed.seq !== "number"
-				|| !Number.isInteger(parsed.seq)
-				|| parsed.seq <= 0
-				|| typeof parsed.from !== "string"
-				|| typeof parsed.text !== "string"
-			) {
-				continue;
-			}
-			const post: BoardPost = {
-				seq: parsed.seq,
-				time: typeof parsed.time === "string" ? parsed.time : "",
-				from: parsed.from,
-				channel: typeof parsed.channel === "string" && parsed.channel ? parsed.channel : DEFAULT_CHANNEL,
-				text: parsed.text,
-				mentions: Array.isArray(parsed.mentions) ? parsed.mentions.filter((v): v is string => typeof v === "string") : [],
-				all: parsed.all === true,
-				channelMentions: Array.isArray(parsed.channelMentions)
-					? parsed.channelMentions.filter((v): v is string => typeof v === "string")
-					: [],
-			};
-			posts.push(post);
-			if (post.seq > head) head = post.seq;
-		} catch {
-			/* ignore partial or malformed trailing line */
-		}
+			const p = JSON.parse(trimmed) as Partial<BoardPost>;
+			if (typeof p.seq !== "number" || !Number.isInteger(p.seq) || p.seq <= 0 || typeof p.from !== "string" || typeof p.text !== "string") continue;
+			posts.push({
+				seq: p.seq, time: typeof p.time === "string" ? p.time : "", from: p.from,
+				channel: typeof p.channel === "string" && p.channel ? p.channel : DEFAULT_CHANNEL,
+				text: p.text, mentions: strs(p.mentions), all: p.all === true, channelMentions: strs(p.channelMentions),
+			});
+			if (p.seq > head) head = p.seq;
+		} catch { /* ignore partial or malformed trailing line */ }
 	}
-	return { posts, head };
+	return { posts, head, endsWithNewline: raw.length === 0 || raw.endsWith("\n") };
 }
 
-async function readAllBoardPosts(swarmDir: string): Promise<{ posts: BoardPost[]; head: number; endsWithNewline: boolean }> {
-	try {
-		const raw = await readFile(join(swarmDir, BOARD_FILE_NAME), "utf8");
-		return { ...parseBoardLines(raw), endsWithNewline: raw.length === 0 || raw.endsWith("\n") };
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { posts: [], head: 0, endsWithNewline: true };
-		throw error;
-	}
-}
-
-/** Remove a lock left behind by a crashed writer. The file identity (ino, size,
- * and mtime) is re-checked right before unlinking so a lock that was released
- * and re-acquired by a live process in the meantime is never deleted. */
+/** Reap a crashed writer's lock after verifying (ino, size, mtimeMs) unchanged. */
 async function tryReapStaleBoardLock(lockPath: string): Promise<void> {
 	try {
 		const st = await stat(lockPath);
 		const ageMs = Date.now() - st.mtimeMs;
-		if (ageMs < BOARD_LOCK_PID_GRACE_MS) return;
-		const content = await readFile(lockPath, "utf8").catch(() => "");
-		const pid = Number.parseInt(content.split(/\s+/u)[0] ?? "", 10);
-		const ownerDead = Number.isInteger(pid) && pid > 0 && !isProcessAlive(pid);
-		if (ageMs <= BOARD_LOCK_STALE_MS && !ownerDead) return;
-		const current = await stat(lockPath).catch(() => undefined);
-		if (!current || current.ino !== st.ino || current.size !== st.size || current.mtimeMs !== st.mtimeMs) return;
-		await unlink(lockPath).catch(() => undefined);
-	} catch {
-		/* lock already released or unreadable */
-	}
+		if (ageMs < LOCK_PID_GRACE_MS) return;
+		const pid = Number.parseInt((await readFile(lockPath, "utf8").catch(() => "")).split(/\s+/u)[0] ?? "", 10);
+		if (ageMs <= LOCK_STALE_MS && !(Number.isInteger(pid) && pid > 0 && !isProcessAlive(pid))) return;
+		const cur = await stat(lockPath).catch(() => undefined);
+		if (cur && cur.ino === st.ino && cur.size === st.size && cur.mtimeMs === st.mtimeMs) await unlink(lockPath).catch(() => undefined);
+	} catch { /* lock already released or unreadable */ }
 }
 
 async function unlinkBoardLock(lockPath: string): Promise<void> {
 	for (let attempt = 0; attempt < 4; attempt++) {
-		try {
-			await unlink(lockPath);
-			return;
-		} catch (error) {
+		try { await unlink(lockPath); return; } catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "ENOENT") return;
-			if (process.platform === "win32" && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
-				await delay(10 * (attempt + 1));
-				continue;
-			}
+			if (process.platform === "win32" && code && WIN_RETRY_CODES.has(code)) { await delay(10 * (attempt + 1)); continue; }
 			return;
 		}
 	}
 }
 
 async function withCrossProcessBoardLock<T>(swarmDir: string, fn: () => Promise<T>): Promise<T> {
-	const lockPath = join(swarmDir, BOARD_LOCK_FILE_NAME);
-	const deadline = Date.now() + BOARD_LOCK_TIMEOUT_MS;
+	const lockPath = join(swarmDir, LOCK_FILE);
+	const deadline = Date.now() + LOCK_TIMEOUT_MS;
 	for (let attempt = 0; ; attempt++) {
 		try {
 			const handle = await open(lockPath, "wx", 0o600);
-			try {
-				await handle.writeFile(`${process.pid}\n${Date.now()}\n`, "utf8");
-			} finally {
-				await handle.close();
-			}
+			try { await handle.writeFile(`${process.pid}\n${Date.now()}\n`, "utf8"); } finally { await handle.close(); }
 			break;
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code ?? "";
-			const retryable = code === "EEXIST" || (process.platform === "win32" && WIN_RETRYABLE_LOCK_CODES.has(code));
-			if (!retryable) throw error;
+			if (code !== "EEXIST" && !(process.platform === "win32" && WIN_RETRY_CODES.has(code))) throw error;
 			if (code === "EEXIST") await tryReapStaleBoardLock(lockPath);
-			if (Date.now() >= deadline) {
-				throw new Error(`Timed out waiting for swarm board lock: ${lockPath}`);
-			}
-			const jitter = Math.floor(Math.random() * 18);
-			await delay(Math.min(40, 8 + attempt * 2) + jitter);
+			if (Date.now() >= deadline) throw new Error(`Timed out waiting for swarm board lock: ${lockPath}`);
+			await delay(Math.min(40, 8 + attempt * 2) + Math.floor(Math.random() * 18));
 		}
 	}
-	try {
-		return await fn();
-	} finally {
-		await unlinkBoardLock(lockPath);
-	}
+	try { return await fn(); } finally { await unlinkBoardLock(lockPath); }
 }
 
 function withBoardLock<T>(swarmDir: string, fn: () => Promise<T>): Promise<T> {
 	const prior = inProcessBoardQueues.get(swarmDir) ?? Promise.resolve();
-	const next = prior.then(
-		() => withCrossProcessBoardLock(swarmDir, fn),
-		() => withCrossProcessBoardLock(swarmDir, fn),
-	);
-	const settled = next.finally(() => {
-		if (inProcessBoardQueues.get(swarmDir) === settled) {
-			inProcessBoardQueues.delete(swarmDir);
-		}
-	});
+	const run = () => withCrossProcessBoardLock(swarmDir, fn);
+	const next = prior.then(run, run);
+	const settled = next.finally(() => { if (inProcessBoardQueues.get(swarmDir) === settled) inProcessBoardQueues.delete(swarmDir); });
 	inProcessBoardQueues.set(swarmDir, settled);
 	return next;
 }
 
-/** Atomically append a post to `board.jsonl` with a strictly monotonic `seq`. */
-export async function appendBoardPost(
-	swarmDir: string,
-	input: { from: string; text: string; channel?: string },
-): Promise<BoardPost> {
+export async function appendBoardPost(swarmDir: string, input: { from: string; text: string; channel?: string }): Promise<BoardPost> {
 	const text = input.text.trim();
 	if (!text) throw new Error("Board post text must not be empty.");
-	const channel = input.channel?.trim().toLowerCase() || DEFAULT_CHANNEL;
+	const channel = input.channel ? normalizeChannelName(input.channel) || DEFAULT_CHANNEL : DEFAULT_CHANNEL;
 	const parsed = parseMentions(text);
 	return withBoardLock(swarmDir, async () => {
 		const { head, endsWithNewline } = await readAllBoardPosts(swarmDir);
-		const post: BoardPost = {
-			seq: head + 1,
-			time: new Date().toISOString(),
-			from: input.from,
-			channel,
-			text,
-			mentions: parsed.mentions,
-			all: parsed.all,
-			channelMentions: parsed.channelMentions,
-		};
-		// A crash can leave a partial trailing line without its newline. Start on a
-		// fresh line so the new valid record is never glued onto the broken one.
-		const prefix = head > 0 && !endsWithNewline ? "\n" : "";
-		await appendFile(join(swarmDir, BOARD_FILE_NAME), prefix + `${JSON.stringify(post)}\n`, "utf8");
+		const post: BoardPost = { seq: head + 1, time: new Date().toISOString(), from: input.from, channel, text, ...parsed };
+		// Prefix a newline if a prior crash left a torn trailing line without `\n`.
+		await appendFile(join(swarmDir, BOARD_FILE_NAME), `${head > 0 && !endsWithNewline ? "\n" : ""}${JSON.stringify(post)}\n`, "utf8");
 		return post;
 	});
 }
 
-/** Read all posts strictly after `since` without byte truncation (for controller routing). */
-export async function readAllBoardPostsSince(
-	swarmDir: string,
-	since = 0,
-): Promise<{ posts: BoardPost[]; head: number }> {
+export async function readAllBoardPostsSince(swarmDir: string, since = 0): Promise<{ posts: BoardPost[]; head: number }> {
 	const { posts, head } = await readAllBoardPosts(swarmDir);
-	return { posts: posts.filter((post) => post.seq > since), head };
+	return { posts: posts.filter((p) => p.seq > since), head };
 }
 
-function formatPostTime(iso: string): string {
-	const match = /T(\d{2}:\d{2})/u.exec(iso);
-	return match ? match[1]! : "00:00";
-}
-
-export function formatBoardPost(post: BoardPost): string {
-	return `[#${post.seq} #${post.channel} ${post.from} ${formatPostTime(post.time)}] ${post.text}`;
-}
-
-function truncateUtf8Bytes(text: string, maxBytes: number): string {
-	const buf = Buffer.from(text, "utf8");
-	if (buf.length <= maxBytes) return text;
-	let end = Math.max(0, maxBytes);
-	while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
-	return buf.subarray(0, end).toString("utf8");
-}
+const formatPostTime = (iso: string): string => /T(\d{2}:\d{2})/u.exec(iso)?.[1] ?? "00:00";
+export const formatBoardPost = (post: BoardPost): string => `[#${post.seq} #${post.channel} ${post.from} ${formatPostTime(post.time)}] ${post.text}`;
 
 function truncateSinglePost(post: BoardPost, maxBytes: number): BoardPost {
-	const prefix = `[#${post.seq} #${post.channel} ${post.from} ${formatPostTime(post.time)}] `;
 	const suffix = "… (truncated)";
-	const overhead = Buffer.byteLength(prefix + suffix + "\n", "utf8");
-	const budget = Math.max(16, maxBytes - overhead);
-	return {
-		...post,
-		text: truncateUtf8Bytes(post.text, budget) + suffix,
-	};
+	const overhead = Buffer.byteLength(`[#${post.seq} #${post.channel} ${post.from} ${formatPostTime(post.time)}] ${suffix}\n`, "utf8");
+	const buf = Buffer.from(post.text, "utf8");
+	let end = Math.min(buf.length, Math.max(16, maxBytes - overhead));
+	while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) end--;
+	return { ...post, text: buf.subarray(0, end).toString("utf8") + suffix };
 }
 
-/** Paginated, byte-bounded board read. Callers must advance `lastReadSeq` only
- * to `lastReturnedSeq` (never to `head` when `truncated` is true). */
-export async function readBoard(
-	swarmDir: string,
-	opts: ReadBoardOptions = {},
-): Promise<ReadBoardResult> {
+/** Paginated, byte-bounded board read; callers must advance cursors only to `lastReturnedSeq`. */
+export async function readBoard(swarmDir: string, opts: ReadBoardOptions = {}): Promise<ReadBoardResult> {
 	const { posts: allPosts, head } = await readAllBoardPosts(swarmDir);
 	const maxBytes = opts.maxBytes ?? DEFAULT_READ_MAX_BYTES;
 	const limit = opts.limit && opts.limit > 0 ? opts.limit : Number.POSITIVE_INFINITY;
+	const seqSet = opts.seqs?.length ? new Set(opts.seqs) : undefined;
+	let filtered = seqSet
+		? allPosts.filter((p) => seqSet.has(p.seq))
+		: opts.since !== undefined ? allPosts.filter((p) => p.seq > opts.since!) : allPosts;
 
-	let filtered: BoardPost[];
-	if (opts.seqs && opts.seqs.length > 0) {
-		const seqSet = new Set(opts.seqs);
-		filtered = allPosts.filter((post) => seqSet.has(post.seq));
-	} else if (opts.since !== undefined) {
-		filtered = allPosts.filter((post) => post.seq > opts.since!);
-	} else {
-		filtered = allPosts;
+	const reqChannel = opts.channel ? normalizeChannelName(opts.channel) : undefined;
+	if (reqChannel && reqChannel !== "*") {
+		filtered = filtered.filter((p) => p.channel === reqChannel);
+	} else if (!reqChannel && opts.memberChannels) {
+		const chSet = new Set([DEFAULT_CHANNEL, ...opts.memberChannels.map((c) => c.toLowerCase())]);
+		const member = opts.memberName?.toLowerCase();
+		filtered = filtered.filter((p) =>
+			chSet.has(p.channel) || p.all || p.channelMentions.some((c) => chSet.has(c))
+			|| (member !== undefined && (p.from === member || p.mentions.some((m) => matchesMemberTarget(m, member)))));
 	}
-
-	const requestedChannel = opts.channel?.trim().toLowerCase();
-	if (requestedChannel && requestedChannel !== "*") {
-		filtered = filtered.filter((post) => post.channel === requestedChannel);
-	} else if (!requestedChannel && opts.memberChannels) {
-		const channelSet = new Set(opts.memberChannels.map((c) => c.toLowerCase()));
-		channelSet.add(DEFAULT_CHANNEL);
-		const memberName = opts.memberName?.toLowerCase();
-		filtered = filtered.filter((post) => {
-			if (channelSet.has(post.channel)) return true;
-			if (post.all) return true;
-			if (post.channelMentions.some((ch) => channelSet.has(ch))) return true;
-			if (memberName) {
-				if (post.from === memberName) return true;
-				if (post.mentions.some((m) => matchesMemberTarget(m, memberName))) return true;
-			}
-			return false;
-		});
-	}
+	const reqFrom = opts.from ? normalizeMemberName(opts.from) : undefined;
+	if (reqFrom) filtered = filtered.filter((p) => p.from.toLowerCase() === reqFrom);
+	const tailCount = opts.tail && opts.tail > 0 ? Math.floor(opts.tail) : undefined;
+	if (tailCount !== undefined && filtered.length > tailCount) filtered = filtered.slice(-tailCount);
 
 	const selected: BoardPost[] = [];
-	let usedBytes = 0;
-	let singleOversized = false;
-
+	let usedBytes = 0, singleOversized = false;
 	for (const post of filtered) {
 		if (selected.length >= limit) break;
-		const lineBytes = Buffer.byteLength(formatBoardPost(post) + "\n", "utf8");
+		const lineBytes = Buffer.byteLength(`${formatBoardPost(post)}\n`, "utf8");
 		if (selected.length > 0 && usedBytes + lineBytes > maxBytes) break;
-		if (selected.length === 0 && lineBytes > maxBytes) {
-			selected.push(truncateSinglePost(post, maxBytes));
-			usedBytes = maxBytes;
-			singleOversized = true;
-			break;
-		}
+		if (selected.length === 0 && lineBytes > maxBytes) { selected.push(truncateSinglePost(post, maxBytes)); singleOversized = true; break; }
 		selected.push(post);
 		usedBytes += lineBytes;
 	}
-
 	const remaining = Math.max(0, filtered.length - selected.length);
-	const truncated = remaining > 0 || singleOversized;
-	// Never report a cursor past the board head: a caller passing `since: 999`
-	// must not silently mark unread posts as read.
-	const lastReturnedSeq = selected.length > 0
-		? selected[selected.length - 1]!.seq
-		: Math.min(opts.since ?? 0, head);
-
-	return { posts: selected, head, lastReturnedSeq, truncated, remaining };
+	// Never report a cursor past the board head (`since: 999` must not mark unread posts read).
+	const lastReturnedSeq = selected.length > 0 ? selected.at(-1)!.seq : Math.min(opts.since ?? 0, head);
+	return { posts: selected, head, lastReturnedSeq, truncated: remaining > 0 || singleOversized, remaining };
 }
 
-export function formatBoardPage(result: ReadBoardResult): string {
-	if (result.posts.length === 0) {
-		return `No matching board posts (head #${result.head}).`;
-	}
+export function formatBoardPage(result: ReadBoardResult, continuation?: { channel?: string; from?: string }): string {
+	if (result.posts.length === 0) return `No matching board posts (head #${result.head}).`;
 	const lines = result.posts.map(formatBoardPost);
 	if (result.remaining > 0) {
-		lines.push(
-			`… (${result.remaining} more post${result.remaining === 1 ? "" : "s"} up to #${result.head}; call swarm_board({ since: ${result.lastReturnedSeq} }) to continue)`,
-		);
+		const args = [
+			`since: ${result.lastReturnedSeq}`,
+			...(continuation?.channel ? [`channel: ${JSON.stringify(continuation.channel)}`] : []),
+			...(continuation?.from ? [`from: ${JSON.stringify(continuation.from)}`] : []),
+		].join(", ");
+		lines.push(`… (${result.remaining} more post${result.remaining === 1 ? "" : "s"} up to #${result.head}; call swarm_board({ ${args} }) to continue)`);
 	}
 	return lines.join("\n");
 }
 
-export async function readMembersState(swarmDir: string): Promise<SwarmMembersState | undefined> {
-	try {
-		return JSON.parse(await readFile(join(swarmDir, MEMBERS_FILE_NAME), "utf8")) as SwarmMembersState;
-	} catch {
-		return undefined;
-	}
-}
-
-export async function writeMembersState(swarmDir: string, state: SwarmMembersState): Promise<void> {
-	await writeJsonAtomically(join(swarmDir, MEMBERS_FILE_NAME), state);
-}
-
-export async function readPlanState(swarmDir: string): Promise<SwarmPlanState | undefined> {
-	try {
-		return JSON.parse(await readFile(join(swarmDir, PLAN_FILE_NAME), "utf8")) as SwarmPlanState;
-	} catch {
-		return undefined;
-	}
-}
-
-export async function writePlanState(swarmDir: string, plan: SwarmPlanState): Promise<void> {
-	await writeJsonAtomically(join(swarmDir, PLAN_FILE_NAME), plan);
-}
+const readJson = async <T>(filePath: string): Promise<T | undefined> => {
+	try { return JSON.parse(await readFile(filePath, "utf8")) as T; } catch { return undefined; }
+};
+export const readMembersState = (swarmDir: string) => readJson<SwarmMembersState>(join(swarmDir, MEMBERS_FILE));
+export const writeMembersState = (swarmDir: string, state: SwarmMembersState) => writeJsonAtomically(join(swarmDir, MEMBERS_FILE), state);
+export const readPlanState = (swarmDir: string) => readJson<SwarmPlanState>(join(swarmDir, PLAN_FILE));
+export const writePlanState = (swarmDir: string, plan: SwarmPlanState) => writeJsonAtomically(join(swarmDir, PLAN_FILE), plan);

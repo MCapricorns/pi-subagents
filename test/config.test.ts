@@ -188,4 +188,30 @@ describe("worker configuration", () => {
 		assert.ok((await stat(path)).isDirectory());
 		await assert.rejects(loadConfig(path));
 	});
+
+	it("validates, normalizes, and repairs optional verifier settings fail-closed", async (t) => {
+		const { path } = await fixture(t);
+		assert.deepEqual(normalizeConfig({ ...DEFAULT_CONFIG, verifier: {} }), DEFAULT_CONFIG, "empty verifier block is omitted");
+		assert.deepEqual(
+			normalizeConfig({ ...DEFAULT_CONFIG, verifier: { model: "main", thinking: "xhigh" } }),
+			{ ...DEFAULT_CONFIG, verifier: { model: "main", thinking: "xhigh" } },
+		);
+		assert.deepEqual(
+			normalizeConfig({ ...DEFAULT_CONFIG, verifier: { model: " test/strong " } }),
+			{ ...DEFAULT_CONFIG, verifier: { model: "test/strong" } },
+		);
+
+		await writeFile(path, JSON.stringify({ ...DEFAULT_CONFIG, verifier: { model: "main", thinking: "high" } }));
+		assert.deepEqual(await loadConfig(path), { ...DEFAULT_CONFIG, verifier: { model: "main", thinking: "high" } });
+
+		await writeFile(path, JSON.stringify({ ...DEFAULT_CONFIG, verifier: { model: "bad-ref", thinking: "high" } }));
+		await assert.rejects(loadConfig(path), /Invalid verifier\.model/u);
+		assert.equal(await initializeConfig(path, { repair: true }), "repaired");
+		assert.deepEqual(await loadConfig(path), { ...DEFAULT_CONFIG, verifier: { thinking: "high" } });
+
+		await writeFile(path, JSON.stringify({ ...DEFAULT_CONFIG, verifier: { model: "test/strong", thinking: "turbo" } }));
+		await assert.rejects(loadConfig(path), /Invalid verifier\.thinking/u);
+		assert.equal(await initializeConfig(path, { repair: true }), "repaired");
+		assert.deepEqual(await loadConfig(path), { ...DEFAULT_CONFIG, verifier: { model: "test/strong" } });
+	});
 });

@@ -10,7 +10,7 @@ import type { SubagentThread } from "../src/lifecycle/runtime.ts";
 import { MonitorStore } from "../src/presentation/monitor.ts";
 import { openSubagentsPanel, SubagentsPanelComponent, type SubagentsPanelRuntime } from "../src/presentation/panel-ui.ts";
 import { appendBoardPost } from "../src/swarm/board.ts";
-import type { SwarmSnapshot } from "../src/swarm/controller.ts";
+import type { SwarmController, SwarmSnapshot } from "../src/swarm/controller.ts";
 
 const plainTheme = {
 	fg: (_color: string, text: string) => text,
@@ -262,6 +262,41 @@ describe("SubagentsPanelComponent — Swarm mode", () => {
 		assert.equal(closed, false);
 		panel.handleInput("\x1b");
 		assert.equal(closed, true);
+
+		// Auto-close overlay when Swarm ends cleanly while panel is open, and avoid "Swarm · Swarm" duplication.
+		let autoClosed = false;
+		let active = true;
+		let swarmListener: (() => void) | undefined;
+		const liveSwarm = {
+			isActive: () => active,
+			getSwarmDir: () => dir,
+			getSnapshot: () => ({
+				...snapshot,
+				active,
+				title: "Swarm",
+				channels: {
+					main: { creator: "coordinator", createdAt: "2026-01-01T00:00:00.000Z" },
+					api: { creator: "coordinator", createdAt: "2026-01-01T00:00:00.000Z" },
+				},
+			}),
+			subscribe: (fn: () => void) => {
+				swarmListener = fn;
+				return () => { swarmListener = undefined; };
+			},
+			retireMember: async () => undefined,
+			end: async () => undefined,
+		} as unknown as SwarmController;
+		const panel2 = new SubagentsPanelComponent({ threads }, liveSwarm, tui, plainTheme, mockKeys, () => { autoClosed = true; }, store);
+		t.after(() => panel2.dispose());
+		await panel2.refreshPosts();
+		const header2 = panel2.render(100).join("\n");
+		assert.doesNotMatch(header2, /Swarm · Swarm/u, "never duplicates Swarm · Swarm in header");
+		panel2.handleInput("2");
+		panel2.handleInput("c");
+		assert.match(panel2.render(100).join("\n"), /#main/u);
+		active = false;
+		swarmListener?.();
+		assert.equal(autoClosed, true, "overlay closes automatically when Swarm ends");
 	});
 });
 describe("SubagentsPanelComponent — run titles", () => {

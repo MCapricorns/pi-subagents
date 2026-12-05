@@ -91,22 +91,26 @@ async function scenario(t: TestContext, initial: SubagentsConfig | undefined, st
 }
 
 describe("setup menu", () => {
-	it("edits each role's model and thinking from one menu", async (t) => {
+	it("edits each role's model and thinking from the 3-role menu", async (t) => {
 		const path = await scenario(t, baseConfig({ researcher: { thinking: "high" } }), [
 			{ select: /Subagents/u, pick(options) {
-				assert.match(options[0]!, /^Researcher model\s+Follow main \(test\/reasoning\)$/u);
-				assert.match(options[1]!, /^Researcher thinking\s+high$/u);
-				assert.match(options[2]!, /^Worker model\s+Follow main/u);
-				assert.match(options[3]!, /^Worker thinking\s+medium$/u);
-				assert.deepEqual(options.slice(4), ["Reset both roles to Follow main · medium", "Done"]);
+				assert.match(options[0]!, /^Researcher\s+Follow main \(test\/reasoning\) · high$/u);
+				assert.match(options[1]!, /^Worker\s+Follow main \(test\/reasoning\) · medium$/u);
+				assert.match(options[2]!, /^Verifier \(Swarm\)\s+Follow worker \(test\/reasoning\) · strongest \(high\)$/u);
+				assert.deepEqual(options.slice(3), ["Reset all roles to defaults", "Done"]);
+				return options[0];
+			} },
+			{ select: /Researcher · model & thinking/u, pick(options) {
+				assert.match(options[0]!, /^Model\s+Follow main \(test\/reasoning\)$/u);
+				assert.match(options[1]!, /^Thinking\s+high$/u);
 				return options[0];
 			} },
 			{ picker: /Researcher model/u, act(c, screen) {
 				assert.match(screen, /› Follow main \(now test\/reasoning\) \(current\)/u);
 				press(c, ..."other", KEY.enter);
 			} },
-			{ select: /Subagents/u, pick(options) {
-				assert.match(options[0]!, /Researcher model\s+test\/other$/u);
+			{ select: /Researcher · model & thinking/u, pick(options) {
+				assert.match(options[0]!, /^Model\s+test\/other$/u);
 				return options[1];
 			} },
 			{ select: /Researcher thinking/u, pick(options) {
@@ -114,35 +118,88 @@ describe("setup menu", () => {
 				assert.ok(options.includes("medium — balanced reasoning (default)"));
 				return startsWith("low")(options);
 			} },
-			{ select: /Subagents/u, pick: (options) => options[2] },
+			{ select: /Researcher · model & thinking/u, pick: () => "Back" },
+			{ select: /Subagents/u, pick: (options) => options[1] },
+			{ select: /Worker · model & thinking/u, pick: (options) => options[0] },
 			{ picker: /Worker model/u, act: (c) => press(c, ..."test/reasoning", KEY.enter) },
-			{ select: /Subagents/u, pick: (options) => options[3] },
+			{ select: /Worker · model & thinking/u, pick: (options) => options[1] },
 			{ select: /Worker thinking/u, pick: startsWith("high") },
+			{ select: /Worker · model & thinking/u, pick: () => "Back" },
 			{ select: /Subagents/u, pick(options) {
-				assert.match(options[1]!, /Researcher thinking\s+low$/u);
-				assert.match(options[2]!, /Worker model\s+test\/reasoning$/u);
-				assert.match(options[3]!, /Worker thinking\s+high$/u);
+				assert.match(options[0]!, /^Researcher\s+test\/other · low$/u);
+				assert.match(options[1]!, /^Worker\s+test\/reasoning · high$/u);
+				assert.match(options[2]!, /^Verifier \(Swarm\)\s+Follow worker \(test\/reasoning\) · strongest \(high\)$/u);
 				return "Done";
 			} },
 		]);
 		assert.deepEqual(saved(path), baseConfig({ researcher: { model: "test/other", thinking: "low" }, worker: { model: "test/reasoning", thinking: "high" } }));
 	});
 
-	it("keeps settings when a choice is cancelled and resets both roles on request", async (t) => {
-		const initial = baseConfig({ researcher: { model: "test/other", thinking: "high" }, worker: { model: "test/reasoning", thinking: "low" } });
-		const path = await scenario(t, initial, [
-			{ select: /Subagents/u, pick: (options) => options[2] },
-			{ picker: /Worker model/u, act: (c) => press(c, ..."unmatched", KEY.escape) },
-			{ select: /Subagents/u, pick: (options) => options[3] },
-			{ select: /Worker thinking/u, pick: () => undefined },
+	it("configures Swarm Verifier (Follow worker strongest, Follow main, pinned model, explicit thinking, per-role reset)", async (t) => {
+		const path = await scenario(t, baseConfig({ worker: { model: "test/other", thinking: "medium" } }), [
 			{ select: /Subagents/u, pick(options) {
-				assert.match(options[2]!, /Worker model\s+test\/reasoning$/u);
-				return startsWith("Reset")(options);
+				assert.match(options[2]!, /^Verifier \(Swarm\)\s+Follow worker \(test\/other\) · strongest \(high\)$/u);
+				return options[2];
 			} },
-			{ select: /Reset both Researcher and Worker/u, pick: (options) => options[0] },
+			{ select: /Verifier \(Swarm\) · model & thinking/u, pick: (options) => options[0] },
+			{ picker: /Verifier model/u, act(c, screen) {
+				assert.match(screen, /› Follow worker \(now test\/other\) \(current\)/u);
+				assert.match(screen, /Follow main \(now test\/reasoning\)/u);
+				press(c, KEY.down, KEY.enter);
+			} },
+			{ select: /Verifier \(Swarm\) · model & thinking/u, pick(options) {
+				assert.match(options[0]!, /^Model\s+Follow main \(test\/reasoning\)$/u);
+				return options[1];
+			} },
+			{ select: /Verifier thinking/u, pick(options) {
+				assert.match(options[0]!, /^strongest — highest supported \(high\) \(default\) ✓$/u);
+				return startsWith("medium")(options);
+			} },
+			{ select: /Verifier \(Swarm\) · model & thinking/u, pick(options) {
+				assert.match(options[1]!, /^Thinking\s+medium$/u);
+				return startsWith("Reset Verifier")(options);
+			} },
+			{ select: /Verifier \(Swarm\) · model & thinking/u, pick(options) {
+				assert.match(options[0]!, /^Model\s+Follow worker \(test\/other\)$/u);
+				assert.match(options[1]!, /^Thinking\s+strongest \(high\)$/u);
+				return options[0];
+			} },
+			{ picker: /Verifier model/u, act: (c) => press(c, ..."test/reasoning", KEY.enter) },
+			{ select: /Verifier \(Swarm\) · model & thinking/u, pick: () => "Back" },
 			{ select: /Subagents/u, pick(options) {
-				assert.match(options[0]!, /Researcher model\s+Follow main/u);
-				assert.match(options[3]!, /Worker thinking\s+medium$/u);
+				assert.match(options[2]!, /^Verifier \(Swarm\)\s+test\/reasoning · strongest \(high\)$/u);
+				return "Done";
+			} },
+		]);
+		assert.deepEqual(saved(path), baseConfig({
+			worker: { model: "test/other", thinking: "medium" },
+			verifier: { model: "test/reasoning" },
+		}));
+	});
+
+	it("keeps settings when a choice is cancelled and resets all roles on request", async (t) => {
+		const initial = baseConfig({
+			researcher: { model: "test/other", thinking: "high" },
+			worker: { model: "test/reasoning", thinking: "low" },
+			verifier: { model: "main", thinking: "medium" },
+		});
+		const path = await scenario(t, initial, [
+			{ select: /Subagents/u, pick: (options) => options[1] },
+			{ select: /Worker · model & thinking/u, pick: (options) => options[0] },
+			{ picker: /Worker model/u, act: (c) => press(c, ..."unmatched", KEY.escape) },
+			{ select: /Worker · model & thinking/u, pick: (options) => options[1] },
+			{ select: /Worker thinking/u, pick: () => undefined },
+			{ select: /Worker · model & thinking/u, pick: () => "Back" },
+			{ select: /Subagents/u, pick(options) {
+				assert.match(options[1]!, /^Worker\s+test\/reasoning · low$/u);
+				assert.match(options[2]!, /^Verifier \(Swarm\)\s+Follow main \(test\/reasoning\) · medium$/u);
+				return startsWith("Reset all")(options);
+			} },
+			{ select: /Reset Researcher, Worker .* and Verifier/u, pick: (options) => options[0] },
+			{ select: /Subagents/u, pick(options) {
+				assert.match(options[0]!, /^Researcher\s+Follow main \(test\/reasoning\) · medium$/u);
+				assert.match(options[1]!, /^Worker\s+Follow main \(test\/reasoning\) · medium$/u);
+				assert.match(options[2]!, /^Verifier \(Swarm\)\s+Follow worker \(test\/reasoning\) · strongest/u);
 				return undefined;
 			} },
 		]);
@@ -152,14 +209,19 @@ describe("setup menu", () => {
 	it("shows clamped thinking and unavailable models without discarding saved preferences", async (t) => {
 		const path = await scenario(t, baseConfig({ researcher: { model: "test/plain", thinking: "high" }, worker: { model: "test/gone", thinking: "low" } }), [
 			{ select: /Subagents/u, pick(options) {
-				assert.match(options[1]!, /Researcher thinking\s+off \(high saved\)$/u);
-				assert.match(options[2]!, /Worker model\s+test\/gone  \[unavailable\]$/u);
-				return options[2];
+				assert.match(options[0]!, /^Researcher\s+test\/plain · off \(high saved\)$/u);
+				assert.match(options[1]!, /^Worker\s+test\/gone  \[unavailable\] · low$/u);
+				return options[1];
+			} },
+			{ select: /Worker · model & thinking/u, pick(options) {
+				assert.match(options[0]!, /^Model\s+test\/gone  \[unavailable\]$/u);
+				return options[0];
 			} },
 			{ picker: /Worker model/u, act(c, screen) {
 				assert.match(screen, /Saved model test\/gone is unavailable/u);
 				press(c, KEY.escape);
 			} },
+			{ select: /Worker · model & thinking/u, pick: () => "Back" },
 			{ select: /Subagents/u, pick: () => "Done" },
 		], [model("plain", false)]);
 		assert.deepEqual(saved(path), baseConfig({ researcher: { model: "test/plain", thinking: "high" }, worker: { model: "test/gone", thinking: "low" } }));

@@ -8,16 +8,22 @@ import {
 	appendBoardPost,
 	BOARD_FILE_NAME,
 	DEFAULT_READ_MAX_BYTES,
+	findInvalidMentionWarnings,
 	formatBoardPage,
 	matchesMemberTarget,
+	normalizeChannelName,
+	normalizeMemberName,
 	parseMentions,
+	primaryChannelFor,
 	readBoard,
 	readMembersState,
 	readPlanState,
+	readSpawnRequests,
 	validateChannelName,
 	validateMemberName,
 	writeMembersState,
 	writePlanState,
+	writeSpawnRequest,
 } from "../src/swarm/board.ts";
 
 describe("swarm mention parser and validation", () => {
@@ -51,10 +57,35 @@ describe("swarm mention parser and validation", () => {
 		assert.match(validateChannelName("Bad_Chan") ?? "", /Invalid channel name/u);
 	});
 
-	it("recognizes @mentions wrapped in Markdown emphasis such as **@verifier**", () => {
-		const parsed = parseMentions("Done. **@verifier** please check, and *@builder* too.");
-		assert.deepEqual(parsed.mentions, ["verifier", "builder"]);
+	it("recognizes @mentions wrapped in Markdown emphasis such as **@verifier** and adjacent to CJK punctuation", () => {
+		const parsed = parseMentions("Done. **@verifier** please check, and *@builder* too. 请@parser复核，再叫@audit-1。");
+		assert.deepEqual(parsed.mentions, ["verifier", "builder", "parser", "audit-1"]);
 		assert.equal(parsed.all, false);
+		assert.equal(normalizeMemberName(" @Builder "), "builder");
+		assert.equal(normalizeChannelName(" #Backend "), "backend");
+		assert.equal(primaryChannelFor(["main", "old", "api"], { main: {}, old: { archived: true }, api: {} }), "api");
+		assert.equal(primaryChannelFor(["main", "old"], { main: {}, old: { archived: true } }), "main");
+	});
+
+	it("flags unknown, retired, and archived mentions cleanly", () => {
+		const warnings = findInvalidMentionWarnings(
+			{ mentions: ["ghost", "old-worker", "builder"], channelMentions: ["archived-ch", "missing-ch"] },
+			{
+				channels: {
+					main: {},
+					"archived-ch": { archived: true },
+				},
+				members: [
+					{ name: "builder", state: "waiting" },
+					{ name: "old-worker", state: "retired" },
+				],
+			},
+		);
+		assert.equal(warnings.length, 4);
+		assert.ok(warnings.some((w) => /unknown member @ghost/u.test(w)));
+		assert.ok(warnings.some((w) => /@old-worker.*retired/u.test(w)));
+		assert.ok(warnings.some((w) => /@#archived-ch.*archived/u.test(w)));
+		assert.ok(warnings.some((w) => /unknown channel @#missing-ch/u.test(w)));
 	});
 });
 
@@ -196,5 +227,30 @@ describe("swarm board atomic appends and cursor-safe pagination", () => {
 		};
 		await writePlanState(dir, plan);
 		assert.deepEqual(await readPlanState(dir), plan);
+	});
+
+	it("filters board reads by from/tail and queues helper spawn requests atomically", async (t) => {
+		const dir = await mkdtemp(join(tmpdir(), "pi-swarm-board-filter-"));
+		t.after(() => rm(dir, { recursive: true, force: true }));
+
+		await appendBoardPost(dir, { from: "builder", text: "Post 1" });
+		await appendBoardPost(dir, { from: "verifier", text: "Post 2" });
+		await appendBoardPost(dir, { from: "builder", text: "Post 3" });
+		await appendBoardPost(dir, { from: "builder", text: "Post 4" });
+
+		const byAuthor = await readBoard(dir, { from: "@Builder", tail: 2 });
+		assert.deepEqual(byAuthor.posts.map((p) => p.seq), [3, 4]);
+		assert.equal(byAuthor.head, 4);
+
+		const req = await writeSpawnRequest(dir, {
+			from: "builder",
+			name: "helper-check",
+			role: "researcher",
+			brief: "Check edge cases",
+		});
+		const loaded = await readSpawnRequests(dir);
+		assert.equal(loaded.length, 1);
+		assert.equal(loaded[0]?.request.id, req.id);
+		assert.equal(loaded[0]?.request.name, "helper-check");
 	});
 });

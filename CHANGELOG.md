@@ -1,5 +1,15 @@
 # Changelog
 
+## 7.0.24
+
+- Enforce Swarm coordinator discipline: while Swarm is active, main blocks non-Swarm workspace, shell, `codemode`, and MCP tools dynamically (allowing only `swarm`, `swarm_post`, `swarm_board`, and reading retained artifacts under the subagents temp root). Standing `@verifier` now registers before workers launch, and `swarm({ action: "end" })` guards against ending with unverified worker work unless `force: true` is passed.
+- Fix Swarm teardown leaving UI artifacts behind: ending Swarm clears all Swarm runs (including failed runs) from the monitor widget immediately, auto-closes an open `/swarm board` overlay, and `agent_settled` auto-ends a `[done]` Swarm once no members remain live.
+- Default Swarm `verifier` to **Worker's model at its strongest supported thinking level** (`clampThinkingLevel(model, "max")`), failing closed when unavailable. Redesigned `/subagents-setup` into a 3-role menu (`Researcher`, `Worker`, `Verifier (Swarm)`) with optional `"verifier"` settings in `pi-subagents.json`.
+- Make the shared board genuinely work for multi-agent critique and continuation: auto-publish completed member output to the board if a member forgot `swarm_post`, defer worktree worker outbound wakeups until Git integration succeeds (dropping them and alerting coordinator on integration failure), protect Swarm flat sessions from `/subagents-cleanup`, add `from`/`tail` board filters, CJK-safe `@mention` parsing, invalid-mention warnings, channel cycling (`c`) in the Board tab, and `swarm` tool upgrades (`models`, `status(name)`, `model(resume: true)`, `end(summary, force)`).
+- Add bounded child orchestration (`swarm_spawn`): top-level Swarm workers can request depth-1 `researcher` or `worker` helpers inside the same Swarm (helpers cannot spawn further helpers).
+- Remove hardcoded shell and `codemode` tool assumptions across agents, lease guard, monitor activity formatting, and prompts so everything adapts dynamically to any shell and `codemode` `"on"` / `"only"` modes.
+- Consolidate and simplify the codebase across all 50 source modules (cutting ~51.9% of source lines from 17,500 to 8,418 while keeping every test, public contract, and fail-closed safety invariant intact).
+
 ## 7.0.23
 
 - Escalate to Swarm automatically: a `subagent` call that would leave three or more runs live starts Swarm mode and adds the tasks as named members, and the standing verifier joins with the first one. Pass `swarm: false` on that call to keep plain runs; headless sessions never escalate. Before, the only nudge was one hint line in a launch receipt, so a fan-out of five runs could run without Swarm.

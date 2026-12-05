@@ -20,8 +20,9 @@ import {
 import { isIdleSince } from "../src/lifecycle/durable.ts";
 import { createRuntime } from "../src/lifecycle/runtime.ts";
 import type { StartBackgroundOptions } from "../src/lifecycle/thread-shared.ts";
+import { monitor } from "../src/presentation/monitor.ts";
 import { formatSubagentWidgetLines } from "../src/presentation/widget.ts";
-import { appendBoardPost } from "../src/swarm/board.ts";
+import { appendBoardPost, readBoard, writeSpawnRequest } from "../src/swarm/board.ts";
 import { createSwarmController } from "../src/swarm/controller.ts";
 import { buildSwarmCoordinatorSection, installSwarmSections, SWARM_SECTION } from "../src/swarm/prompt.ts";
 import { registerSwarmTools } from "../src/swarm/tools.ts";
@@ -52,7 +53,7 @@ interface LaunchedRun {
 	options: StartBackgroundOptions;
 }
 
-async function createHarness(t: { after(fn: () => Promise<void> | void): void }) {
+async function createHarness(t: { after(fn: () => Promise<void> | void): void }, opts?: { useMonitor?: boolean }) {
 	const root = await mkdtemp(join(tmpdir(), "pi-swarm-ctrl-test-"));
 	const configPath = join(root, "pi-subagents.json");
 	await writeFile(configPath, JSON.stringify(DEFAULT_CONFIG), "utf8");
@@ -97,7 +98,9 @@ async function createHarness(t: { after(fn: () => Promise<void> | void): void })
 			isolation?: "shared" | "worktree",
 			options: StartBackgroundOptions = {},
 		): Promise<SingleResult> => {
-			const runId = nextRunId++;
+			const runId = opts?.useMonitor
+				? monitor.addRun(agentName, task, options.modelOverride ?? "fixture/main", options.thinkingOverride ?? "medium", isolation, { label: options.label, cwd })
+				: nextRunId++;
 			launched.push({ runId, agentName, task, cwd, isolation, options });
 			return {
 				agent: agentName,
@@ -302,8 +305,9 @@ describe("swarm controller lifecycle and tool swapping", () => {
 		assert.equal(added.members.length, 1);
 		assert.equal(h.launched.length, 1);
 		assert.equal(h.launched[0]!.options.label, "@parser");
-		assert.deepEqual(h.launched[0]!.options.extraToolNames, ["swarm_post", "swarm_board"]);
+		assert.deepEqual(h.launched[0]!.options.extraToolNames, ["swarm_post", "swarm_board", "swarm_spawn"]);
 		assert.equal(h.launched[0]!.options.env?.PI_SWARM_MEMBER, "parser");
+		assert.equal(h.launched[0]!.options.env?.PI_SWARM_ALLOW_HELPERS, "1");
 		assert.match(h.launched[0]!.options.systemPromptSuffix ?? "", /<swarm_worker>/u);
 
 		const sharded = await h.controller.addMember({
@@ -314,6 +318,8 @@ describe("swarm controller lifecycle and tool swapping", () => {
 		}, h.ctx);
 		assert.deepEqual(sharded.members.map((m) => m.name), ["audit-1", "audit-2"]);
 		assert.equal(h.launched.length, 3);
+		assert.deepEqual(h.launched[1]!.options.extraToolNames, ["swarm_post", "swarm_board"]);
+		assert.equal(h.launched[1]!.options.env?.PI_SWARM_ALLOW_HELPERS, undefined);
 
 		await assert.rejects(
 			h.controller.addMember({ name: "parser", brief: "duplicate" }, h.ctx),
@@ -488,27 +494,231 @@ describe("swarm controller lifecycle and tool swapping", () => {
 		assert.equal(existsSync(activeSwarmDir), false);
 		assert.equal(existsSync(getSubagentsRoot(h.configPath)), false, "empty subagents temp root prunes cleanly on shutdown");
 	});
-});
-it("keeps a mandatory verifier: auto-adds a standing one, lets an explicit verifier replace it, and protects the last one", async (t) => {
-	const h = await createHarness(t);
-	await h.controller.start(h.ctx, { title: "Verifier rules" });
-	const added = await h.controller.addMember({ name: "builder", brief: "Build feature" }, h.ctx);
-	assert.equal(added.autoVerifier?.name, "verifier");
-	assert.equal(added.autoVerifier?.role, "verifier");
-	assert.equal(added.autoVerifier?.state, "waiting");
-	assert.equal(h.launched.length, 1, "the standing verifier starts no run until it is mentioned");
 
-	const explicit = await h.controller.addMember({ name: "verifier", role: "verifier", brief: "Review every diff" }, h.ctx);
-	assert.equal(explicit.autoVerifier, undefined);
-	assert.equal(explicit.members.length, 1);
-	assert.equal(h.launched.length, 2);
-	assert.equal(h.launched[1]!.agentName, "researcher", "a verifier runs read-only");
-	assert.match(h.launched[1]!.options.systemPromptSuffix ?? "", /You are the swarm's verifier/u);
-	assert.equal(h.controller.getSnapshot().members.filter((m) => m.name === "verifier").length, 1, "the explicit verifier replaced the standing one");
+	it("keeps a mandatory verifier: auto-adds a standing one, lets an explicit verifier replace it, and protects the last one", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Verifier rules" });
+		const added = await h.controller.addMember({ name: "builder", brief: "Build feature" }, h.ctx);
+		assert.equal(added.autoVerifier?.name, "verifier");
+		assert.equal(added.autoVerifier?.role, "verifier");
+		assert.equal(added.autoVerifier?.state, "waiting");
+		assert.equal(h.launched.length, 1, "the standing verifier starts no run until it is mentioned");
 
-	await assert.rejects(h.controller.retireMember("verifier"), /must keep a verifier/u);
-	const second = await h.controller.addMember({ name: "reviewer", role: "verifier", brief: "Second pair of eyes" }, h.ctx);
-	assert.equal(second.autoVerifier, undefined, "a swarm that already has a verifier gets no extra one");
-	await h.controller.retireMember("verifier");
-	assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "verifier")?.state, "retired");
+		const explicit = await h.controller.addMember({ name: "verifier", role: "verifier", brief: "Review every diff" }, h.ctx);
+		assert.equal(explicit.autoVerifier, undefined);
+		assert.equal(explicit.members.length, 1);
+		assert.equal(h.launched.length, 2);
+		assert.equal(h.launched[1]!.agentName, "researcher", "a verifier runs read-only");
+		assert.match(h.launched[1]!.options.systemPromptSuffix ?? "", /You are the swarm's verifier/u);
+		assert.equal(h.controller.getSnapshot().members.filter((m) => m.name === "verifier").length, 1, "the explicit verifier replaced the standing one");
+
+		await assert.rejects(h.controller.retireMember("verifier"), /must keep a verifier/u);
+		const second = await h.controller.addMember({ name: "reviewer", role: "verifier", brief: "Second pair of eyes" }, h.ctx);
+		assert.equal(second.autoVerifier, undefined, "a swarm that already has a verifier gets no extra one");
+		await h.controller.retireMember("verifier");
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "verifier")?.state, "retired");
+	});
+
+	it("defaults verifier to Worker's model at strongest thinking and fails closed when unavailable", async (t) => {
+		const h = await createHarness(t);
+		await writeFile(h.configPath, JSON.stringify({
+			...DEFAULT_CONFIG,
+			researcher: { model: "fixture/fast", thinking: "low" },
+			worker: { model: "fixture/main", thinking: "low" },
+		}), "utf8");
+		await h.controller.start(h.ctx, { title: "Verifier strength" });
+		await h.controller.addMember({ name: "builder", brief: "Implement change" }, h.ctx);
+		const standing = h.controller.getSnapshot().members.find((m) => m.name === "verifier")!;
+		assert.equal(standing.model, "fixture/main", "verifier follows worker model, not researcher model");
+		assert.equal(standing.thinking, "high", "verifier defaults to model's strongest thinking level");
+
+		// Wake standing verifier and check actual launch overrides.
+		await h.controller.postAsCoordinator("@verifier audit the implementation", "main", h.ctx);
+		await new Promise((r) => setTimeout(r, 25));
+		const vLaunch = h.launched.find((l) => l.options.label === "@verifier")!;
+		assert.equal(vLaunch.agentName, "researcher");
+		assert.equal(vLaunch.options.modelOverride, "fixture/main");
+		assert.equal(vLaunch.options.thinkingOverride, "high");
+
+		// Fail-closed if worker model becomes unavailable.
+		await writeFile(h.configPath, JSON.stringify({
+			...DEFAULT_CONFIG,
+			worker: { model: "fixture/missing", thinking: "medium" },
+		}), "utf8");
+		await assert.rejects(
+			h.controller.addMember({ name: "auditor", role: "verifier", brief: "Verify" }, h.ctx),
+			/unavailable/u,
+		);
+	});
+
+	it("clears all swarm runs (including failed runs) from monitor on end() so widget disappears", async (t) => {
+		monitor.clear();
+		const h = await createHarness(t, { useMonitor: true });
+		t.after(() => monitor.clear());
+		await h.controller.start(h.ctx, { title: "Widget cleanup" });
+		await h.controller.addMember({ name: "builder", brief: "Build" }, h.ctx);
+		const runId = h.launched[0]!.runId;
+		monitor.setStatus(runId, "failed");
+		assert.equal(monitor.getRuns().length, 1);
+
+		const summary = await h.controller.end("All done");
+		assert.deepEqual(summary.retainedIntegration, []);
+		assert.equal(h.controller.isActive(), false);
+		assert.equal(monitor.getRuns().length, 0, "failed swarm runs are removed from monitor so widget disappears");
+	});
+
+	it("defers worktree outbound wakeups until settlement and drops them on integration failure", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Worktree deferral" });
+		await h.controller.addMember({ name: "builder", brief: "Edit files", isolation: "worktree" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+		const launchesBefore = h.launched.length;
+
+		// Builder posts @verifier while still working in its worktree -> must NOT wake verifier yet.
+		await appendBoardPost(swarmDir, { from: "builder", text: "@verifier please check my patch" });
+		await h.controller.readAsCoordinator();
+		await new Promise((r) => setTimeout(r, 25));
+		assert.equal(h.launched.length, launchesBefore, "verifier must not wake before worktree settlement");
+
+		// If worktree integration fails (retained), deferred wake is dropped and coordinator is alerted.
+		h.launched[0]!.options.onSettled?.({
+			...settledFail(h.launched[0]!, "conflict"),
+			integrationStatus: "retained",
+			integrationWorktreePath: "/tmp/wt",
+			integrationPatchPath: "/tmp/wt.patch",
+		});
+		await new Promise((r) => setTimeout(r, 25));
+		assert.equal(h.launched.length, launchesBefore, "failed worktree integration drops deferred verifier wake");
+		assert.ok(h.sentMessages.some((m) => m.customType === "swarm-stall" && /Worktree integration failed/u.test(m.content)));
+
+		// Retry succeeds cleanly -> deferred wake fires on clean settlement.
+		await h.controller.postAsCoordinator("@builder retry clean", "main", h.ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		const retryLaunch = h.launched.at(-1)!;
+		const beforeSecondSettle = h.launched.length;
+		await appendBoardPost(swarmDir, { from: "builder", text: "@verifier clean patch ready" });
+		await h.controller.readAsCoordinator();
+		assert.equal(h.launched.length, beforeSecondSettle, "still deferred while running");
+		retryLaunch.options.onSettled?.({ ...settledOk(retryLaunch), integrationStatus: "integrated", integrationApplied: true });
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(h.launched.at(-1)?.options.label, "@verifier", "verifier wakes once worktree applies cleanly");
+	});
+
+	it("auto-publishes completed member assistant output to the shared board and wakes reviewer/coordinator", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Auto-publish board" });
+		await h.controller.addMember({ name: "builder", brief: "Build parser" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+
+		// Builder finishes cleanly with real assistant text without calling swarm_post.
+		const launch = h.launched[0]!;
+		launch.options.onSettled?.({
+			...settledOk(launch),
+			messages: [{
+				role: "assistant",
+				content: [{ type: "text", text: "Updated src/parser.ts and fixed edge case in tokenize()." }],
+			} as any],
+		});
+		await new Promise((r) => setTimeout(r, 35));
+
+		const board = await readBoard(swarmDir, { since: 0 });
+		const autoPost = board.posts.find((p) => p.from === "builder");
+		assert.ok(autoPost, "member result must land on the shared board even if member forgot swarm_post");
+		assert.match(autoPost!.text, /Updated src\/parser\.ts/u);
+		assert.ok(autoPost!.mentions.includes("verifier"), "worker auto-post tags @verifier for review");
+		assert.ok(h.launched.some((l) => l.options.label === "@verifier"), "auto-post wakes @verifier automatically");
+		assert.equal(h.sentMessages.some((m) => m.customType === "swarm-stall" && /finished without posting/u.test(m.content)), false);
+	});
+
+	it("processes depth-1 worker swarm_spawn requests as depth-capped helpers without recursive spawning", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Helper orchestration" });
+		await h.controller.addMember({ name: "builder", brief: "Implement feature" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+
+		await writeSpawnRequest(swarmDir, {
+			from: "builder",
+			name: "edge-audit",
+			role: "researcher",
+			brief: "Check null handling in src/parser.ts",
+		});
+		// Deferred while worktree requester is still working so helper never inspects unintegrated edits.
+		await h.controller.readAsCoordinator();
+		await new Promise((r) => setTimeout(r, 25));
+		assert.equal(h.launched.find((l) => l.options.label === "@edge-audit"), undefined, "deferred until worktree worker settles");
+
+		// Once builder settles cleanly, controller spawns the depth-capped helper.
+		await appendBoardPost(swarmDir, { from: "builder", text: "Edits ready, waiting on @edge-audit" });
+		h.launched[0]!.options.onSettled?.({ ...settledOk(h.launched[0]!), integrationStatus: "integrated", integrationApplied: true });
+		await new Promise((r) => setTimeout(r, 35));
+
+		const helperLaunch = h.launched.find((l) => l.options.label === "@edge-audit");
+		assert.ok(helperLaunch, "controller spawned the requested helper");
+		assert.equal(helperLaunch!.agentName, "researcher");
+		assert.equal(helperLaunch!.options.env?.PI_SWARM_ALLOW_HELPERS, undefined, "helpers cannot spawn further helpers");
+		assert.deepEqual(helperLaunch!.options.extraToolNames, ["swarm_post", "swarm_board"]);
+
+		const snap = h.controller.getSnapshot();
+		const helperView = snap.members.find((m) => m.name === "edge-audit");
+		assert.equal(helperView?.isHelper, true);
+		assert.equal(helperView?.requestedBy, "builder");
+	});
+
+	it("supports models, status(name), model(resume), verifier end-guard with force override, and swarmSessions cleanup protection", async (t) => {
+		const h = await createHarness(t);
+		const swarmTool = h.registeredTools.get("swarm");
+
+		// models action works even before Swarm starts.
+		const modelsRes = await swarmTool.execute("m0", { action: "models" }, undefined, undefined, h.ctx);
+		assert.notEqual(modelsRes.isError, true);
+		assert.match(modelsRes.content[0].text, /fixture\/main/u);
+		assert.match(modelsRes.content[0].text, /fixture\/fast/u);
+
+		await h.controller.start(h.ctx, { title: "Guard & resume" });
+		await h.controller.addMember({ name: "builder", brief: "Build" }, h.ctx);
+
+		// Register a retained flat session file and ensure runStorageCleanup protects it while Swarm is active.
+		const sessionsRoot = join(getProjectRoot(h.configPath, h.root), "sessions");
+		await mkdir(sessionsRoot, { recursive: true });
+		const sid = "sess-swarm-protected";
+		const sessionFile = join(sessionsRoot, "2026-01-01T00-00-00Z_" + sid + ".jsonl");
+		await writeFile(sessionFile, JSON.stringify({ type: "session", id: sid, cwd: h.root }) + "\n", "utf8");
+		h.launched[0]!.options.onSettled?.({ ...settledFail(h.launched[0]!, "temporary error"), sessionId: sid, sessionDir: sessionsRoot });
+		await new Promise((r) => setTimeout(r, 25));
+
+		await runStorageCleanup(h.configPath, { runtime: h.runtime });
+		assert.equal(existsSync(sessionFile), true, "active swarm member session survives cleanup");
+
+		// Detailed per-member status inspection.
+		const detailRes = await swarmTool.execute("s1", { action: "status", name: "builder" }, undefined, undefined, h.ctx);
+		assert.notEqual(detailRes.isError, true);
+		assert.match(detailRes.content[0].text, /@builder \[worker\] · failed/u);
+		assert.match(detailRes.content[0].text, /temporary error/u);
+
+		// Switch model with resume: true immediately re-launches the failed member keeping its session.
+		const resumeRes = await swarmTool.execute("m1", { action: "model", name: "builder", model: "fixture/fast", resume: true }, undefined, undefined, h.ctx);
+		assert.notEqual(resumeRes.isError, true);
+		assert.match(resumeRes.content[0].text, /woke @builder to resume/u);
+		await new Promise((r) => setTimeout(r, 25));
+		const resumedLaunch = h.launched.at(-1)!;
+		assert.equal(resumedLaunch.options.label, "@builder");
+		assert.equal(resumedLaunch.options.modelOverride, "fixture/fast");
+		assert.equal(resumedLaunch.options.resumeSession?.sessionId, sid);
+
+		// Builder completes cleanly (with a post), so worker output exists without verifier review yet.
+		await appendBoardPost(h.controller.getSwarmDir()!, { from: "builder", text: "Done coding" });
+		resumedLaunch.options.onSettled?.(settledOk(resumedLaunch, { sessionId: sid, sessionDir: sessionsRoot }));
+		await new Promise((r) => setTimeout(r, 25));
+
+		// End-guard blocks unverified worker work unless force: true or verifier signs off.
+		const blockedEnd = await swarmTool.execute("e1", { action: "end", summary: "Ship it" }, undefined, undefined, h.ctx);
+		assert.equal(blockedEnd.isError, true);
+		assert.match(blockedEnd.content[0].text, /have not been reviewed by @verifier/u);
+
+		// force: true overrides end-guard and ends cleanly with summary.
+		const forcedEnd = await swarmTool.execute("e2", { action: "end", summary: "Emergency stop", force: true }, undefined, undefined, h.ctx);
+		assert.notEqual(forcedEnd.isError, true);
+		assert.equal(h.controller.isActive(), false);
+		assert.match(forcedEnd.content[0].text, /Emergency stop/u);
+	});
 });

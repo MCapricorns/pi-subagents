@@ -1,1488 +1,939 @@
-/**
- * Swarm mode controller: owns the ephemeral temp directory, occupancy lock,
- * live fs.watch board reconciliation, @mention / @#channel / @all wakeups,
- * member lifecycle (add, shard, fork, model switch, retire), active tool
- * swapping, and deterministic zero-token stall detection.
- */
+/** Swarm mode controller: ephemeral storage, occupancy lock, fs.watch board sync, wakeups, member lifecycle, tool swap, and stall detection. */
 
 import { watch, type FSWatcher } from "node:fs";
 import { copyFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { errorMessage, loadConfig, type ThinkingLevel } from "../configuration/config.ts";
-import { availableModelsInScope, findModelByRef, unavailableModelHint } from "../configuration/models.ts";
+import { errorMessage, loadConfig, type SubagentsConfig, type ThinkingLevel } from "../configuration/config.ts";
+import { availableModelsInScope, currentModelRef, findModelByRef, resolveVerifierModel, strongestThinkingLevel, supportedThinkingLevels, unavailableModelHint } from "../configuration/models.ts";
 import { loadBuiltinAgents } from "../delegation/agents.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
-import {
-	ensureSafeSubagentsRoot,
-	findSessionFile,
-	getProjectRoot,
-	getResultError,
-	getSubagentsRoot,
-	isFailedResult,
-	removeSessionArtifact,
-	type SingleResult,
-} from "../execution/spawn.ts";
-import {
-	acquireDirectoryOccupancyLock,
-	createOwnedTempDir,
-	probeTrustedStorageRoot,
-	SESSION_DIR_PREFIX,
-	SWARM_DIR_PREFIX,
-	type DirectoryOccupancyLock,
-} from "../isolation/temp-hygiene.ts";
+import { ensureSafeSubagentsRoot, findSessionFile, getProjectRoot, getResultError, getSubagentsRoot, isFailedResult, removeSessionArtifact, resolveSessionArtifactPath, type SingleResult } from "../execution/spawn.ts";
+import { acquireDirectoryOccupancyLock, createOwnedTempDir, probeTrustedStorageRoot, SESSION_DIR_PREFIX, SWARM_DIR_PREFIX, type DirectoryOccupancyLock } from "../isolation/temp-hygiene.ts";
 import { isPathInside } from "../isolation/worktree.ts";
 import type { DispatchCore } from "../lifecycle/dispatch-core.ts";
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
 import { stopThreads } from "../lifecycle/stop.ts";
-import { formatTaskSummary, monitor } from "../presentation/monitor.ts";
+import { formatDuration, formatTaskSummary, formatWorktreeStatus, monitor } from "../presentation/monitor.ts";
 import {
-	appendBoardPost,
-	BOARD_FILE_NAME,
-	DEFAULT_CHANNEL,
-	formatBoardPage,
-	formatBoardPost,
-	matchesMemberTarget,
-	readAllBoardPostsSince,
-	readBoard,
-	SWARM_ALL_TOOL_NAMES,
-	SWARM_CHILD_TOOL_NAMES,
-	validateChannelName,
-	validateMemberName,
-	writeMembersState,
-	writePlanState,
-	type BoardPost,
-	type ReadBoardOptions,
-	type ReadBoardResult,
-	type SwarmChannelRecord,
-	type SwarmMemberRecord,
-	type SwarmMemberRole,
-	type SwarmMembersState,
-	type SwarmMemberStatus,
-	type SwarmPlanState,
-	type SwarmPlanThread,
+	appendBoardPost, BOARD_FILE_NAME, countSwarmMemberStates, DEFAULT_CHANNEL, findInvalidMentionWarnings,
+	formatBoardPage, formatBoardPost, matchesMemberTarget, normalizeChannelName, normalizeMemberName,
+	primaryChannelFor, readAllBoardPostsSince, readBoard, readSpawnRequests, SWARM_ALL_TOOL_NAMES,
+	SWARM_CHILD_TOOL_NAMES, SWARM_HELPER_TOOL_NAME, validateChannelName, validateMemberName, writeMembersState,
+	writePlanState, type BoardPost, type ReadBoardOptions, type ReadBoardResult, type SwarmChannelRecord,
+	type SwarmMemberRecord, type SwarmMemberRole, type SwarmMembersState, type SwarmMemberStatus,
+	type SwarmPlanState, type SwarmPlanThread,
 } from "./board.ts";
 import { buildSwarmWorkerPrompt } from "./prompt.ts";
 
 const SWARM_MEMBER_EXTENSION_PATH = fileURLToPath(new URL("./member-extension.ts", import.meta.url));
 const NORMAL_SUBAGENT_TOOLS = new Set(["subagent", "subagent_status", "subagent_message"]);
 const WATCH_DEBOUNCE_MS = 60;
+const STANDING_VERIFIER_BRIEF = "You are the swarm's nitpicking verifier. Stay read-only: never edit files or run mutating commands.\nReview each author's delivered work against its brief: hunt for defects, unverified claims, missing checks, and edge cases.\nCite evidence (paths, #seq posts, command output) and tag the author with the exact fix required; approve only when the evidence holds.";
 
-/** Brief of the standing verifier that keeps every swarm honest. */
-const STANDING_VERIFIER_BRIEF = [
-	"You are the swarm's nitpicking verifier. Stay read-only: never edit files or run mutating commands.",
-	"Review each author's delivered work against its brief: hunt for defects, unverified claims, missing checks, and edge cases.",
-	"Cite evidence (paths, #seq posts, command output) and tag the author with the exact fix required; approve only when the evidence holds.",
-].join("\n");
-
-/** Shared answer for every tool that needs Swarm mode while it is off. */
 export const SWARM_INACTIVE_HINT = 'Swarm mode is not active. A `subagent` fan-out of 3+ runs starts it automatically; call swarm({ action: "start", title, goal }) to set up the board first, or ask the user to run /swarm <goal>.';
 
 interface SwarmMemberInternal extends SwarmMemberRecord {
-	/** Explicitly configured per-member model override (undefined = follow role config). */
-	modelOverride?: string;
-	/** Effective model reported by the latest attempt or override. */
-	effectiveModel?: string;
-	/** Explicitly requested isolation (false = automatic worktree with shared fallback). */
-	explicitIsolation: boolean;
-	sessionId?: string;
-	sessionDir?: string;
-	pendingWake: boolean;
-	lastMentionedSeq: number;
-	activeRunId?: number;
-	failureAlertedRunId?: number;
-	/** Never-run standing verifier auto-added to keep the mandatory reviewer. */
-	autoVerifier?: boolean;
+	modelOverride?: string; effectiveModel?: string; explicitIsolation: boolean;
+	sessionId?: string; sessionDir?: string; trackedSessionPath?: string;
+	pendingWake: boolean; lastMentionedSeq: number; lastWakePostSeq: number;
+	silentCheckSuppressed?: boolean; deferredWakePosts: BoardPost[];
+	activeRunId?: number; failureAlertedRunId?: number; autoVerifier?: boolean; isHelper?: boolean; requestedBy?: string;
 }
-
-interface SwarmMemberView {
-	name: string;
-	role: SwarmMemberRole;
-	state: SwarmMemberStatus;
-	cwd: string;
-	isolation: "shared" | "worktree";
-	channels: string[];
-	model?: string;
-	thinking?: ThinkingLevel;
-	brief: string;
-	lastReadSeq: number;
-	lastPostSeq: number;
-	unread: number;
-	runId?: number;
-	activity?: string;
-	lastError?: string;
+interface SwarmMemberView extends Omit<SwarmMemberRecord, "createdAt"> {
+	unread: number; activity?: string; deferredPosts?: number; isHelper?: boolean; requestedBy?: string;
 }
-
+interface SwarmEndSummary { stoppedMembers: string[]; retainedIntegration: string[]; pendingIntegration: string[]; recoveryPaths: string[] }
+export interface SwarmCoordinatorGuardInfo { active: boolean; verifiers: string[]; workers: string[]; members: string[] }
 export interface SwarmSnapshot {
-	active: boolean;
-	swarmDir?: string;
-	title: string;
-	goal?: string;
-	done: boolean;
-	head: number;
-	coordinatorLastReadSeq: number;
-	unreadByCoordinator: number;
-	channels: Record<string, SwarmChannelRecord>;
-	members: SwarmMemberView[];
-	plan?: SwarmPlanState;
+	active: boolean; swarmDir?: string; title: string; goal?: string; done: boolean; head: number;
+	coordinatorLastReadSeq: number; unreadByCoordinator: number;
+	channels: Record<string, SwarmChannelRecord>; members: SwarmMemberView[]; plan?: SwarmPlanState;
 }
-
-interface SwarmTitlePlanInput {
-	title?: string;
-	goal?: string;
-	threads?: SwarmPlanThread[];
-}
-
+interface SwarmTitlePlanInput { title?: string; goal?: string; threads?: SwarmPlanThread[] }
 interface SwarmAddMemberInput {
-	name: string;
-	role?: SwarmMemberRole;
-	brief: string;
-	tasks?: string[];
-	cwd?: string;
-	isolation?: "shared" | "worktree";
-	channels?: string[];
-	fork?: string;
-	model?: string;
-	thinking?: ThinkingLevel;
+	name: string; role?: SwarmMemberRole; brief: string; tasks?: string[]; cwd?: string; isolation?: "shared" | "worktree";
+	channels?: string[]; fork?: string; model?: string; thinking?: ThinkingLevel; isHelper?: boolean; requestedBy?: string;
 }
-
-interface SwarmModelSwitchInput {
-	name: string;
-	model?: string;
-	thinking?: ThinkingLevel;
-}
-
-interface SwarmChannelOpInput {
-	op: "create" | "subscribe" | "unsubscribe" | "list" | "archive";
-	channel?: string;
-	topic?: string;
-	name?: string;
-}
+interface SwarmModelSwitchInput { name: string; model?: string; thinking?: ThinkingLevel; resume?: boolean }
+interface SwarmChannelOpInput { op: "create" | "subscribe" | "unsubscribe" | "list" | "archive"; channel?: string; topic?: string; name?: string }
 
 export interface SwarmController {
 	isActive(): boolean;
 	getSwarmDir(): string | undefined;
 	getSnapshot(): SwarmSnapshot;
+	getCoordinatorGuardInfo(): SwarmCoordinatorGuardInfo;
+	getUnverifiedWorkerReason(): string | undefined;
 	subscribe(listener: () => void): () => void;
 	setContext(ctx: ExtensionContext): void;
-	start(ctx: ExtensionContext, options?: { title?: string; goal?: string; threads?: SwarmPlanThread[] }): Promise<SwarmSnapshot>;
-	end(reason?: string): Promise<void>;
+	start(ctx: ExtensionContext, options?: SwarmTitlePlanInput): Promise<SwarmSnapshot>;
+	end(reason?: string): Promise<SwarmEndSummary>;
 	setTitleAndPlan(input: SwarmTitlePlanInput): Promise<SwarmSnapshot>;
 	addMember(input: SwarmAddMemberInput, ctx: ExtensionContext): Promise<{ members: SwarmMemberView[]; posts: BoardPost[]; failures: string[]; autoVerifier?: SwarmMemberView }>;
 	switchMemberModel(input: SwarmModelSwitchInput, ctx: ExtensionContext): Promise<SwarmMemberView>;
 	retireMember(name: string): Promise<SwarmMemberView>;
 	channelOp(input: SwarmChannelOpInput): Promise<string>;
-	postAsCoordinator(text: string, channel?: string, ctx?: ExtensionContext): Promise<{
-		post: BoardPost;
-		wokeMembers: string[];
-		queuedMembers: string[];
-		markedDone: boolean;
-	}>;
-	readAsCoordinator(opts?: Pick<ReadBoardOptions, "since" | "seqs" | "channel" | "limit">): Promise<ReadBoardResult>;
-	status(): Promise<{ snapshot: SwarmSnapshot; text: string }>;
+	listModels(ctx: ExtensionContext, options?: { all?: boolean }): string;
+	postAsCoordinator(text: string, channel?: string, ctx?: ExtensionContext, options?: { noWake?: boolean }): Promise<{ post: BoardPost; wokeMembers: string[]; queuedMembers: string[]; markedDone: boolean; warnings: string[] }>;
+	readAsCoordinator(opts?: Pick<ReadBoardOptions, "since" | "seqs" | "channel" | "from" | "limit" | "tail">): Promise<ReadBoardResult>;
+	status(name?: string): Promise<{ snapshot: SwarmSnapshot; text: string }>;
 	formatCompactStatus(): string;
 	reconcileBoard(): Promise<void>;
 }
 
-function deriveTitle(goal: string): string {
-	const cleaned = goal.replace(/\s+/gu, " ").trim();
-	if (!cleaned) return "Swarm";
-	return formatTaskSummary(cleaned, 48, false);
+const isActiveState = (state: SwarmMemberStatus): boolean => state === "working" || state === "queued";
+const isRetired = (m: SwarmMemberInternal): boolean => m.state === "retired";
+const isIdleStandingVerifier = (m?: SwarmMemberInternal): boolean => m?.autoVerifier === true && m.state === "waiting" && !m.sessionId && m.runId === undefined;
+const deriveTitle = (goal: string): string => formatTaskSummary(goal.replace(/\s+/gu, " ").trim(), 48, false) || "Swarm";
+const normalizePlanThread = (t: SwarmPlanThread): SwarmPlanThread => ({ id: t.id.trim(), title: t.title.trim(), goal: t.goal.trim(), members: [...new Set(t.members.map(normalizeMemberName).filter(Boolean))], ...(t.status ? { status: t.status } : {}) });
+const formatContextWindow = (tokens?: number): string | undefined => !tokens || tokens <= 0 ? undefined : tokens >= 1_000_000 ? `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M` : `${Math.round(tokens / 1_000)}k`;
+const formatCoordinatorWake = (posts: readonly BoardPost[], head: number, extra: readonly string[] = []): string =>
+	[`Swarm board update (${posts.length} message${posts.length === 1 ? "" : "s"}, head #${head}):`, ...posts.map(formatBoardPost), ...extra].join("\n");
+
+function buildWakeupPrompt(o: { member: SwarmMemberInternal; initialPost?: BoardPost; page?: ReadBoardResult; forkedFrom?: string; resuming?: boolean; verifierName?: string }): string {
+	const { member, initialPost, page, forkedFrom, resuming, verifierName } = o;
+	const workerTarget = member.requestedBy ? `@${member.requestedBy}` : verifierName ? `@${verifierName}` : "@verifier";
+	const lead = initialPost
+		? [`You have joined the swarm as @${member.name}${forkedFrom ? ` (forked from @${forkedFrom}'s retained session)` : ""}. Here is your assignment from the board:`, "", formatBoardPost(initialPost)]
+		: page?.posts.length
+			? [`New swarm board messages addressing @${member.name}:`, "", formatBoardPage(page)]
+			: [`You were woken on the swarm board as @${member.name}. Call swarm_board({ since: ${member.lastReadSeq} }) to check for updates.`];
+	const handoff = member.role === "worker"
+		? `Complete your step and post your result or handoff via swarm_post before ending your turn. Prefix final deliverables with [done] and tag ${workerTarget} (tag @coordinator only if [blocked]).`
+		: member.role === "verifier"
+			? "Complete your read-only verification and critique via swarm_post before ending your turn. Tag the author (@<author>) on defects or missing checks; tag @coordinator [done] only when all evidence holds."
+			: `Complete your step and post your result or handoff via swarm_post before ending your turn. Prefix final deliverables with [done] and tag ${member.requestedBy ? `@${member.requestedBy}` : "@coordinator (or the requesting member)"}.`;
+	return [
+		...lead,
+		...(resuming || forkedFrom ? ["", "Workspace files and worktree paths may have changed since your previous turn; re-read files before editing and use relative paths or the current cwd (never reuse an earlier temporary worktree path)."] : []),
+		"", handoff,
+	].join("\n");
 }
 
-function primaryChannelFor(channels: readonly string[]): string {
-	return channels.find((ch) => ch !== DEFAULT_CHANNEL) ?? DEFAULT_CHANNEL;
-}
-
-function formatCoordinatorWake(posts: readonly BoardPost[], head: number): string {
-	const header = "Swarm board update (" + posts.length + " message" + (posts.length === 1 ? "" : "s") + ", head #" + head + "):";
-	const lines = posts.map(formatBoardPost);
-	return [header, ...lines].join("\n");
-}
-
-function buildWakeupPrompt(options: {
-	member: SwarmMemberInternal;
-	initialPost?: BoardPost;
-	page?: ReadBoardResult;
-	forkedFrom?: string;
-}): string {
-	const { member, initialPost, page, forkedFrom } = options;
-	const lines: string[] = [];
-	if (initialPost) {
-		lines.push(
-			forkedFrom
-				? "You have joined the swarm as @" + member.name + " (forked from @" + forkedFrom + "'s retained session). Here is your assignment from the board:"
-				: "You have joined the swarm as @" + member.name + ". Here is your assignment from the board:",
-		);
-		lines.push("", formatBoardPost(initialPost));
-	} else if (page && page.posts.length > 0) {
-		lines.push("New swarm board messages addressing @" + member.name + ":", "", formatBoardPage(page));
-	} else {
-		lines.push("You were woken on the swarm board as @" + member.name + ". Call swarm_board({ since: " + member.lastReadSeq + " }) to check for updates.");
+function extractFinalAssistantText(result: SingleResult): string {
+	for (let i = result.messages.length - 1; i >= 0; i--) {
+		const msg = result.messages[i];
+		if (msg?.role !== "assistant") continue;
+		const texts = msg.content.flatMap((p) => (p.type === "text" && p.text.trim() ? [p.text.trim()] : []));
+		if (texts.length) return texts.join("\n\n");
 	}
-	lines.push(
-		"",
-		"Complete your step and post your result or handoff via swarm_post before ending your turn. Prefix final deliverables with [done] and tag only the next actor(s) (e.g. @verifier or @coordinator).",
-	);
-	return lines.join("\n");
+	return "";
 }
 
-export function createSwarmController(
-	pi: ExtensionAPI,
-	runtime: SubagentRuntime,
-	dispatchCore: Pick<DispatchCore, "setEnvironment" | "startBackground">,
-): SwarmController {
-	let active = false;
-	let swarmDir: string | undefined;
-	let occupancyLock: DirectoryOccupancyLock | undefined;
-	let watcher: FSWatcher | undefined;
-	let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
-	let endingPromise: Promise<void> | undefined;
-
-	let title = "Swarm";
-	let goal: string | undefined;
-	let done = false;
-	let channels: Record<string, SwarmChannelRecord> = {};
-	const members = new Map<string, SwarmMemberInternal>();
-	let plan: SwarmPlanState | undefined;
-
-	let boardHead = 0;
-	let coordinatorLastReadSeq = 0;
-	let processedBoardSeq = 0;
-	let lastCoordinatorWakeSeq = 0;
-	let lastStallAlertKey: string | undefined;
-	let savedActiveTools: string[] | undefined;
-	let lastCtx: ExtensionContext | undefined;
-
-	let reconcileInFlight: Promise<void> | undefined;
-	let reconcilePending = false;
-	let persistInFlight: Promise<void> | undefined;
-	let persistPending = false;
-	/** Bumped on every start/end so in-flight async work can detect a finished generation. */
-	let generation = 0;
-	let endedGeneration = -1;
-	let startInFlight: Promise<SwarmSnapshot> | undefined;
-
-	const listeners = new Set<() => void>();
-
-	const notifyListeners = (): void => {
-		for (const listener of [...listeners]) {
-			try {
-				listener();
-			} catch {
-				/* TUI listener errors must not disrupt controller state */
-			}
-		}
+/** Single-flight coalescer: concurrent callers share one in-flight pass and trigger at most one trailing rerun. */
+function createCoalesced(fn: () => Promise<void>, canRun: () => boolean) {
+	let activeRun: Promise<void> | undefined, pending = false;
+	return {
+		inFlight: () => activeRun,
+		async run(): Promise<void> {
+			if (!canRun()) return;
+			if (activeRun) { pending = true; await activeRun; return; }
+			const p = (async () => { do { pending = false; await fn(); } while (pending && canRun()); })();
+			activeRun = p;
+			try { await p; } finally { if (activeRun === p) activeRun = undefined; }
+		},
 	};
+}
 
-	const toMemberRecord = (member: SwarmMemberInternal): SwarmMemberRecord => ({
-		name: member.name,
-		role: member.role,
-		state: member.state,
-		cwd: member.cwd,
-		isolation: member.isolation,
-		channels: [...member.channels],
-		...(member.effectiveModel ?? member.modelOverride ? { model: member.effectiveModel ?? member.modelOverride } : {}),
-		...(member.thinking ? { thinking: member.thinking } : {}),
-		brief: member.brief,
-		lastReadSeq: member.lastReadSeq,
-		lastPostSeq: member.lastPostSeq,
-		createdAt: member.createdAt,
-		...(member.runId !== undefined ? { runId: member.runId } : {}),
-		...(member.lastError ? { lastError: member.lastError } : {}),
+const freshState = () => ({
+	active: false, swarmDir: undefined as string | undefined, occupancyLock: undefined as DirectoryOccupancyLock | undefined,
+	title: "Swarm", goal: undefined as string | undefined, done: false,
+	channels: {} as Record<string, SwarmChannelRecord>, plan: undefined as SwarmPlanState | undefined,
+	boardHead: 0, coordinatorLastReadSeq: 0, processedBoardSeq: 0, lastCoordinatorWakeSeq: 0,
+	lastStallAlertKey: undefined as string | undefined, savedActiveTools: undefined as string[] | undefined,
+});
+
+export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime, dispatchCore: Pick<DispatchCore, "setEnvironment" | "startBackground">): SwarmController {
+	let s = freshState(), watcher: FSWatcher | undefined, reconcileTimer: ReturnType<typeof setTimeout> | undefined;
+	let endingPromise: Promise<SwarmEndSummary> | undefined, startInFlight: Promise<SwarmSnapshot> | undefined;
+	let lastCtx: ExtensionContext | undefined, boardSyncQueue: Promise<unknown> = Promise.resolve(), generation = 0, endedGeneration = -1;
+	const members = new Map<string, SwarmMemberInternal>(), swarmRunIds = new Set<number>(), swarmProjectCwds = new Set<string>(), listeners = new Set<() => void>();
+
+	const withBoardSync = <T>(fn: () => Promise<T>): Promise<T> => {
+		const next = boardSyncQueue.then(fn, fn);
+		boardSyncQueue = next.then(() => undefined, () => undefined);
+		return next;
+	};
+	const isVerifierMember = (m: SwarmMemberInternal): boolean => m.role === "verifier" || (m.role === "researcher" && m.name === "verifier");
+	const liveMembers = (): SwarmMemberInternal[] => [...members.values()].filter((m) => m.state !== "retired");
+	const activeVerifierNames = (): string[] => liveMembers().filter(isVerifierMember).map((m) => m.name);
+	const trackProjectCwd = (cwd: string): void => { swarmProjectCwds.add(cwd); runtime.swarmProjects.add(cwd); };
+	const closeWatcher = (): void => { if (watcher) { try { watcher.close(); } catch { /* ignore */ } watcher = undefined; } };
+	const cleanupSessionDir = (sessionDir: string, sessionId?: string): void => { try { removeSessionArtifact(sessionDir, sessionId); runtime.sessionDirs.delete(sessionDir); } catch { /* best-effort */ } };
+	const advanceBoardSeq = (seq: number): void => { s.boardHead = Math.max(s.boardHead, seq); s.processedBoardSeq = Math.max(s.processedBoardSeq, seq); };
+	const syncMemberSessionTracking = (member: SwarmMemberInternal): void => {
+		if (member.trackedSessionPath) { runtime.swarmSessions.delete(member.trackedSessionPath); member.trackedSessionPath = undefined; }
+		if (member.state === "retired" || !member.sessionDir) return;
+		member.trackedSessionPath = resolveSessionArtifactPath(member.sessionDir, member.sessionId) ?? member.sessionDir;
+		runtime.swarmSessions.add(member.trackedSessionPath);
+	};
+	const clearTracking = (): void => {
+		for (const c of swarmProjectCwds) runtime.swarmProjects.delete(c);
+		swarmProjectCwds.clear();
+		for (const m of members.values()) m.trackedSessionPath = undefined;
+		runtime.swarmSessions.clear();
+	};
+	const notifyListeners = (): void => { for (const l of [...listeners]) { try { l(); } catch { /* TUI isolation */ } } };
+	const requireActive = (): string => { if (!s.active || !s.swarmDir) throw new Error(SWARM_INACTIVE_HINT); return s.swarmDir; };
+	const parseChannel = (raw: string): string => { const ch = normalizeChannelName(raw), err = validateChannelName(ch); if (err) throw new Error(err); return ch; };
+	const requireMember = (raw: string): SwarmMemberInternal => { const name = normalizeMemberName(raw), m = members.get(name); if (!m) throw new Error(`Unknown swarm member "@${name}".`); return m; };
+	const requireModel = (ctx: ExtensionContext, ref: string, models = availableModelsInScope(ctx)) => {
+		const found = findModelByRef(models, ref);
+		if (!found) throw new Error(`Model "${ref}" is unavailable in this session. ${unavailableModelHint(ref, ctx)}`);
+		return found;
+	};
+	const verifierUnavailableMsg = (ref: string, reason: string | undefined, ctx: ExtensionContext): string =>
+		`Swarm verifier model ${ref} is unavailable in this session${reason === "worker" ? " (verifier follows worker)" : ""}. ${unavailableModelHint(ref, ctx)}`;
+
+	const baseFields = (m: SwarmMemberInternal) => ({
+		name: m.name, role: m.role, state: m.state, cwd: m.cwd, isolation: m.isolation, channels: [...m.channels],
+		brief: m.brief, lastReadSeq: m.lastReadSeq, lastPostSeq: m.lastPostSeq,
+		...(m.thinking ? { thinking: m.thinking } : {}), ...(m.runId !== undefined ? { runId: m.runId } : {}), ...(m.lastError ? { lastError: m.lastError } : {}),
 	});
-
-	const toMemberView = (member: SwarmMemberInternal): SwarmMemberView => {
-		const run = member.activeRunId !== undefined ? monitor.findRun(member.activeRunId) : undefined;
+	const toMemberRecord = (m: SwarmMemberInternal): SwarmMemberRecord => ({ ...baseFields(m), createdAt: m.createdAt, ...(m.effectiveModel ?? m.modelOverride ? { model: m.effectiveModel ?? m.modelOverride } : {}) });
+	const toMemberView = (m: SwarmMemberInternal): SwarmMemberView => {
+		const run = m.activeRunId !== undefined ? monitor.findRun(m.activeRunId) : undefined;
 		return {
-			name: member.name,
-			role: member.role,
-			state: member.state,
-			cwd: member.cwd,
-			isolation: member.isolation,
-			channels: [...member.channels],
-			...(member.modelOverride ?? member.effectiveModel ? { model: member.modelOverride ?? member.effectiveModel } : {}),
-			...(member.thinking ? { thinking: member.thinking } : {}),
-			brief: member.brief,
-			lastReadSeq: member.lastReadSeq,
-			lastPostSeq: member.lastPostSeq,
-			unread: Math.max(0, boardHead - member.lastReadSeq),
-			...(member.runId !== undefined ? { runId: member.runId } : {}),
-			...(run?.activity ? { activity: run.activity } : {}),
-			...(member.lastError ? { lastError: member.lastError } : {}),
+			...baseFields(m), unread: Math.max(0, s.boardHead - m.lastReadSeq),
+			...(m.modelOverride ?? m.effectiveModel ? { model: m.modelOverride ?? m.effectiveModel } : {}), ...(run?.activity ? { activity: run.activity } : {}),
+			...(m.deferredWakePosts.length ? { deferredPosts: m.deferredWakePosts.length } : {}), ...(m.isHelper ? { isHelper: true } : {}), ...(m.requestedBy ? { requestedBy: m.requestedBy } : {}),
 		};
 	};
+	const makeMember = (init: Omit<SwarmMemberInternal, "lastReadSeq" | "lastPostSeq" | "lastMentionedSeq" | "lastWakePostSeq" | "deferredWakePosts" | "pendingWake">): SwarmMemberInternal =>
+		({ lastReadSeq: 0, lastPostSeq: 0, lastMentionedSeq: 0, lastWakePostSeq: 0, deferredWakePosts: [], pendingWake: false, ...init });
 
-	const writeCurrentMembers = async (): Promise<void> => {
-		if (!active || !swarmDir) return;
-		const dir = swarmDir;
-		const serializedMembers: Record<string, SwarmMemberRecord> = {};
-		for (const [name, member] of members.entries()) {
-			serializedMembers[name] = toMemberRecord(member);
-		}
+	const persist = createCoalesced(async () => {
+		if (!s.active || !s.swarmDir) return;
 		const state: SwarmMembersState = {
-			title,
-			...(goal ? { goal } : {}),
-			...(done ? { done } : {}),
-			channels: { ...channels },
-			members: serializedMembers,
+			title: s.title, ...(s.goal ? { goal: s.goal } : {}), ...(s.done ? { done: s.done } : {}),
+			channels: { ...s.channels }, members: Object.fromEntries([...members].map(([n, m]) => [n, toMemberRecord(m)])),
 		};
-		try {
-			await writeMembersState(dir, state);
-		} catch {
-			/* best-effort persistence */
-		}
-	};
-
-	/** Coalesced single-flight persistence for members.json so concurrent wakeups
-	 * never race atomic rename on Windows or overwrite newer state with older snapshots. */
-	const persistMembers = async (): Promise<void> => {
-		if (!active || !swarmDir) return;
-		if (persistInFlight) {
-			persistPending = true;
-			await persistInFlight;
-			return;
-		}
-		const run = (async () => {
-			do {
-				persistPending = false;
-				await writeCurrentMembers();
-			} while (persistPending && active && swarmDir);
-		})();
-		persistInFlight = run;
-		try {
-			await run;
-		} finally {
-			if (persistInFlight === run) persistInFlight = undefined;
-		}
-	};
+		try { await writeMembersState(s.swarmDir, state); } catch { /* best-effort persistence */ }
+	}, () => Boolean(s.active && s.swarmDir));
+	const commitState = async (): Promise<void> => { await persist.run(); notifyListeners(); };
 
 	const getSnapshot = (): SwarmSnapshot => ({
-		active,
-		...(swarmDir ? { swarmDir } : {}),
-		title,
-		...(goal ? { goal } : {}),
-		done,
-		head: boardHead,
-		coordinatorLastReadSeq,
-		unreadByCoordinator: Math.max(0, boardHead - coordinatorLastReadSeq),
-		channels: Object.fromEntries(
-			Object.entries(channels).map(([name, record]) => [name, { ...record }]),
-		),
-		members: [...members.values()].map(toMemberView),
-		...(plan ? { plan: { ...(plan.goal ? { goal: { ...plan.goal } } : {}), threads: plan.threads.map((t) => ({ ...t, members: [...t.members] })) } } : {}),
+		active: s.active, ...(s.swarmDir ? { swarmDir: s.swarmDir } : {}), title: s.title, ...(s.goal ? { goal: s.goal } : {}),
+		done: s.done, head: s.boardHead, coordinatorLastReadSeq: s.coordinatorLastReadSeq, unreadByCoordinator: Math.max(0, s.boardHead - s.coordinatorLastReadSeq),
+		channels: Object.fromEntries(Object.entries(s.channels).map(([n, r]) => [n, { ...r }])), members: [...members.values()].map(toMemberView),
+		...(s.plan ? { plan: { ...(s.plan.goal ? { goal: { ...s.plan.goal } } : {}), threads: s.plan.threads.map((t) => ({ ...t, members: [...t.members] })) } } : {}),
 	});
 
-	const hasActiveMember = (): boolean => {
-		for (const member of members.values()) {
-			if (member.state === "working" || member.state === "queued") return true;
-		}
-		return false;
-	};
-
 	const sendCoordinatorNotice = (customType: "swarm-wake" | "swarm-stall", content: string, details: Record<string, unknown>): void => {
-		if (!active || !runtime.sessionActive) return;
-		pi.sendMessage({
-			customType,
-			content,
-			display: true,
-			details,
-		}, { deliverAs: "steer", triggerTurn: true });
+		if (s.active && runtime.sessionActive) pi.sendMessage({ customType, content, display: true, details }, { deliverAs: "steer", triggerTurn: true });
+	};
+	const sendStallOnce = (alertKey: string, content: string, details: Record<string, unknown>): boolean => {
+		if (s.lastStallAlertKey === alertKey) return false;
+		s.lastStallAlertKey = alertKey;
+		sendCoordinatorNotice("swarm-stall", content, details);
+		return true;
 	};
 
-	const checkStallOrIdle = (settledMember?: SwarmMemberInternal, settledResult?: SingleResult): void => {
-		if (!active || !runtime.sessionActive || done) return;
-		if (hasActiveMember()) return;
+	const notifyMemberFailure = (member: SwarmMemberInternal, settled?: SingleResult): void => {
+		if (!s.active || !runtime.sessionActive || s.done || member.failureAlertedRunId === (member.runId ?? -1)) return;
+		const detail = (settled ? getResultError(settled) : undefined) ?? member.lastError ?? "Member run failed.";
+		const retained = settled?.integrationStatus === "retained";
+		const paths = retained ? [settled.integrationWorktreePath ? `worktree: ${settled.integrationWorktreePath}` : undefined, settled.integrationPatchPath ? `patch: ${settled.integrationPatchPath}` : undefined].filter(Boolean) : [];
+		const content = [
+			`Swarm member @${member.name} failed: ${detail} — inspect with swarm({ action: "status", name: "${member.name}" }), switch models with swarm({ action: "model", name: "${member.name}", model: "...", resume: true }), or post @${member.name} to retry.`,
+			...(retained ? [`Worktree integration failed — outbound handoffs from @${member.name} were held back so reviewers never inspect unapplied edits.${paths.length ? ` Recovery artifacts: ${paths.join(" · ")}` : ""}`] : []),
+		].join("\n");
+		if (sendStallOnce(`failed:${s.boardHead}:${member.name}:${member.runId ?? 0}`, content, { kind: "failed", head: s.boardHead, member: member.name, ...(retained ? { integrationRetained: true } : {}) })) {
+			member.failureAlertedRunId = member.runId ?? -1;
+		}
+	};
 
+	const checkStallOrIdle = async (settledMember?: SwarmMemberInternal, settledResult?: SingleResult): Promise<void> => {
+		if (!s.active || !runtime.sessionActive || s.done) return;
+		const all = [...members.values()];
 		const failedMember = settledMember && (settledMember.state === "failed" || (settledResult && isFailedResult(settledResult)))
-			? settledMember
-			: [...members.values()].find((m) => m.state === "failed" && m.failureAlertedRunId !== (m.runId ?? -1));
-		if (failedMember) {
-			const detail = (settledMember === failedMember && settledResult ? getResultError(settledResult) : undefined)
-				?? failedMember.lastError
-				?? "Member run failed.";
-			const alertKey = "failed:" + boardHead + ":" + failedMember.name + ":" + (failedMember.runId ?? 0);
-			if (lastStallAlertKey !== alertKey) {
-				lastStallAlertKey = alertKey;
-				failedMember.failureAlertedRunId = failedMember.runId ?? -1;
-				sendCoordinatorNotice(
-					"swarm-stall",
-					"Swarm member @" + failedMember.name + " failed: " + detail
-						+ '. Use swarm({ action: "model", name: "' + failedMember.name + '", model: "..." }) to switch models or post @' + failedMember.name + " to retry.",
-					{ kind: "failed", head: boardHead, member: failedMember.name },
-				);
+			? settledMember : all.find((m) => m.state === "failed" && m.failureAlertedRunId !== (m.runId ?? -1));
+		if (failedMember) return notifyMemberFailure(failedMember, settledMember === failedMember ? settledResult : undefined);
+		if (all.some((m) => isActiveState(m.state))) return;
+
+		const seen = Math.max(s.coordinatorLastReadSeq, s.lastCoordinatorWakeSeq);
+		if (s.boardHead > seen) {
+			const alertKey = `unread:${s.boardHead}`;
+			if (s.lastStallAlertKey !== alertKey) {
+				let previews: string[] = [];
+				if (s.swarmDir) try { previews = (await readAllBoardPostsSince(s.swarmDir, seen)).posts.slice(-3).map((p) => formatTaskSummary(formatBoardPost(p), 180, false)); } catch { /* best-effort */ }
+				sendStallOnce(alertKey, [`[stall] All swarm members are idle; unread board posts #${seen + 1}..#${s.boardHead} await coordinator review.`, ...previews].join("\n"), { kind: "unread", head: s.boardHead, firstUnread: seen + 1 });
 			}
 			return;
 		}
-
-		const seenByCoordinator = Math.max(coordinatorLastReadSeq, lastCoordinatorWakeSeq);
-		if (boardHead > seenByCoordinator) {
-			const firstUnread = seenByCoordinator + 1;
-			const alertKey = "unread:" + boardHead;
-			if (lastStallAlertKey !== alertKey) {
-				lastStallAlertKey = alertKey;
-				sendCoordinatorNotice(
-					"swarm-stall",
-					"[stall] All swarm members are idle; unread board posts #" + firstUnread + "..#" + boardHead + " await coordinator review.",
-					{ kind: "unread", head: boardHead, firstUnread },
-				);
-			}
-			return;
-		}
-
-		const silentCandidates = settledMember
-			? [settledMember, ...[...members.values()].filter((m) => m !== settledMember)]
-			: [...members.values()];
-		const silent = silentCandidates.find((m) => m.state === "waiting" && m.lastMentionedSeq > m.lastPostSeq);
-		if (silent) {
-			const alertKey = "silent:" + boardHead + ":" + silent.name + ":" + silent.lastMentionedSeq;
-			if (lastStallAlertKey !== alertKey) {
-				lastStallAlertKey = alertKey;
-				const lastPostText = silent.lastPostSeq > 0 ? "#" + silent.lastPostSeq : "none";
-				sendCoordinatorNotice(
-					"swarm-stall",
-					"[stall] @" + silent.name + " finished without posting to the board (last post: " + lastPostText
-						+ '); inspect with swarm({ action: "status" }) or re-prompt via swarm_post.',
-					{ kind: "silent", head: boardHead, member: silent.name },
-				);
-			}
-		}
+		const silent = (settledMember ? [settledMember, ...all.filter((m) => m !== settledMember)] : all)
+			.find((m) => m.state === "waiting" && !m.silentCheckSuppressed && m.runId !== undefined && (m.lastPostSeq <= m.lastWakePostSeq || m.lastMentionedSeq > m.lastPostSeq));
+		if (silent) sendStallOnce(`silent:${s.boardHead}:${silent.name}:${silent.runId ?? 0}:${silent.lastMentionedSeq}`, `[stall] @${silent.name} finished without posting to the board (last post: ${silent.lastPostSeq > 0 ? `#${silent.lastPostSeq}` : "none"}); inspect with swarm({ action: "status", name: "${silent.name}" }) or re-prompt via swarm_post.`, { kind: "silent", head: s.boardHead, member: silent.name });
+	};
+	const failMember = async (member: SwarmMemberInternal, error: string, result?: SingleResult): Promise<{ started: false; error: string }> => {
+		Object.assign(member, { state: "failed", lastError: error, activeRunId: undefined });
+		await commitState();
+		await checkStallOrIdle(member, result);
+		return { started: false, error };
 	};
 
-	const wakeMember = async (
-		member: SwarmMemberInternal,
-		options: { initialPost?: BoardPost; forkedFrom?: string; ctx?: ExtensionContext; allowFromQueued?: boolean } = {},
-	): Promise<{ started: boolean; error?: string }> => {
-		if (!active || !swarmDir || !runtime.sessionActive || member.state === "retired") {
-			return { started: false, error: "Member @" + member.name + " is not active." };
-		}
-		if (member.state === "working" || (member.state === "queued" && !options.allowFromQueued)) {
-			member.pendingWake = true;
-			return { started: false };
-		}
+	const wakeMember = async (member: SwarmMemberInternal, options: { initialPost?: BoardPost; forkedFrom?: string; ctx?: ExtensionContext; allowFromQueued?: boolean } = {}): Promise<{ started: boolean; error?: string }> => {
+		if (!s.active || !s.swarmDir || !runtime.sessionActive || member.state === "retired") return { started: false, error: `Member @${member.name} is not active.` };
+		if (member.state === "working" || (member.state === "queued" && !options.allowFromQueued)) { member.pendingWake = true; return { started: false }; }
 		const effectiveCtx = options.ctx ?? lastCtx;
-		if (!effectiveCtx) {
-			return { started: false, error: "Swarm dispatch context is unavailable." };
-		}
+		if (!effectiveCtx) return { started: false, error: "Swarm dispatch context is unavailable." };
 		lastCtx = effectiveCtx;
-		const wakeGeneration = generation;
-		const wakeDir = swarmDir;
-		const stale = (): boolean => !active || generation !== wakeGeneration || swarmDir !== wakeDir || member.state === "retired";
+		const wakeGen = generation, wakeDir = s.swarmDir;
+		const stale = (): boolean => !s.active || generation !== wakeGen || s.swarmDir !== wakeDir || member.state === "retired";
+		const staleResult = () => ({ started: false, error: `Swarm ended before @${member.name} could start.` });
 
 		let page: ReadBoardResult | undefined;
 		if (!options.initialPost) {
-			page = await readBoard(swarmDir, {
-				since: member.lastReadSeq,
-				memberName: member.name,
-				memberChannels: member.channels,
-			});
-			member.lastReadSeq = Math.max(member.lastReadSeq, page.lastReturnedSeq);
+			page = await readBoard(wakeDir, { since: member.lastReadSeq, memberName: member.name, memberChannels: member.channels });
+			// Full unread range fit in one page -> member scanned through `page.head` even if other channels were filtered out.
+			member.lastReadSeq = Math.max(member.lastReadSeq, page.truncated ? page.lastReturnedSeq : Math.max(page.lastReturnedSeq, page.head));
 		}
+		if (stale()) return staleResult();
 
-		member.state = "working";
-		member.pendingWake = false;
-		member.lastError = undefined;
-		lastStallAlertKey = undefined;
-		await persistMembers();
-		notifyListeners();
+		Object.assign(member, { state: "working", pendingWake: false, lastError: undefined, lastWakePostSeq: member.lastPostSeq, silentCheckSuppressed: false, deferredWakePosts: [] });
+		s.lastStallAlertKey = undefined;
+		await commitState();
 
-		let config;
-		try {
-			config = await loadConfig(runtime.configPath);
-		} catch (error) {
-			if (stale()) return { started: false, error: "Swarm ended before @" + member.name + " could start." };
-			const msg = errorMessage(error);
-			member.state = "failed";
-			member.lastError = msg;
-			await persistMembers();
-			notifyListeners();
-			checkStallOrIdle(member);
-			return { started: false, error: msg };
-		}
-		if (stale()) return { started: false, error: "Swarm ended before @" + member.name + " could start." };
+		let config: SubagentsConfig;
+		try { config = await loadConfig(runtime.configPath); } catch (error) { return stale() ? staleResult() : failMember(member, errorMessage(error)); }
+		if (stale()) return staleResult();
 		dispatchCore.setEnvironment({ ctx: effectiveCtx, config, agents: loadBuiltinAgents() });
 
-		const resumeFile = member.sessionDir && member.sessionId
-			? findSessionFile(member.sessionDir, member.sessionId)
-			: undefined;
-		const primaryChannel = primaryChannelFor(member.channels);
-		const wakeupPrompt = buildWakeupPrompt({
-			member,
-			initialPost: options.initialPost,
-			page,
-			forkedFrom: options.forkedFrom,
-		});
+		let modelOverride = member.modelOverride, thinkingOverride = member.thinking;
+		if (member.role === "verifier") {
+			const models = availableModelsInScope(effectiveCtx);
+			if (!modelOverride) {
+				const vRoute = resolveVerifierModel(config, effectiveCtx, models);
+				if (vRoute.unavailableSelectedRef) return failMember(member, verifierUnavailableMsg(vRoute.unavailableSelectedRef, vRoute.unavailableReason, effectiveCtx));
+				modelOverride = vRoute.ref;
+				thinkingOverride = thinkingOverride ? (vRoute.model ? (clampThinkingLevel(vRoute.model, thinkingOverride) as ThinkingLevel) : thinkingOverride) : vRoute.thinkingLevel;
+			} else {
+				const found = findModelByRef(models, modelOverride), preferred = thinkingOverride ?? config.verifier?.thinking ?? strongestThinkingLevel(found);
+				thinkingOverride = found ? (clampThinkingLevel(found, preferred) as ThinkingLevel) : preferred;
+			}
+		}
 
+		const resumeFile = member.sessionDir && member.sessionId ? findSessionFile(member.sessionDir, member.sessionId) : undefined;
+		const verifierName = activeVerifierNames()[0], allowHelpers = member.role === "worker" && !member.isHelper;
 		const result = await dispatchCore.startBackground(
-			member.role === "worker" ? "worker" : "researcher",
-			member.brief,
-			member.cwd,
-			member.role === "worker" ? member.isolation : "shared",
+			member.role === "worker" ? "worker" : "researcher", member.brief, member.cwd, member.role === "worker" ? member.isolation : "shared",
 			{
-				deliveryRoute: "background",
-				automaticIsolation: member.role === "worker" && !member.explicitIsolation,
-				...(resumeFile && member.sessionId && member.sessionDir
-					? { resumeSession: { sessionId: member.sessionId, sessionDir: member.sessionDir } }
-					: {}),
-				stdinText: wakeupPrompt,
-				systemPromptSuffix: buildSwarmWorkerPrompt({
-					memberName: member.name,
-					role: member.role,
-					channels: member.channels,
-					primaryChannel,
-					title,
-				}),
+				deliveryRoute: "background", automaticIsolation: member.role === "worker" && !member.explicitIsolation,
+				...(resumeFile && member.sessionId && member.sessionDir ? { resumeSession: { sessionId: member.sessionId, sessionDir: member.sessionDir } } : {}),
+				stdinText: buildWakeupPrompt({ member, initialPost: options.initialPost, page, forkedFrom: options.forkedFrom, resuming: Boolean(resumeFile && !options.forkedFrom), verifierName }),
+				systemPromptSuffix: buildSwarmWorkerPrompt({ memberName: member.name, role: member.role, channels: member.channels, primaryChannel: primaryChannelFor(member.channels, s.channels), title: s.title, verifierName, allowHelpers, requestedBy: member.requestedBy }),
 				extraExtensions: [SWARM_MEMBER_EXTENSION_PATH],
-				extraToolNames: [...SWARM_CHILD_TOOL_NAMES],
-				env: {
-					PI_SWARM_DIR: swarmDir,
-					PI_SWARM_MEMBER: member.name,
-					PI_SWARM_CHANNELS: member.channels.join(","),
-				},
-				...(member.modelOverride ? { modelOverride: member.modelOverride } : {}),
-				...(member.thinking ? { thinkingOverride: member.thinking } : {}),
-				skipDuplicateCheck: true,
-				suppressParentDelivery: true,
-				label: "@" + member.name,
-				onSettled: (settledResult) => {
-					void handleMemberSettled(member, settledResult);
-				},
+				extraToolNames: allowHelpers ? [...SWARM_CHILD_TOOL_NAMES, SWARM_HELPER_TOOL_NAME] : [...SWARM_CHILD_TOOL_NAMES],
+				env: { PI_SWARM_DIR: wakeDir, PI_SWARM_MEMBER: member.name, PI_SWARM_CHANNELS: member.channels.join(","), ...(allowHelpers ? { PI_SWARM_ALLOW_HELPERS: "1" } : {}) },
+				...(modelOverride ? { modelOverride } : {}), ...(thinkingOverride ? { thinkingOverride } : {}),
+				skipDuplicateCheck: true, suppressParentDelivery: true, label: `@${member.name}`,
+				onSettled: (settled) => { void handleMemberSettled(member, settled); },
 			},
 		);
 
-		if (result.runId === undefined) {
-			const err = getResultError(result) ?? result.errorMessage ?? ("Failed to start @" + member.name + ".");
-			member.state = "failed";
-			member.lastError = err;
-			member.activeRunId = undefined;
-			await persistMembers();
+		if (stale()) {
+			if (result.runId !== undefined) {
+				if (runtime.sessionActive) await stopThreads(runtime, [result.runId], `Swarm ended before @${member.name} launch finished.`).catch(() => undefined);
+				monitor.removeRun(result.runId);
+			}
+			return staleResult();
+		}
+		if (result.runId === undefined) return failMember(member, getResultError(result) ?? result.errorMessage ?? `Failed to start @${member.name}.`, result);
+
+		swarmRunIds.add(result.runId);
+		Object.assign(member, { activeRunId: result.runId, runId: result.runId, ...(result.model ? { effectiveModel: result.model } : {}), ...(result.isolation ? { isolation: result.isolation } : {}) });
+		await commitState();
+
+		const thread = runtime.threads.get(result.runId), launchedRunId = result.runId;
+		if (thread) void thread.generationCompletion.finally(() => {
+			if (!s.active || member.state === "retired" || member.activeRunId !== launchedRunId) return;
+			Object.assign(member, { activeRunId: undefined, pendingWake: false, deferredWakePosts: [], silentCheckSuppressed: true, state: "waiting", lastError: thread.lastResult?.errorMessage ?? "Run stopped externally." });
+			if (thread.retired && !thread.sessionDir) { member.sessionDir = member.sessionId = undefined; syncMemberSessionTracking(member); }
+			void persist.run();
 			notifyListeners();
-			checkStallOrIdle(member, result);
-			return { started: false, error: err };
-		}
-
-		member.activeRunId = result.runId;
-		member.runId = result.runId;
-		if (result.model) member.effectiveModel = result.model;
-		if (result.isolation) member.isolation = result.isolation;
-		await persistMembers();
-		notifyListeners();
-
-		const thread = runtime.threads.get(result.runId);
-		if (thread) {
-			const launchedRunId = result.runId;
-			void thread.generationCompletion.finally(() => {
-				if (!active || member.state === "retired" || member.activeRunId !== launchedRunId) return;
-				member.activeRunId = undefined;
-				member.pendingWake = false;
-				member.state = "waiting";
-				member.lastError = thread.lastResult?.errorMessage ?? "Run stopped externally.";
-				void persistMembers();
-				notifyListeners();
-			});
-		}
-
+		});
 		return { started: true };
 	};
 
 	const handleMemberSettled = async (member: SwarmMemberInternal, settledResult: SingleResult): Promise<void> => {
-		if (!active || member.state === "retired") return;
-		member.activeRunId = undefined;
+		if (!s.active || member.state === "retired") return;
+		const settleGen = generation, failed = isFailedResult(settledResult), deferred = member.deferredWakePosts.splice(0);
 		if (settledResult.sessionId && settledResult.sessionDir) {
-			member.sessionId = settledResult.sessionId;
-			member.sessionDir = settledResult.sessionDir;
+			Object.assign(member, { sessionId: settledResult.sessionId, sessionDir: settledResult.sessionDir });
+			syncMemberSessionTracking(member);
 		}
-		if (settledResult.model) member.effectiveModel = settledResult.model;
-		if (settledResult.isolation) member.isolation = settledResult.isolation;
+		Object.assign(member, {
+			activeRunId: undefined, state: failed ? "failed" : "waiting", lastError: failed ? getResultError(settledResult) : undefined,
+			...(settledResult.model ? { effectiveModel: settledResult.model } : {}), ...(settledResult.isolation ? { isolation: settledResult.isolation } : {}),
+		});
+		await commitState();
 
-		const failed = isFailedResult(settledResult);
-		member.state = failed ? "failed" : "waiting";
-		member.lastError = failed ? getResultError(settledResult) : undefined;
-		await persistMembers();
-		notifyListeners();
-
-		await reconcileBoard();
-		if (!active || !swarmDir || (member.state as SwarmMemberStatus) === "retired") return;
-
-		if (!failed && member.state === "waiting" && (member.pendingWake || member.lastMentionedSeq > member.lastReadSeq)) {
+		// Flush worktree outbound wakeups only after edits land; suppress on failure so peers never inspect unapplied work.
+		await withBoardSync(async () => {
+			if (!s.active || !s.swarmDir || generation !== settleGen) return;
+			if (!failed && deferred.length) await routePosts(deferred, undefined, { flushSender: member.name });
+			await reconcileBoardInternal({ suppressWakeFrom: failed ? member.name : undefined });
+			if (!failed && !s.done && member.lastPostSeq <= member.lastWakePostSeq) {
+				const answer = extractFinalAssistantText(settledResult);
+				if (answer) {
+					const target = member.requestedBy ? `@${member.requestedBy}` : member.role === "worker" && activeVerifierNames()[0] ? `@${activeVerifierNames()[0]}` : "@coordinator";
+					const clipped = answer.length > 1_800 ? `${answer.slice(0, 1_800).trimEnd()}\n…(truncated)` : answer;
+					const autoPost = await appendBoardPost(s.swarmDir, { from: member.name, text: `${target} [done] (auto-posted)\n${clipped}`, channel: primaryChannelFor(member.channels, s.channels) });
+					await reconcileGapBefore(s.swarmDir, autoPost.seq);
+					member.lastPostSeq = Math.max(member.lastPostSeq, autoPost.seq);
+					await routePosts([autoPost], undefined, { flushSender: member.name });
+				}
+			}
+		});
+		const stillValid = (): boolean => Boolean(s.active && s.swarmDir && generation === settleGen && !isRetired(member));
+		if (!stillValid()) return;
+		await spawnRequests.run();
+		if (!stillValid()) return;
+		if (!failed && member.state === "waiting" && (member.pendingWake || (member.lastMentionedSeq > member.lastReadSeq && member.lastMentionedSeq > member.lastPostSeq))) {
 			member.pendingWake = false;
 			await wakeMember(member);
 			return;
 		}
-
-		checkStallOrIdle(member, settledResult);
+		await checkStallOrIdle(member, settledResult);
 	};
 
-	const routePosts = async (posts: readonly BoardPost[], ctxOverride?: ExtensionContext): Promise<{
-		wokeMembers: string[];
-		queuedMembers: string[];
-	}> => {
-		const memberTriggers = new Set<string>();
-		const coordinatorTriggers: BoardPost[] = [];
+	const routePosts = async (posts: readonly BoardPost[], ctxOverride?: ExtensionContext, options: { flushSender?: string; suppressWakeFrom?: string } = {}): Promise<{ wokeMembers: string[]; queuedMembers: string[] }> => {
+		const memberTriggers = new Set<string>(), coordinatorTriggers: BoardPost[] = [], coordinatorNotes: string[] = [];
 		let stateChanged = false;
-
 		for (const post of posts) {
-			if (post.seq > boardHead) boardHead = post.seq;
+			if (post.seq > s.boardHead) s.boardHead = post.seq;
 			const sender = members.get(post.from);
-			if (sender && post.seq > sender.lastPostSeq) {
-				sender.lastPostSeq = post.seq;
-				stateChanged = true;
+			if (sender && post.seq > sender.lastPostSeq) { sender.lastPostSeq = post.seq; stateChanged = true; }
+			if (options.suppressWakeFrom && post.from === options.suppressWakeFrom) continue;
+			// Hold active worktree workers' outbound wakeups until settlement so reviewers inspect applied files.
+			if (sender && sender.name !== options.flushSender && sender.isolation === "worktree" && isActiveState(sender.state)) {
+				if (!sender.deferredWakePosts.some((e) => e.seq === post.seq)) sender.deferredWakePosts.push(post);
+				continue;
 			}
 			for (const member of members.values()) {
 				if (member.state === "retired" || member.name === post.from) continue;
-				const addressedByAll = post.all;
-				const addressedByChannel = post.channelMentions.some((ch) => member.channels.includes(ch));
-				const addressedByName = post.mentions.some((m) => matchesMemberTarget(m, member.name));
-				if (addressedByAll || addressedByChannel || addressedByName) {
-					if (post.seq > member.lastMentionedSeq) member.lastMentionedSeq = post.seq;
+				if (post.all || post.channelMentions.some((ch) => member.channels.includes(ch)) || post.mentions.some((m) => matchesMemberTarget(m, member.name))) {
+					member.lastMentionedSeq = Math.max(member.lastMentionedSeq, post.seq);
 					memberTriggers.add(member.name);
 				}
 			}
-			if (post.from !== "coordinator") {
-				if (post.all || post.mentions.includes("coordinator") || post.channelMentions.length > 0) {
-					coordinatorTriggers.push(post);
+			if (post.from !== "coordinator" && (post.all || post.mentions.includes("coordinator") || post.channelMentions.length > 0)) {
+				coordinatorTriggers.push(post);
+				const verifiers = activeVerifierNames();
+				if (sender?.role === "worker" && verifiers.length > 0 && !/\[blocked\]/iu.test(post.text) && !post.mentions.some((m) => verifiers.some((v) => matchesMemberTarget(m, v)))) {
+					coordinatorNotes.push(`Note: @${sender.name} tagged @coordinator directly on #${post.seq} without tagging @${verifiers[0]}. Do not verify or edit in main — post @${verifiers[0]} to review inside the Swarm.`);
+				} else if (sender && isVerifierMember(sender) && /\[done\]/iu.test(post.text)) {
+					coordinatorNotes.push(`Note: verifier @${sender.name} posted [done] on #${post.seq}. When all work is verified, call swarm({ action: "end", summary: "<summary>" }) before your final answer.`);
 				}
 			}
 		}
+		if (stateChanged) await persist.run();
 
-		if (stateChanged) await persistMembers();
-
-		const wokeMembers: string[] = [];
-		const queuedMembers: string[] = [];
-		const wakeTasks: Array<Promise<unknown>> = [];
-		for (const memberName of memberTriggers) {
-			const member = members.get(memberName);
+		const wokeMembers: string[] = [], queuedMembers: string[] = [], wakeTasks: Array<Promise<unknown>> = [];
+		for (const name of memberTriggers) {
+			const member = members.get(name);
 			if (!member || member.state === "retired") continue;
-			if (member.state === "working" || member.state === "queued") {
-				member.pendingWake = true;
-				queuedMembers.push(member.name);
-			} else {
-				wokeMembers.push(member.name);
-				wakeTasks.push(wakeMember(member, { ctx: ctxOverride }));
-			}
+			if (isActiveState(member.state)) { member.pendingWake = true; queuedMembers.push(member.name); }
+			else { wokeMembers.push(member.name); wakeTasks.push(wakeMember(member, { ctx: ctxOverride })); }
 		}
-		if (wakeTasks.length > 0) await Promise.all(wakeTasks);
+		if (wakeTasks.length) await Promise.all(wakeTasks);
 
-		if (coordinatorTriggers.length > 0) {
-			const fresh = coordinatorTriggers.filter((post) => post.seq > lastCoordinatorWakeSeq);
-			if (fresh.length > 0) {
-				lastCoordinatorWakeSeq = fresh[fresh.length - 1]!.seq;
-				sendCoordinatorNotice(
-					"swarm-wake",
-					formatCoordinatorWake(fresh, boardHead),
-					{ seqs: fresh.map((p) => p.seq), head: boardHead },
-				);
-			}
+		const fresh = coordinatorTriggers.filter((p) => p.seq > s.lastCoordinatorWakeSeq);
+		if (fresh.length) {
+			s.lastCoordinatorWakeSeq = fresh.at(-1)!.seq;
+			sendCoordinatorNotice("swarm-wake", formatCoordinatorWake(fresh, s.boardHead, [...new Set(coordinatorNotes)]), { seqs: fresh.map((p) => p.seq), head: s.boardHead });
 		}
-
-		if (posts.length > 0) notifyListeners();
+		if (posts.length) notifyListeners();
 		return { wokeMembers, queuedMembers };
 	};
 
-	const reconcileBoardInternal = async (): Promise<void> => {
-		if (!active || !swarmDir) return;
-		const { posts, head } = await readAllBoardPostsSince(swarmDir, processedBoardSeq);
-		if (head > boardHead) boardHead = head;
-		if (posts.length === 0) return;
-		processedBoardSeq = posts[posts.length - 1]!.seq;
-		await routePosts(posts);
-	};
-
-	/** Advance the coordinator's own cursors over a post it authored. Callers
-	 * must reconcile first, so every earlier post written by a member has already
-	 * been routed and the cursor never jumps over an unread @mention. */
-	const advanceOwnPost = (post: BoardPost): void => {
-		coordinatorLastReadSeq = Math.max(coordinatorLastReadSeq, post.seq);
-		processedBoardSeq = Math.max(processedBoardSeq, post.seq);
-	};
-
-	const reconcileBoard = async (): Promise<void> => {
-		if (!active || !swarmDir) return;
-		if (reconcileInFlight) {
-			reconcilePending = true;
-			await reconcileInFlight;
-			return;
+	const spawnRequests = createCoalesced(async (): Promise<void> => {
+		if (!s.active || !s.swarmDir || !lastCtx) return;
+		const reqDir = s.swarmDir, reqGen = generation;
+		for (const { filePath, request } of await readSpawnRequests(reqDir)) {
+			if (!s.active || s.swarmDir !== reqDir || generation !== reqGen) return;
+			const requester = members.get(normalizeMemberName(request.from));
+			if (!requester || requester.state === "retired" || requester.isHelper || requester.role !== "worker") { await rm(filePath, { force: true }).catch(() => undefined); continue; }
+			// Defer helper launch until an active worktree requester integrates its edits.
+			if (requester.isolation === "worktree" && isActiveState(requester.state)) continue;
+			await rm(filePath, { force: true }).catch(() => undefined);
+			try {
+				await addMember({
+					name: request.name, role: request.role, brief: request.brief, cwd: requester.cwd,
+					...(request.role === "worker" && request.isolation ? { isolation: request.isolation } : {}),
+					channels: requester.channels.filter((ch) => ch !== DEFAULT_CHANNEL && !s.channels[ch]?.archived), isHelper: true, requestedBy: requester.name,
+				}, lastCtx);
+			} catch (error) {
+				if (s.active && s.swarmDir === reqDir && generation === reqGen) {
+					await postAsCoordinator(`@${requester.name} [blocked] Could not spawn helper @${normalizeMemberName(request.name)}: ${errorMessage(error)}`, primaryChannelFor(requester.channels, s.channels), lastCtx).catch(() => undefined);
+				}
+			}
 		}
-		const run = (async () => {
-			do {
-				reconcilePending = false;
-				await reconcileBoardInternal();
-			} while (reconcilePending && active && swarmDir);
-		})();
-		reconcileInFlight = run;
-		try {
-			await run;
-		} finally {
-			if (reconcileInFlight === run) reconcileInFlight = undefined;
-		}
-	};
+	}, () => Boolean(s.active && s.swarmDir));
 
+	const reconcileBoardInternal = async (options: { suppressWakeFrom?: string } = {}): Promise<void> => {
+		if (!s.active || !s.swarmDir) return;
+		const { posts, head } = await readAllBoardPostsSince(s.swarmDir, s.processedBoardSeq);
+		if (head > s.boardHead) s.boardHead = head;
+		if (posts.length) { s.processedBoardSeq = posts.at(-1)!.seq; await routePosts(posts, undefined, options); }
+	};
+	const reconcileGapBefore = async (dir: string, seq: number): Promise<void> => {
+		if (seq > s.processedBoardSeq + 1) {
+			const gap = (await readAllBoardPostsSince(dir, s.processedBoardSeq)).posts.filter((p) => p.seq < seq);
+			if (gap.length) { s.processedBoardSeq = gap.at(-1)!.seq; await routePosts(gap); }
+		}
+		advanceBoardSeq(seq);
+	};
+	const syncOwnPost = async (dir: string, post: BoardPost): Promise<void> => {
+		await reconcileGapBefore(dir, post.seq);
+		s.coordinatorLastReadSeq = Math.max(s.coordinatorLastReadSeq, post.seq);
+	};
+	const reconcile = createCoalesced(async () => { await withBoardSync(() => reconcileBoardInternal()); await spawnRequests.run(); }, () => Boolean(s.active && s.swarmDir));
 	const scheduleReconcile = (): void => {
-		if (!active) return;
+		if (!s.active) return;
 		if (reconcileTimer) clearTimeout(reconcileTimer);
-		reconcileTimer = setTimeout(() => {
-			reconcileTimer = undefined;
-			void reconcileBoard().catch(() => undefined);
-		}, WATCH_DEBOUNCE_MS);
+		reconcileTimer = setTimeout(() => { reconcileTimer = undefined; void reconcile.run().catch(() => undefined); }, WATCH_DEBOUNCE_MS);
 		reconcileTimer.unref?.();
 	};
-
 	const activateSwarmTools = (): void => {
 		const current = [...pi.getActiveTools()];
-		savedActiveTools = current;
-		if (typeof pi.setActiveTools !== "function") return;
-		const next = current.filter((name) => !NORMAL_SUBAGENT_TOOLS.has(name));
-		for (const toolName of SWARM_ALL_TOOL_NAMES) {
-			if (!next.includes(toolName)) next.push(toolName);
-		}
-		pi.setActiveTools(next);
+		s.savedActiveTools = current;
+		if (typeof pi.setActiveTools === "function") pi.setActiveTools([...new Set([...current.filter((n) => !NORMAL_SUBAGENT_TOOLS.has(n)), ...SWARM_ALL_TOOL_NAMES])]);
 	};
-
-	const restoreTools = (toolsToRestore: string[] | undefined): void => {
-		if (!toolsToRestore || !runtime.sessionActive || typeof pi.setActiveTools !== "function") return;
-		pi.setActiveTools(toolsToRestore);
+	const updatePlan = async (dir: string, threads?: SwarmPlanThread[]): Promise<void> => {
+		const nextGoal = s.goal ? { title: s.title, line: s.goal } : s.plan?.goal;
+		s.plan = { ...(nextGoal ? { goal: nextGoal } : {}), threads: threads ? threads.map(normalizePlanThread) : (s.plan?.threads ?? []) };
+		await writePlanState(dir, s.plan);
 	};
+	const emptyEndSummary = (): SwarmEndSummary => ({ stoppedMembers: [], retainedIntegration: [], pendingIntegration: [], recoveryPaths: [] });
 
-	const requireActive = (): string => {
-		if (!active || !swarmDir) {
-			throw new Error(SWARM_INACTIVE_HINT);
-		}
-		return swarmDir;
-	};
-
-	const end = async (reason = "Swarm ended."): Promise<void> => {
+	const end = async (reason = "Swarm ended."): Promise<SwarmEndSummary> => {
 		if (endingPromise) return endingPromise;
-		if (!active) return;
-		// Serialize behind an in-progress start() so end() observes the fully
-		// registered swarm (lock, watcher, tools) instead of a half-built one.
+		if (!s.active && !startInFlight) return emptyEndSummary();
 		const pendingStart = startInFlight;
-		let run: Promise<void>;
-		run = (async () => {
+		const run = (async (): Promise<SwarmEndSummary> => {
 			if (pendingStart) await pendingStart.catch(() => undefined);
-			// Another end() may have finished while this one waited; only the first
-			// caller owns teardown.
-			if (endedGeneration === generation) return;
-			generation++;
-			endedGeneration = generation;
-			active = false;
-			const dirToRemove = swarmDir;
-			const lockToRelease = occupancyLock;
-			const toolsToRestore = savedActiveTools;
-			const activeRunIds: number[] = [];
-			const idleSessions: Array<{ sessionDir: string; sessionId?: string }> = [];
+			if (!s.active || endedGeneration === generation) return emptyEndSummary();
+			endedGeneration = ++generation;
+			s.active = false;
+			const { swarmDir: dirToRemove, occupancyLock: lockToRelease, savedActiveTools: toolsToRestore } = s;
+			const activeRunIds: number[] = [], stoppedMembers: string[] = [], idleSessions: Array<{ sessionDir: string; sessionId?: string }> = [], allRunIds = [...swarmRunIds];
 			for (const member of members.values()) {
 				if (member.activeRunId !== undefined) {
 					const thread = runtime.threads.get(member.activeRunId);
-					if (thread && !thread.retired) activeRunIds.push(member.activeRunId);
-				} else if (member.sessionDir) {
-					idleSessions.push({ sessionDir: member.sessionDir, sessionId: member.sessionId });
-				}
+					if (thread && !thread.retired) { activeRunIds.push(member.activeRunId); stoppedMembers.push(`@${member.name}`); }
+				} else if (member.sessionDir) idleSessions.push({ sessionDir: member.sessionDir, sessionId: member.sessionId });
 			}
+			if (reconcileTimer) { clearTimeout(reconcileTimer); reconcileTimer = undefined; }
+			closeWatcher();
+			for (const id of allRunIds) monitor.removeRun(id);
+			swarmRunIds.clear();
+			clearTracking();
+			notifyListeners();
 
-			if (reconcileTimer) {
-				clearTimeout(reconcileTimer);
-				reconcileTimer = undefined;
-			}
-			if (watcher) {
-				try { watcher.close(); } catch { /* ignore watcher close errors */ }
-				watcher = undefined;
-			}
-			// Let in-flight members.json writes and board reconciliation observe the
-			// finished generation before the directory disappears, so nothing
-			// recreates a zombie directory after removal.
-			await Promise.allSettled([persistInFlight, reconcileInFlight].filter((pending): pending is Promise<void> => pending !== undefined));
-
-			swarmDir = undefined;
-			occupancyLock = undefined;
-			savedActiveTools = undefined;
-			title = "Swarm";
-			goal = undefined;
-			done = false;
-			channels = {};
+			await Promise.allSettled([persist.inFlight(), reconcile.inFlight(), spawnRequests.inFlight()].filter((p): p is Promise<void> => p !== undefined));
+			s = freshState();
 			members.clear();
-			plan = undefined;
-			boardHead = 0;
-			coordinatorLastReadSeq = 0;
-			processedBoardSeq = 0;
-			lastCoordinatorWakeSeq = 0;
-			lastStallAlertKey = undefined;
 
-			if (activeRunIds.length > 0 && runtime.sessionActive) {
-				await stopThreads(runtime, activeRunIds, reason).catch(() => undefined);
-			}
-			for (const session of idleSessions) {
-				try {
-					removeSessionArtifact(session.sessionDir, session.sessionId);
-					runtime.sessionDirs.delete(session.sessionDir);
-				} catch {
-					/* best-effort */
-				}
-			}
-
+			const stopped = activeRunIds.length && runtime.sessionActive ? await stopThreads(runtime, activeRunIds, reason).catch(() => undefined) : undefined;
+			const recoveryPaths = stopped?.completionResults.filter((r) => r.integrationStatus === "retained").flatMap((r) => [r.integrationPatchPath, r.integrationWorktreePath].filter((v): v is string => Boolean(v))) ?? [];
+			for (const id of allRunIds) monitor.removeRun(id);
+			for (const session of idleSessions) cleanupSessionDir(session.sessionDir, session.sessionId);
 			lockToRelease?.release();
 			if (dirToRemove) {
 				try {
 					const safeRoot = getSubagentsRoot(runtime.configPath);
-					// Fail closed: only remove our own directory below a verified (non-symlink,
-					// same-owner) storage root.
-					if (isPathInside(safeRoot, dirToRemove) && probeTrustedStorageRoot(safeRoot)) {
-						await rm(dirToRemove, { recursive: true, force: true }).catch(() => undefined);
-					}
-				} catch {
-					/* fail-closed if subagents root cannot be verified */
-				}
+					if (isPathInside(safeRoot, dirToRemove) && probeTrustedStorageRoot(safeRoot)) await rm(dirToRemove, { recursive: true, force: true }).catch(() => undefined);
+				} catch { /* fail-closed if subagents root cannot be verified */ }
 			}
-
-			restoreTools(toolsToRestore);
+			if (toolsToRestore && runtime.sessionActive && typeof pi.setActiveTools === "function") pi.setActiveTools(toolsToRestore);
 			notifyListeners();
+			return { stoppedMembers, retainedIntegration: stopped?.retainedIntegration ?? [], pendingIntegration: stopped?.pendingIntegration ?? [], recoveryPaths };
 		})();
 		endingPromise = run;
-		try {
-			await run;
-		} finally {
-			if (endingPromise === run) endingPromise = undefined;
-		}
+		try { return await run; } finally { if (endingPromise === run) endingPromise = undefined; }
 	};
+	runtime.shutdownHooks.push(async () => { await end("Parent session shut down."); });
 
-	runtime.shutdownHooks.push(() => end("Parent session shut down."));
-
-	const start = async (
-		ctx: ExtensionContext,
-		options: { title?: string; goal?: string; threads?: SwarmPlanThread[] } = {},
-	): Promise<SwarmSnapshot> => {
+	const start = async (ctx: ExtensionContext, options: SwarmTitlePlanInput = {}): Promise<SwarmSnapshot> => {
 		lastCtx = ctx;
-		if (active && swarmDir) {
-			if (options.title !== undefined || options.goal !== undefined || options.threads !== undefined) {
-				return setTitleAndPlan({ title: options.title, goal: options.goal, threads: options.threads });
-			}
-			return getSnapshot();
-		}
+		if (s.active && s.swarmDir) return options.title !== undefined || options.goal !== undefined || options.threads !== undefined ? setTitleAndPlan(options) : getSnapshot();
 		if (startInFlight) return startInFlight;
 		const run = (async (): Promise<SwarmSnapshot> => {
-		if (endingPromise) await endingPromise;
-		if (active && swarmDir) return getSnapshot();
-		ensureSafeSubagentsRoot(runtime.configPath);
-		const swarmRoot = join(getProjectRoot(runtime.configPath, ctx.cwd), "swarm");
-		const dir = await createOwnedTempDir(swarmRoot, SWARM_DIR_PREFIX);
-		const lock = acquireDirectoryOccupancyLock(dir, ".active-" + process.pid + "-swarm.lock");
-		let started = false;
-		try {
-		const nowIso = new Date().toISOString();
-
-		swarmDir = dir;
-		occupancyLock = lock;
-		active = true;
-		goal = options.goal?.trim() || undefined;
-		title = options.title?.trim() || (goal ? deriveTitle(goal) : "Swarm");
-		done = false;
-		channels = {
-			[DEFAULT_CHANNEL]: { creator: "coordinator", createdAt: nowIso },
-		};
-		members.clear();
-		plan = undefined;
-		boardHead = 0;
-		coordinatorLastReadSeq = 0;
-		processedBoardSeq = 0;
-		lastCoordinatorWakeSeq = 0;
-		lastStallAlertKey = undefined;
-
-		await writeFile(join(dir, BOARD_FILE_NAME), "", { flag: "a" });
-		if (options.threads !== undefined || goal !== undefined) {
-			plan = {
-				...(goal ? { goal: { title, line: goal } } : {}),
-				threads: (options.threads ?? []).map((t) => ({
-					id: t.id.trim(),
-					title: t.title.trim(),
-					goal: t.goal.trim(),
-					members: t.members.map((m) => m.trim().toLowerCase()).filter(Boolean),
-				})),
-			};
-			await writePlanState(dir, plan);
-		}
-		await persistMembers();
-
-		try {
-			watcher = watch(dir, (_eventType, fileName) => {
-				if (!fileName || fileName === BOARD_FILE_NAME) scheduleReconcile();
-			});
-			watcher.on("error", () => { /* watcher errors are non-fatal; onSettled and explicit ops reconcile too */ });
-			watcher.unref?.();
-		} catch {
-			watcher = undefined;
-		}
-
-		generation++;
-			started = true;
-			runtime.swarmProjects.add(ctx.cwd);
-			activateSwarmTools();
-		notifyListeners();
-			return getSnapshot();
-		} finally {
-			if (!started) {
-				// Roll back every resource acquired above so a failed start never leaks
-				// a lock, a directory, or a half-active swarm.
-				if (watcher) {
-					try { watcher.close(); } catch { /* ignore */ }
-					watcher = undefined;
-				}
-				active = false;
-				swarmDir = undefined;
-				occupancyLock = undefined;
-				savedActiveTools = undefined;
-				members.clear();
-				channels = {};
-				plan = undefined;
-				lock.release();
-				await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+			if (endingPromise) await endingPromise;
+			if (s.active && s.swarmDir) return getSnapshot();
+			ensureSafeSubagentsRoot(runtime.configPath);
+			const dir = await createOwnedTempDir(join(getProjectRoot(runtime.configPath, ctx.cwd), "swarm"), SWARM_DIR_PREFIX);
+			const lock = acquireDirectoryOccupancyLock(dir, `.active-${process.pid}-swarm.lock`);
+			let started = false;
+			try {
+				const nextGoal = options.goal?.trim() || undefined;
+				s = { ...freshState(), active: true, swarmDir: dir, occupancyLock: lock, title: options.title?.trim() || (nextGoal ? deriveTitle(nextGoal) : "Swarm"), goal: nextGoal, channels: { [DEFAULT_CHANNEL]: { creator: "coordinator", createdAt: new Date().toISOString() } } };
+				members.clear(); swarmRunIds.clear();
+				await writeFile(join(dir, BOARD_FILE_NAME), "", { flag: "a" });
+				if (options.threads !== undefined || s.goal !== undefined) await updatePlan(dir, options.threads ?? []);
+				await persist.run();
+				try {
+					watcher = watch(dir, (_e, file) => { if (!file || file === BOARD_FILE_NAME || file === "requests") scheduleReconcile(); });
+					watcher.on("error", () => {});
+					watcher.unref?.();
+				} catch { watcher = undefined; }
+				generation++; started = true;
+				trackProjectCwd(ctx.cwd);
+				activateSwarmTools();
+				notifyListeners();
+				return getSnapshot();
+			} finally {
+				if (!started) { closeWatcher(); s = freshState(); members.clear(); clearTracking(); lock.release(); await rm(dir, { recursive: true, force: true }).catch(() => undefined); }
 			}
-		}
 		})();
 		startInFlight = run;
-		try {
-			return await run;
-		} finally {
-			if (startInFlight === run) startInFlight = undefined;
-		}
+		try { return await run; } finally { if (startInFlight === run) startInFlight = undefined; }
 	};
 
 	const setTitleAndPlan = async (input: SwarmTitlePlanInput): Promise<SwarmSnapshot> => {
 		const dir = requireActive();
-		if (input.title !== undefined && input.title.trim()) {
-			title = input.title.trim();
-		}
-		if (input.goal !== undefined) {
-			goal = input.goal.trim() || undefined;
-		}
-		if (input.threads !== undefined || input.goal !== undefined) {
-			const nextGoal = goal ? { title, line: goal } : plan?.goal;
-			plan = {
-				...(nextGoal ? { goal: nextGoal } : {}),
-				threads: input.threads
-					? input.threads.map((t) => ({
-						id: t.id.trim(),
-						title: t.title.trim(),
-						goal: t.goal.trim(),
-						members: t.members.map((m) => m.trim().toLowerCase()).filter(Boolean),
-					}))
-					: (plan?.threads ?? []),
-			};
-			await writePlanState(dir, plan);
-		}
-		await persistMembers();
-		notifyListeners();
+		if (input.title?.trim()) s.title = input.title.trim();
+		if (input.goal !== undefined) s.goal = input.goal.trim() || undefined;
+		if (input.threads !== undefined || input.goal !== undefined) await updatePlan(dir, input.threads);
+		await commitState();
 		return getSnapshot();
 	};
 
-
-	/** A verifier by role, or by the canonical name coordinators give it. */
-	const isVerifierMember = (member: SwarmMemberInternal): boolean =>
-		member.role === "verifier" || member.name === "verifier";
-
-	/** Every swarm keeps one nitpicking verifier. When the coordinator adds
-	 * authors first, a standing read-only verifier joins without a run and wakes
-	 * on the first @mention; an explicit verifier of the same name replaces it. */
-	const createStandingVerifier = (ctx: ExtensionContext): SwarmMemberInternal => {
+	const createStandingVerifier = (ctx: ExtensionContext, config?: SubagentsConfig): SwarmMemberInternal => {
 		let name = "verifier";
-		for (let index = 2; members.has(name); index++) name = "verifier-" + index;
-		return {
-			name,
-			role: "verifier",
-			state: "waiting",
-			cwd: resolve(ctx.cwd, "."),
-			isolation: "shared",
-			explicitIsolation: false,
-			channels: [DEFAULT_CHANNEL],
-			brief: STANDING_VERIFIER_BRIEF,
-			lastReadSeq: 0,
-			lastPostSeq: 0,
-			lastMentionedSeq: 0,
-			createdAt: new Date().toISOString(),
-			pendingWake: false,
-			autoVerifier: true,
-		};
+		for (let i = 2; members.has(name); i++) name = `verifier-${i}`;
+		const resolved = config ? resolveVerifierModel(config, ctx) : undefined;
+		return makeMember({
+			name, role: "verifier", state: "waiting", cwd: resolve(ctx.cwd, "."), isolation: "shared", explicitIsolation: false,
+			channels: [DEFAULT_CHANNEL], brief: STANDING_VERIFIER_BRIEF, createdAt: new Date().toISOString(), autoVerifier: true,
+			...(resolved?.ref ? { effectiveModel: resolved.ref } : {}), ...(resolved?.thinkingLevel ? { thinking: resolved.thinkingLevel } : {}),
+		});
 	};
 
-	const addMember = async (
+	const resolveForkSource = (rawFork: string): { name: string; file: string; sessionId: string } => {
+		const name = normalizeMemberName(rawFork), source = members.get(name);
+		if (!source) throw new Error(`Cannot fork unknown member "@${name}".`);
+		if (isActiveState(source.state)) throw new Error(`Cannot fork "@${name}" while it is ${source.state}; wait until it is waiting or failed.`);
+		if (source.state === "retired") throw new Error(`Cannot fork retired member "@${name}"; its retained session was removed.`);
+		if (!source.sessionDir || !source.sessionId) throw new Error(`Member "@${name}" has no retained session to fork.`);
+		const file = findSessionFile(source.sessionDir, source.sessionId);
+		if (!file) throw new Error(`Retained session file for "@${name}" is no longer available on disk.`);
+		return { name, file, sessionId: source.sessionId };
+	};
 
-		input: SwarmAddMemberInput,
-		ctx: ExtensionContext,
-	): Promise<{ members: SwarmMemberView[]; posts: BoardPost[]; failures: string[]; autoVerifier?: SwarmMemberView }> => {
+	const addMember = async (input: SwarmAddMemberInput, ctx: ExtensionContext): Promise<{ members: SwarmMemberView[]; posts: BoardPost[]; failures: string[]; autoVerifier?: SwarmMemberView }> => {
 		const dir = requireActive();
 		lastCtx = ctx;
-		const role = input.role ?? "worker";
-		const brief = input.brief.trim();
+		const addGen = generation, role = input.role ?? "worker", brief = input.brief.trim();
 		if (!brief) throw new Error("Brief must contain non-whitespace text.");
+		const baseName = normalizeMemberName(input.name), baseErr = validateMemberName(baseName);
+		if (baseErr) throw new Error(baseErr);
 
-		const baseName = input.name.trim().toLowerCase();
-		const baseError = validateMemberName(baseName);
-		if (baseError) throw new Error(baseError);
-
-		let specs: Array<{ name: string; briefText: string }>;
+		let specs = [{ name: baseName, briefText: brief }];
 		if (input.tasks !== undefined) {
-			if (!Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > MAX_CONCURRENT_SUBAGENTS) {
-				throw new Error("tasks must contain between 1 and " + MAX_CONCURRENT_SUBAGENTS + " non-empty items.");
-			}
-			specs = input.tasks.map((slice, index) => {
-				const trimmed = slice.trim();
-				if (!trimmed) throw new Error("tasks[" + index + "] must not be blank.");
-				const shardName = baseName + "-" + (index + 1);
-				const shardErr = validateMemberName(shardName);
-				if (shardErr) throw new Error(shardErr);
-				return {
-					name: shardName,
-					briefText: brief + "\n\nSlice " + (index + 1) + "/" + input.tasks!.length + ":\n" + trimmed,
-				};
+			if (!Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > MAX_CONCURRENT_SUBAGENTS) throw new Error(`tasks must contain between 1 and ${MAX_CONCURRENT_SUBAGENTS} non-empty items.`);
+			specs = input.tasks.map((slice, idx) => {
+				const trimmed = slice.trim(), name = `${baseName}-${idx + 1}`, err = validateMemberName(name);
+				if (!trimmed) throw new Error(`tasks[${idx}] must not be blank.`);
+				if (err) throw new Error(err);
+				return { name, briefText: `${brief}\n\nSlice ${idx + 1}/${input.tasks!.length}:\n${trimmed}` };
 			});
-		} else {
-			specs = [{ name: baseName, briefText: brief }];
 		}
-
-
 		for (const spec of specs) {
 			const existing = members.get(spec.name);
-			// A never-run standing verifier yields its name to an explicit member.
-			const yields = existing?.autoVerifier === true && existing.state === "waiting" && !existing.sessionId;
-			if (existing && !yields) {
-				throw new Error(
-					existing.state === "retired"
-						? 'Member "@' + spec.name + '" was already retired; retired names cannot be reused.'
-						: 'Member "@' + spec.name + '" already exists (' + existing.state + ").",
-				);
-			}
+			if (existing && !isIdleStandingVerifier(existing)) throw new Error(existing.state === "retired" ? `Member "@${spec.name}" was already retired; retired names cannot be reused.` : `Member "@${spec.name}" already exists (${existing.state}).`);
 		}
-
-		if (role !== "worker" && input.isolation === "worktree") {
-			throw new Error('Member "@' + baseName + '" has the read-only role "' + role + '"; worktree isolation is available only for worker members.');
-		}
-		const explicitIsolation = role === "worker" && input.isolation !== undefined;
-		const isolation: "shared" | "worktree" = role === "worker" ? (input.isolation ?? "worktree") : "shared";
-
-		const requestedChannels = [...new Set((input.channels ?? []).map((ch) => ch.trim().toLowerCase()).filter(Boolean))];
+		if (role !== "worker" && input.isolation === "worktree") throw new Error(`Member "@${baseName}" has the read-only role "${role}"; worktree isolation is available only for worker members.`);
+		const explicitIsolation = role === "worker" && input.isolation !== undefined, isolation: "shared" | "worktree" = role === "worker" ? (input.isolation ?? "worktree") : "shared";
+		const requestedChannels = [...new Set((input.channels ?? []).map(normalizeChannelName).filter(Boolean))];
 		for (const ch of requestedChannels) {
-			const chErr = validateChannelName(ch);
-			if (chErr) throw new Error(chErr);
-			const meta = channels[ch];
-			if (!meta) throw new Error('Unknown channel "#' + ch + '". Create it first via swarm({ action: "channel", op: "create", channel: "' + ch + '" }).');
-			if (meta.archived) throw new Error('Channel "#' + ch + '" is archived.');
+			parseChannel(ch);
+			const meta = s.channels[ch];
+			if (!meta) throw new Error(`Unknown channel "#${ch}". Create it first via swarm({ action: "channel", op: "create", channel: "${ch}" }).`);
+			if (meta.archived) throw new Error(`Channel "#${ch}" is archived.`);
 		}
-		const memberChannels = [DEFAULT_CHANNEL, ...requestedChannels.filter((ch) => ch !== DEFAULT_CHANNEL)];
-		const primaryChannel = requestedChannels[0] ?? DEFAULT_CHANNEL;
+		const memberChannels = [DEFAULT_CHANNEL, ...requestedChannels.filter((ch) => ch !== DEFAULT_CHANNEL)], primaryChannel = requestedChannels[0] ?? DEFAULT_CHANNEL;
 
-		let validatedModel: string | undefined;
+		let validatedModel: string | undefined, validatedThinking: ThinkingLevel | undefined = input.thinking;
+		const loadedConfig = await loadConfig(runtime.configPath).catch(() => undefined);
 		if (input.model?.trim()) {
-			const ref = input.model.trim();
-			const found = findModelByRef(availableModelsInScope(ctx), ref);
-			if (!found) {
-				throw new Error('Model "' + ref + '" is unavailable in this session. ' + unavailableModelHint(ref, ctx));
-			}
-			validatedModel = found.provider + "/" + found.id;
+			const found = requireModel(ctx, input.model.trim());
+			validatedModel = `${found.provider}/${found.id}`;
+			if (validatedThinking) validatedThinking = clampThinkingLevel(found, validatedThinking) as ThinkingLevel;
+		} else if (role === "verifier" && loadedConfig) {
+			const vRoute = resolveVerifierModel(loadedConfig, ctx);
+			if (vRoute.unavailableSelectedRef) throw new Error(verifierUnavailableMsg(vRoute.unavailableSelectedRef, vRoute.unavailableReason, ctx));
 		}
 
-		const memberCwd = resolve(ctx.cwd, input.cwd ?? ".");
-		let forkName: string | undefined;
-		let forkSourceFile: string | undefined;
-		let forkSourceSessionId: string | undefined;
-		if (input.fork?.trim()) {
-			forkName = input.fork.trim().toLowerCase();
-			const source = members.get(forkName);
-			if (!source) throw new Error('Cannot fork unknown member "@' + forkName + '".');
-			if (source.state === "working" || source.state === "queued") {
-				throw new Error('Cannot fork "@' + forkName + '" while it is ' + source.state + "; wait until it is waiting or failed.");
-			}
-			if (source.state === "retired") {
-				throw new Error('Cannot fork retired member "@' + forkName + '"; its retained session was removed.');
-			}
-			if (!source.sessionDir || !source.sessionId) {
-				throw new Error('Member "@' + forkName + '" has no retained session to fork.');
-			}
-			const file = findSessionFile(source.sessionDir, source.sessionId);
-			if (!file) {
-				throw new Error('Retained session file for "@' + forkName + '" is no longer available on disk.');
-			}
-			forkSourceFile = file;
-			forkSourceSessionId = source.sessionId;
-		}
+		const memberCwd = resolve(ctx.cwd, input.cwd ?? "."), fork = input.fork?.trim() ? resolveForkSource(input.fork) : undefined;
+		const copiedDirs: string[] = [], created: SwarmMemberInternal[] = [], replacedStanding = new Map<string, SwarmMemberInternal>(), posts: BoardPost[] = [], failures: string[] = [];
+		let createdStandingVerifier: SwarmMemberInternal | undefined;
+		const postAuthor = input.requestedBy ? normalizeMemberName(input.requestedBy) : "coordinator";
 
-		const copiedDirs: string[] = [];
-		const created: SwarmMemberInternal[] = [];
-		const posts: BoardPost[] = [];
-		const failures: string[] = [];
 		try {
-			const sessionsRoot = join(getProjectRoot(runtime.configPath, memberCwd), "sessions");
-			const nowIso = new Date().toISOString();
+			const sessionsRoot = join(getProjectRoot(runtime.configPath, memberCwd), "sessions"), nowIso = new Date().toISOString();
 			for (const spec of specs) {
-				let sessionDir: string | undefined;
-				let sessionId: string | undefined;
-				if (forkSourceFile && forkSourceSessionId) {
-					const copyDir = await createOwnedTempDir(sessionsRoot, SESSION_DIR_PREFIX);
-					copiedDirs.push(copyDir);
-					await copyFile(forkSourceFile, join(copyDir, basename(forkSourceFile)));
-					sessionDir = copyDir;
-					sessionId = forkSourceSessionId;
-					runtime.retainSession({ sessionDir, sessionId });
+				let session: { sessionDir: string; sessionId: string } | undefined;
+				if (fork) {
+					const sessionDir = await createOwnedTempDir(sessionsRoot, SESSION_DIR_PREFIX);
+					copiedDirs.push(sessionDir);
+					await copyFile(fork.file, join(sessionDir, basename(fork.file)));
+					session = { sessionDir, sessionId: fork.sessionId };
+					runtime.retainSession(session);
 				}
-
-				// Adopt the standing verifier in place when the coordinator names its own.
-				const standing = members.get(spec.name);
-				const member: SwarmMemberInternal = standing?.autoVerifier === true && standing.state === "waiting" && !standing.sessionId
-					? standing
-					: {
-						name: spec.name,
-						role,
-						state: "queued",
-						cwd: memberCwd,
-						isolation,
-						explicitIsolation,
-						channels: [...memberChannels],
-						brief: spec.briefText,
-						lastReadSeq: 0,
-						lastPostSeq: 0,
-						lastMentionedSeq: 0,
-						createdAt: nowIso,
-						pendingWake: false,
-					};
-				member.role = role;
-				member.state = "queued";
-				member.cwd = memberCwd;
-				member.isolation = isolation;
-				member.explicitIsolation = explicitIsolation;
-				member.channels = [...memberChannels];
-				member.brief = spec.briefText;
-				member.lastReadSeq = 0;
-				member.lastPostSeq = 0;
-				member.lastMentionedSeq = 0;
-				member.modelOverride = validatedModel;
-				member.effectiveModel = validatedModel;
-				member.thinking = input.thinking;
-				member.pendingWake = false;
-				member.lastError = undefined;
-				member.autoVerifier = false;
-				if (sessionId && sessionDir) {
-					member.sessionId = sessionId;
-					member.sessionDir = sessionDir;
-				}
+				const existing = members.get(spec.name);
+				if (isIdleStandingVerifier(existing)) replacedStanding.set(spec.name, existing!);
+				const member = makeMember({
+					name: spec.name, role, state: "queued", cwd: memberCwd, isolation, explicitIsolation, channels: [...memberChannels],
+					brief: spec.briefText, createdAt: existing?.createdAt ?? nowIso, modelOverride: validatedModel, effectiveModel: validatedModel,
+					thinking: validatedThinking, autoVerifier: false, ...(input.isHelper ? { isHelper: true } : {}), ...(input.requestedBy ? { requestedBy: postAuthor } : {}), ...(session ?? {}),
+				});
 				members.set(member.name, member);
+				if (session) syncMemberSessionTracking(member);
 				created.push(member);
 			}
-			done = false;
-			await persistMembers();
-
-			// Child processes append to the same board. Route every post that landed
-			// since our last pass before advancing the cursor, so a brief posted by
-			// the coordinator can never skip an unread @mention from a member.
-			await reconcileBoard();
-			for (const member of created) {
-				const post = await appendBoardPost(dir, {
-					from: "coordinator",
-					text: "@" + member.name + " " + member.brief,
-					channel: primaryChannel,
-				});
-				posts.push(post);
-				if (post.seq > boardHead) boardHead = post.seq;
-				advanceOwnPost(post);
-				member.lastReadSeq = post.seq;
-				member.lastMentionedSeq = post.seq;
+			// Register standing verifier before launching workers so Turn-1 prompts know its @name.
+			if (role !== "verifier" && !liveMembers().some(isVerifierMember)) {
+				createdStandingVerifier = createStandingVerifier(ctx, loadedConfig);
+				members.set(createdStandingVerifier.name, createdStandingVerifier);
 			}
-			await persistMembers();
-			notifyListeners();
+			trackProjectCwd(memberCwd);
+			s.done = false;
+			await persist.run();
+			await withBoardSync(async () => {
+				if (!s.active || s.swarmDir !== dir || generation !== addGen) return;
+				await reconcileBoardInternal();
+				for (const member of created) {
+					const post = await appendBoardPost(dir, { from: postAuthor, text: `@${member.name} ${member.brief}`, channel: primaryChannel });
+					posts.push(post);
+					if (postAuthor === "coordinator") await syncOwnPost(dir, post);
+					else {
+						await reconcileGapBefore(dir, post.seq);
+						const requester = members.get(postAuthor);
+						if (requester && post.seq > requester.lastPostSeq) requester.lastPostSeq = post.seq;
+					}
+					member.lastReadSeq = member.lastMentionedSeq = post.seq;
+				}
+			});
+			await commitState();
 		} catch (error) {
-			for (const member of created) members.delete(member.name);
-			for (const copyDir of copiedDirs) {
-				runtime.sessionDirs.delete(copyDir);
-				await rm(copyDir, { recursive: true, force: true }).catch(() => undefined);
+			for (const m of created) {
+				const prior = replacedStanding.get(m.name);
+				if (prior) members.set(m.name, prior); else members.delete(m.name);
+				if (m.trackedSessionPath) runtime.swarmSessions.delete(m.trackedSessionPath);
 			}
-			await persistMembers();
+			if (createdStandingVerifier) members.delete(createdStandingVerifier.name);
+			for (const copyDir of copiedDirs) { runtime.sessionDirs.delete(copyDir); await rm(copyDir, { recursive: true, force: true }).catch(() => undefined); }
+			await persist.run();
 			throw error;
 		}
-
-		// Launch outside the creation rollback block: once a shard has started, its
-		// siblings' launch failures must not delete members or sessions that are
-		// already in use. Each failure is reported instead.
-		for (let i = 0; i < created.length; i++) {
+		for (let i = 0; i < created.length && s.active && generation === addGen; i++) {
 			const member = created[i]!;
-			const post = posts[i]!;
 			try {
-				const outcome = await wakeMember(member, {
-					initialPost: post,
-					forkedFrom: forkName,
-					ctx,
-					allowFromQueued: true,
-				});
-				if (!outcome.started && outcome.error) {
-					failures.push("@" + member.name + ": " + outcome.error);
-				}
-			} catch (error) {
-				member.state = "failed";
-				member.lastError = errorMessage(error);
-				failures.push("@" + member.name + ": " + member.lastError);
-			}
+				const outcome = await wakeMember(member, { initialPost: posts[i], forkedFrom: fork?.name, ctx, allowFromQueued: true });
+				if (!outcome.started && outcome.error) failures.push(`@${member.name}: ${outcome.error}`);
+			} catch (error) { member.state = "failed"; member.lastError = errorMessage(error); failures.push(`@${member.name}: ${member.lastError}`); }
 		}
-
-		await persistMembers();
-		let autoVerifier: SwarmMemberView | undefined;
-		if (role !== "verifier" && ![...members.values()].some((m) => isVerifierMember(m) && m.state !== "retired")) {
-			const verifier = createStandingVerifier(ctx);
-			members.set(verifier.name, verifier);
-			await persistMembers();
-			notifyListeners();
-			autoVerifier = toMemberView(verifier);
-		}
-		return {
-			members: created.map(toMemberView),
-			posts,
-			failures,
-			...(autoVerifier ? { autoVerifier } : {}),
-		};
+		await commitState();
+		return { members: created.map(toMemberView), posts, failures, ...(createdStandingVerifier ? { autoVerifier: toMemberView(createdStandingVerifier) } : {}) };
 	};
 
 	const switchMemberModel = async (input: SwarmModelSwitchInput, ctx: ExtensionContext): Promise<SwarmMemberView> => {
 		requireActive();
 		lastCtx = ctx;
-		const memberName = input.name.trim().toLowerCase();
-		const member = members.get(memberName);
-		if (!member) throw new Error('Unknown swarm member "@' + memberName + '".');
-		if (member.state !== "waiting" && member.state !== "failed") {
-			throw new Error('Cannot switch model for "@' + memberName + '" while it is ' + member.state + "; wait until it is waiting or failed.");
-		}
-		const trimmedModel = input.model?.trim();
-		if (trimmedModel) {
-			const found = findModelByRef(availableModelsInScope(ctx), trimmedModel);
-			if (!found) {
-				throw new Error('Model "' + trimmedModel + '" is unavailable in this session. ' + unavailableModelHint(trimmedModel, ctx));
-			}
-			member.modelOverride = found.provider + "/" + found.id;
-			member.effectiveModel = member.modelOverride;
-		} else {
-			member.modelOverride = undefined;
-			member.effectiveModel = undefined;
-		}
-		if (input.thinking !== undefined) {
-			member.thinking = input.thinking;
-		} else if (!trimmedModel) {
-			member.thinking = undefined;
-		}
-		await persistMembers();
-		notifyListeners();
+		const member = requireMember(input.name);
+		if (member.state !== "waiting" && member.state !== "failed") throw new Error(`Cannot switch model for "@${member.name}" while it is ${member.state}; wait until it is waiting or failed.`);
+		const models = availableModelsInScope(ctx), trimmed = input.model?.trim();
+		let modelObj = ctx.model;
+		if (trimmed) {
+			const found = requireModel(ctx, trimmed, models);
+			member.modelOverride = member.effectiveModel = `${found.provider}/${found.id}`;
+			modelObj = found;
+		} else if (input.model !== undefined || input.thinking === undefined) member.modelOverride = member.effectiveModel = undefined;
+		else if (member.modelOverride) modelObj = findModelByRef(models, member.modelOverride) ?? ctx.model;
+		if (input.thinking !== undefined) member.thinking = modelObj ? (clampThinkingLevel(modelObj, input.thinking) as ThinkingLevel) : input.thinking;
+		else if (input.model === undefined || !trimmed) member.thinking = undefined;
+		else if (member.thinking && modelObj) member.thinking = clampThinkingLevel(modelObj, member.thinking) as ThinkingLevel;
+		await commitState();
+		if (input.resume) await postAsCoordinator(`@${member.name} Switched model to ${member.modelOverride ?? "role default"}${member.thinking ? ` (thinking ${member.thinking})` : ""}; resume your task.`, primaryChannelFor(member.channels, s.channels), ctx);
 		return toMemberView(member);
 	};
 
 	const retireMember = async (name: string): Promise<SwarmMemberView> => {
 		requireActive();
-		const memberName = name.trim().toLowerCase();
-		const member = members.get(memberName);
-		if (!member) throw new Error('Unknown swarm member "@' + memberName + '".');
+		const member = requireMember(name);
 		if (member.state === "retired") return toMemberView(member);
 		if (isVerifierMember(member)) {
-			const remaining = [...members.values()].filter((m) => m !== member && m.state !== "retired");
-			if (remaining.length > 0 && !remaining.some(isVerifierMember)) {
-				throw new Error('A swarm must keep a verifier: "@' + memberName + '" is the only one left. Add another verifier before retiring it.');
-			}
+			const remaining = liveMembers().filter((m) => m !== member);
+			if (remaining.length && !remaining.some(isVerifierMember)) throw new Error(`A swarm must keep a verifier: "@${member.name}" is the only one left. Add another verifier before retiring it.`);
 		}
-
-		const runId = member.activeRunId;
-		member.state = "retired";
-		member.pendingWake = false;
-		member.activeRunId = undefined;
-
-		if (runId !== undefined && runtime.sessionActive) {
-			await stopThreads(runtime, [runId], "Swarm member @" + memberName + " retired.").catch(() => undefined);
-		}
-		if (member.sessionDir) {
-			try {
-				removeSessionArtifact(member.sessionDir, member.sessionId);
-				runtime.sessionDirs.delete(member.sessionDir);
-			} catch {
-				/* best-effort */
-			}
-			member.sessionDir = undefined;
-			member.sessionId = undefined;
-		}
-		await persistMembers();
-		notifyListeners();
+		const { activeRunId, runId } = member;
+		Object.assign(member, { state: "retired", pendingWake: false, deferredWakePosts: [], activeRunId: undefined });
+		if (activeRunId !== undefined && runtime.sessionActive) await stopThreads(runtime, [activeRunId], `Swarm member @${member.name} retired.`).catch(() => undefined);
+		if (runId !== undefined) monitor.removeRun(runId);
+		if (member.sessionDir) { cleanupSessionDir(member.sessionDir, member.sessionId); member.sessionDir = member.sessionId = undefined; }
+		syncMemberSessionTracking(member);
+		await commitState();
 		return toMemberView(member);
 	};
 
 	const channelOp = async (input: SwarmChannelOpInput): Promise<string> => {
 		requireActive();
 		if (input.op === "list") {
-			const lines = Object.entries(channels).map(([chName, meta]) => {
-				const subs = [...members.values()]
-					.filter((m) => m.state !== "retired" && m.channels.includes(chName))
-					.map((m) => "@" + m.name);
+			return Object.entries(s.channels).map(([chName, meta]) => {
+				const subs = liveMembers().filter((m) => m.channels.includes(chName)).map((m) => `@${m.name}`);
 				const flags = [meta.archived ? "archived" : undefined, meta.topic].filter(Boolean).join(" · ");
-				return "#" + chName + (flags ? " (" + flags + ")" : "") + " — subscribers: " + (subs.length ? subs.join(", ") : "none");
-			});
-			return lines.join("\n") || "#main";
+				return `#${chName}${flags ? ` (${flags})` : ""} — subscribers: ${subs.length ? subs.join(", ") : "none"}`;
+			}).join("\n") || "#main";
 		}
-
-		const channel = input.channel?.trim().toLowerCase() ?? "";
-		const chErr = validateChannelName(channel);
-		if (chErr) throw new Error(chErr);
-
+		const channel = parseChannel(input.channel ?? "");
+		let message: string;
 		if (input.op === "create") {
-			if (channels[channel]) throw new Error('Channel "#' + channel + '" already exists.');
-			channels[channel] = {
-				...(input.topic?.trim() ? { topic: input.topic.trim() } : {}),
-				creator: "coordinator",
-				createdAt: new Date().toISOString(),
-			};
-			await persistMembers();
-			notifyListeners();
-			return "Created channel #" + channel + (channels[channel]!.topic ? " — " + channels[channel]!.topic : "") + ".";
+			if (s.channels[channel]) throw new Error(`Channel "#${channel}" already exists.`);
+			const topic = input.topic?.trim();
+			s.channels[channel] = { ...(topic ? { topic } : {}), creator: "coordinator", createdAt: new Date().toISOString() };
+			message = `Created channel #${channel}${topic ? ` — ${topic}` : ""}.`;
+		} else {
+			const meta = s.channels[channel];
+			if (!meta) throw new Error(`Unknown channel "#${channel}".`);
+			if (input.op === "archive") {
+				if (channel === DEFAULT_CHANNEL) throw new Error("Cannot archive #main.");
+				meta.archived = true;
+				message = `Archived channel #${channel}.`;
+			} else if (input.op === "subscribe" || input.op === "unsubscribe") {
+				const member = requireMember(input.name ?? "");
+				if (member.state === "retired") throw new Error(`Member "@${member.name}" is retired.`);
+				if (input.op === "subscribe") {
+					if (meta.archived) throw new Error(`Cannot subscribe to archived channel "#${channel}".`);
+					if (!member.channels.includes(channel)) member.channels.push(channel);
+					message = `Subscribed @${member.name} to #${channel}.`;
+				} else {
+					if (channel === DEFAULT_CHANNEL) throw new Error("Cannot unsubscribe from #main.");
+					member.channels = member.channels.filter((ch) => ch !== channel);
+					message = `Unsubscribed @${member.name} from #${channel}.`;
+				}
+			} else throw new Error(`Unsupported channel op: ${String(input.op)}`);
 		}
-
-		const meta = channels[channel];
-		if (!meta) throw new Error('Unknown channel "#' + channel + '".');
-
-		if (input.op === "archive") {
-			if (channel === DEFAULT_CHANNEL) throw new Error("Cannot archive #main.");
-			meta.archived = true;
-			await persistMembers();
-			notifyListeners();
-			return "Archived channel #" + channel + ".";
-		}
-
-		const memberName = input.name?.trim().toLowerCase() ?? "";
-		const member = members.get(memberName);
-		if (!member) throw new Error('Unknown swarm member "@' + memberName + '".');
-		if (member.state === "retired") throw new Error('Member "@' + memberName + '" is retired.');
-
-		if (input.op === "subscribe") {
-			if (meta.archived) throw new Error('Cannot subscribe to archived channel "#' + channel + '".');
-			if (!member.channels.includes(channel)) member.channels.push(channel);
-			await persistMembers();
-			notifyListeners();
-			return "Subscribed @" + memberName + " to #" + channel + ".";
-		}
-
-		if (input.op === "unsubscribe") {
-			if (channel === DEFAULT_CHANNEL) throw new Error("Cannot unsubscribe from #main.");
-			member.channels = member.channels.filter((ch) => ch !== channel);
-			await persistMembers();
-			notifyListeners();
-			return "Unsubscribed @" + memberName + " from #" + channel + ".";
-		}
-
-		throw new Error("Unsupported channel op: " + String(input.op));
+		await commitState();
+		return message;
 	};
 
-	const postAsCoordinator = async (
-		text: string,
-		channel?: string,
-		ctx?: ExtensionContext,
-	): Promise<{ post: BoardPost; wokeMembers: string[]; queuedMembers: string[]; markedDone: boolean }> => {
-		const dir = requireActive();
+	const listModels = (ctx: ExtensionContext, options: { all?: boolean } = {}): string => {
+		const inScope = availableModelsInScope(ctx), mainRef = currentModelRef(ctx), inScopeRefs = new Set(inScope.map((m) => `${m.provider}/${m.id}`));
+		const formatRow = (model: (typeof inScope)[number], outOfScope = false): string => {
+			const ref = `${model.provider}/${model.id}`, levels = supportedThinkingLevels(model), ctxWin = formatContextWindow(model.contextWindow);
+			const tags = [ref === mainRef ? "main" : undefined, outOfScope ? "outside /scoped-models" : undefined].filter(Boolean);
+			const meta = [levels.length ? `thinking: ${levels.join("/")}` : undefined, ctxWin ? `ctx ${ctxWin}` : undefined, tags.length ? `[${tags.join(", ")}]` : undefined].filter(Boolean);
+			return `- ${ref}${meta.length ? ` · ${meta.join(" · ")}` : ""}`;
+		};
+		const lines = inScope.length ? [`Selectable models (${inScope.length}):`, ...inScope.map((m) => formatRow(m))] : ["No selectable models are currently available in this session."];
+		if (options.all) {
+			const extras = ctx.modelRegistry.getAvailable().filter((m) => !inScopeRefs.has(`${m.provider}/${m.id}`));
+			if (extras.length) lines.push("", `Out-of-scope registry models (${extras.length}):`, ...extras.map((m) => formatRow(m, true)));
+		}
+		return lines.join("\n");
+	};
+
+	const getUnverifiedWorkerReason = (): string | undefined => {
+		const live = liveMembers(), workers = live.filter((m) => m.role === "worker" && (m.runId !== undefined || m.lastPostSeq > 0));
+		if (!workers.length) return undefined;
+		const latestWorker = Math.max(0, ...workers.map((w) => w.lastPostSeq)), verifiers = live.filter(isVerifierMember);
+		const latestVerifier = Math.max(0, ...verifiers.map((v) => v.lastPostSeq));
+		if (latestVerifier > 0 && (latestWorker === 0 || latestVerifier >= latestWorker)) return undefined;
+		const target = verifiers[0] ? `@${verifiers[0].name}` : "@verifier";
+		return `Worker deliverables have not been reviewed by ${target} yet. Tag ${target} via swarm_post to verify inside the Swarm before ending, or pass force: true to end without verification.`;
+	};
+	const postAsCoordinator = async (text: string, channel?: string, ctx?: ExtensionContext, options?: { noWake?: boolean }) => {
+		const dir = requireActive(), trimmed = text.trim();
 		if (ctx) lastCtx = ctx;
-		const trimmed = text.trim();
 		if (!trimmed) throw new Error("Post text must not be empty.");
-		const targetChannel = channel?.trim().toLowerCase() || DEFAULT_CHANNEL;
-		const chErr = validateChannelName(targetChannel);
-		if (chErr) throw new Error(chErr);
-		const meta = channels[targetChannel];
-		if (!meta) throw new Error('Unknown channel "#' + targetChannel + '".');
-		if (meta.archived) throw new Error('Channel "#' + targetChannel + '" is archived and read-only.');
-
-		// Route every member post that landed since the last pass first, so the
-		// cursor never skips an unread @mention and our own post is handled exactly
-		// once below.
-		await reconcileBoard();
-		const post = await appendBoardPost(dir, {
-			from: "coordinator",
-			text: trimmed,
-			channel: targetChannel,
+		const targetChannel = channel?.trim() ? parseChannel(channel) : DEFAULT_CHANNEL, meta = s.channels[targetChannel];
+		if (!meta) throw new Error(`Unknown channel "#${targetChannel}".`);
+		if (meta.archived) throw new Error(`Channel "#${targetChannel}" is archived and read-only.`);
+		let post!: BoardPost, wokeMembers: string[] = [], queuedMembers: string[] = [], markedDone = false;
+		const warnings: string[] = [];
+		await withBoardSync(async () => {
+			await reconcileBoardInternal();
+			post = await appendBoardPost(dir, { from: "coordinator", text: trimmed, channel: targetChannel });
+			await syncOwnPost(dir, post);
+			s.lastStallAlertKey = undefined;
+			warnings.push(...findInvalidMentionWarnings(post, { members: [...members.values()], channels: s.channels }));
+			const hasMentions = post.all || post.mentions.length > 0 || post.channelMentions.length > 0;
+			if (/\[done\]/iu.test(post.text) && !hasMentions) {
+				s.done = markedDone = true;
+				const unverified = getUnverifiedWorkerReason();
+				if (unverified) warnings.push(unverified);
+				await persist.run();
+			} else if (s.done && hasMentions && !options?.noWake) { s.done = false; await persist.run(); }
+			if (!options?.noWake) ({ wokeMembers, queuedMembers } = await routePosts([post], ctx));
+			else notifyListeners();
 		});
-		if (post.seq > boardHead) boardHead = post.seq;
-		advanceOwnPost(post);
-		lastStallAlertKey = undefined;
-
-		const hasMentions = post.all || post.mentions.length > 0 || post.channelMentions.length > 0;
-		let markedDone = false;
-		if (/\[done\]/iu.test(post.text) && !hasMentions) {
-			done = true;
-			markedDone = true;
-			await persistMembers();
-		} else if (done && hasMentions) {
-			done = false;
-			await persistMembers();
-		}
-
-		const { wokeMembers, queuedMembers } = await routePosts([post], ctx);
-		return { post, wokeMembers, queuedMembers, markedDone };
+		return { post, wokeMembers, queuedMembers, markedDone, warnings };
 	};
-
-	const readAsCoordinator = async (
-		opts: Pick<ReadBoardOptions, "since" | "seqs" | "channel" | "limit"> = {},
-	): Promise<ReadBoardResult> => {
-		const dir = requireActive();
-		const res = await readBoard(dir, opts);
-		if (res.head > boardHead) boardHead = res.head;
-		if ((!opts.seqs || opts.seqs.length === 0) && (!opts.channel || opts.channel === "*")) {
-			coordinatorLastReadSeq = Math.max(coordinatorLastReadSeq, Math.min(res.lastReturnedSeq, res.head));
-			notifyListeners();
-		}
+	const readAsCoordinator = async (opts: Pick<ReadBoardOptions, "since" | "seqs" | "channel" | "from" | "limit" | "tail"> = {}): Promise<ReadBoardResult> => {
+		const dir = requireActive(), channel = opts.channel ? normalizeChannelName(opts.channel) : undefined, from = opts.from ? normalizeMemberName(opts.from) : undefined;
+		const res = await readBoard(dir, { ...opts, channel, from });
+		if (res.head > s.boardHead) s.boardHead = res.head;
+		if (!opts.seqs?.length && (!channel || channel === "*") && !from && !opts.tail) { s.coordinatorLastReadSeq = Math.max(s.coordinatorLastReadSeq, Math.min(res.lastReturnedSeq, res.head)); notifyListeners(); }
 		return res;
 	};
 
 	const formatCompactStatus = (): string => {
 		const snap = getSnapshot();
 		if (!snap.active) return "Swarm mode is not active.";
-		const live = snap.members.filter((m) => m.state !== "retired");
-		const working = live.filter((m) => m.state === "working" || m.state === "queued").length;
-		const waiting = live.filter((m) => m.state === "waiting").length;
-		const failed = live.filter((m) => m.state === "failed").length;
-		const header = [
-			"Swarm: " + snap.title + (snap.done ? " [done]" : ""),
-			"board #" + snap.head + " (" + snap.unreadByCoordinator + " unread)",
-			working + " working · " + waiting + " waiting" + (failed ? " · " + failed + " failed" : ""),
-		].join(" | ");
+		const { working, waiting, failed } = countSwarmMemberStates(snap.members.filter((m) => m.state !== "retired"));
+		const threadLines = snap.plan?.threads.length ? [`Threads: ${snap.plan.threads.map((t) => `${t.id}${t.status ? `[${t.status}]` : ""} ${t.title}${t.members.length ? ` (${t.members.map((m) => `@${m}`).join(",")})` : ""}`).join(" · ")}`] : [];
 		const roster = snap.members.map((m) => {
-			const parts = [
-				"@" + m.name + " [" + m.role + "] " + m.state,
-				m.model ? m.model : undefined,
-				m.channels.map((c) => "#" + c).join(","),
-				"read:#" + m.lastReadSeq + " post:#" + m.lastPostSeq,
-				m.activity ? "(" + m.activity + ")" : undefined,
-				m.lastError ? "err: " + formatTaskSummary(m.lastError, 80, false) : undefined,
-			].filter(Boolean);
-			return "- " + parts.join(" · ");
+			const thread = m.runId !== undefined ? runtime.threads.get(m.runId) : undefined;
+			const wt = m.isolation === "worktree" && thread?.lastResult ? formatWorktreeStatus(thread.lastResult.integrationStatus, thread.lastResult.integrationApplied) : undefined;
+			return `- ${[`@${m.name} [${m.role}] ${m.state}`, m.model, m.thinking ? `think:${m.thinking}` : undefined, wt, m.channels.map((c) => `#${c}`).join(","), `read:#${m.lastReadSeq} post:#${m.lastPostSeq}`, m.deferredPosts ? `${m.deferredPosts} held` : undefined, m.activity ? `(${m.activity})` : undefined, m.lastError ? `err: ${formatTaskSummary(m.lastError, 80, false)}` : undefined].filter(Boolean).join(" · ")}`;
 		});
 		return [
-			header,
-			...(snap.goal ? ["Goal: " + snap.goal] : []),
-			"Channels: " + Object.entries(snap.channels).map(([c, meta]) => "#" + c + (meta.archived ? " (archived)" : "")).join(", "),
+			`Swarm: ${snap.title}${snap.done ? " [done]" : ""} | board #${snap.head} (${snap.unreadByCoordinator} unread) | ${working} working · ${waiting} waiting${failed ? ` · ${failed} failed` : ""}`,
+			...(snap.goal ? [`Goal: ${snap.goal}`] : []), ...threadLines,
+			`Channels: ${Object.entries(snap.channels).map(([c, meta]) => `#${c}${meta.archived ? " (archived)" : ""}`).join(", ")}`,
 			...(roster.length ? roster : ["- (no members yet)"]),
 		].join("\n");
 	};
 
-	const status = async (): Promise<{ snapshot: SwarmSnapshot; text: string }> => {
-		requireActive();
-		await reconcileBoard();
-		return { snapshot: getSnapshot(), text: formatCompactStatus() };
+	const formatMemberStatus = async (memberName: string): Promise<string> => {
+		const member = requireMember(memberName), view = toMemberView(member);
+		const thread = member.runId !== undefined ? runtime.threads.get(member.runId) : undefined;
+		const runView = member.runId !== undefined ? monitor.findRun(member.runId) : undefined;
+		const elapsed = member.runId !== undefined ? (monitor.getElapsedMs(member.runId) ?? thread?.elapsedMs ?? 0) : 0;
+		const lr = thread?.lastResult, wt = lr?.integrationStatus ? formatWorktreeStatus(lr.integrationStatus, lr.integrationApplied) : undefined;
+		const trail = [...(runView?.recentActivity ?? [])], liveAct = runView?.activity ?? view.activity;
+		if (liveAct && trail.at(-1) !== liveAct) trail.push(liveAct);
+		const recent = s.swarmDir ? (await readBoard(s.swarmDir, { from: member.name, tail: 5, limit: 5 })).posts : [];
+		return [
+			`@${view.name} [${view.role}] · ${view.state}${elapsed > 0 ? ` · ${formatDuration(elapsed)}` : ""}`,
+			`  model: ${view.model ?? "role default"}${view.thinking ? ` · thinking ${view.thinking}` : ""}`,
+			`  isolation: ${view.isolation} · channels: ${view.channels.map((c) => `#${c}`).join(", ")} · cwd: ${view.cwd}`,
+			`  board: read #${view.lastReadSeq} · last post #${view.lastPostSeq} · unread ${view.unread}${view.deferredPosts ? ` · ${view.deferredPosts} held until worktree apply` : ""}`,
+			`  session: ${member.sessionDir && member.sessionId ? "retained" : "none"}${member.requestedBy ? ` · helper for @${member.requestedBy}` : ""}`,
+			...(wt ? [`  worktree: ${wt}`] : []),
+			...(lr?.integrationWorktreePath ? [`  recovery worktree: ${lr.integrationWorktreePath}`] : []),
+			...(lr?.integrationPatchPath ? [`  recovery patch: ${lr.integrationPatchPath}`] : []),
+			...(trail.length ? [`  activity: ${trail.slice(-5).join(" · ")}`] : []),
+			...(view.lastError ? [`  error: ${formatTaskSummary(view.lastError, 240, false)}`] : []),
+			...(recent.length ? ["  recent posts:", ...recent.map((p) => `    ${formatTaskSummary(formatBoardPost(p), 160, false)}`)] : []),
+		].join("\n");
 	};
 
 	return {
-		isActive: () => active,
-		getSwarmDir: () => swarmDir,
-		getSnapshot,
-		subscribe(listener) {
-			listeners.add(listener);
-			return () => { listeners.delete(listener); };
+		isActive: () => s.active, getSwarmDir: () => s.swarmDir, getSnapshot, getUnverifiedWorkerReason,
+		getCoordinatorGuardInfo: () => {
+			if (!s.active) return { active: false, verifiers: [], workers: [], members: [] };
+			const live = liveMembers();
+			return { active: true, verifiers: live.filter(isVerifierMember).map((m) => m.name), workers: live.filter((m) => m.role === "worker").map((m) => m.name), members: live.map((m) => m.name) };
 		},
-		setContext(ctx) {
-			lastCtx = ctx;
-		},
-		start,
-		end,
-		setTitleAndPlan,
-		addMember,
-		switchMemberModel,
-		retireMember,
-		channelOp,
-		postAsCoordinator,
-		readAsCoordinator,
-		status,
-		formatCompactStatus,
-		reconcileBoard,
+		subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+		setContext: (ctx) => { lastCtx = ctx; },
+		start, end, setTitleAndPlan, addMember, switchMemberModel, retireMember, channelOp,
+		listModels, postAsCoordinator, readAsCoordinator, formatCompactStatus, reconcileBoard: () => reconcile.run(),
+		status: async (name?: string) => { requireActive(); await reconcile.run(); return { snapshot: getSnapshot(), text: name?.trim() ? await formatMemberStatus(name) : formatCompactStatus() }; },
 	};
 }

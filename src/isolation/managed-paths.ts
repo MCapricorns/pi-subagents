@@ -1,40 +1,25 @@
 /** Canonical filesystem guards for paths read from the recovery manifest. */
-
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { getSubagentsRoot } from "../execution/spawn.ts";
 import { isMissingPathError } from "./temp-hygiene.ts";
 
-const WORKTREE_DIR_NAME = /^pi-subagent-worktree-.+$/i;
-const PROJECT_DIR_NAME = /^.+-[0-9a-f]{12}$/i;
+const WORKTREE_DIR_NAME = /^pi-subagent-worktree-.+$/i, PROJECT_DIR_NAME = /^.+-[0-9a-f]{12}$/i;
 
-export function comparablePath(path: string): string {
-	const normalized = resolve(path);
-	return process.platform === "win32" ? normalized.toLowerCase() : normalized;
-}
+export const comparablePath = (path: string): string => (process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path));
+export const isCanonicalAbsolute = (path: string): boolean => isAbsolute(path) && path === resolve(path);
+export const samePath = (left: string, right: string): boolean => comparablePath(left) === comparablePath(right);
+export const isFlatSessionsContainer = (sessionDir: string): boolean => basename(resolve(sessionDir)).toLowerCase() === "sessions";
 
-export function isCanonicalAbsolute(path: string): boolean {
-	return isAbsolute(path) && path === resolve(path);
-}
-
-export function samePath(left: string, right: string): boolean {
-	return comparablePath(left) === comparablePath(right);
-}
-
-/** Inspect a path with lstat (without following symlinks) so dangling links
- * cannot pass as missing and permission errors propagate fail-closed. */
-async function probePlainPath(path: string, kind: "directory" | "file"): Promise<"missing" | "valid" | "invalid"> {
+/** Fail-closed plain direct-child check: missing passes; symlinks/wrong kind fail; permission errors throw. */
+async function isOptionalPlainDirectChild(root: string, candidate: string, kind: "directory" | "file"): Promise<boolean> {
 	try {
-		const entry = await lstat(path);
-		if (entry.isSymbolicLink()) return "invalid";
-		return (kind === "directory" ? entry.isDirectory() : entry.isFile()) ? "valid" : "invalid";
+		const entry = await lstat(candidate);
+		if (entry.isSymbolicLink() || !(kind === "directory" ? entry.isDirectory() : entry.isFile())) return false;
 	} catch (error) {
-		if (isMissingPathError(error)) return "missing";
+		if (isMissingPathError(error)) return true;
 		throw error;
 	}
-}
-
-async function isDirectRealChild(root: string, candidate: string): Promise<boolean> {
 	try {
 		const [realRoot, realCandidate] = await Promise.all([realpath(root), realpath(candidate)]);
 		return samePath(dirname(realCandidate), realRoot);
@@ -44,79 +29,32 @@ async function isDirectRealChild(root: string, candidate: string): Promise<boole
 	}
 }
 
-async function isOptionalPlainDirectChild(
-	root: string,
-	candidate: string,
-	kind: "directory" | "file",
-): Promise<boolean> {
-	const status = await probePlainPath(candidate, kind);
-	if (status === "missing") return true;
-	if (status === "invalid") return false;
-	return isDirectRealChild(root, candidate);
-}
-
-async function isManagedDirectory(
-	root: string,
-	candidate: string,
-	namePattern: RegExp,
-): Promise<boolean> {
-	if (!isCanonicalAbsolute(candidate) || !samePath(dirname(candidate), root) || !namePattern.test(basename(candidate))) {
-		return false;
-	}
-	return isOptionalPlainDirectChild(root, candidate, "directory");
-}
-
-async function isManagedContainer(root: string, candidate: string, name: string): Promise<boolean> {
-	if (!samePath(candidate, join(root, name))) return false;
-	return isOptionalPlainDirectChild(root, candidate, "directory");
-}
-
 async function isTrustedRoot(root: string): Promise<boolean> {
 	try {
 		const entry = await lstat(root);
-		if (entry.isSymbolicLink() || !entry.isDirectory()) return false;
-		if (typeof process.getuid === "function" && entry.uid !== process.getuid()) return false;
-		return true;
+		return !entry.isSymbolicLink() && entry.isDirectory() && (typeof process.getuid !== "function" || entry.uid === process.getuid());
 	} catch (error) {
 		if (isMissingPathError(error)) return true;
 		throw error;
 	}
 }
 
-/** True when `sessionDir` is the fixed per-project `sessions/` container rather
- * than a dedicated per-run `pi-subagent-session-*` subdirectory. */
-export function isFlatSessionsContainer(sessionDir: string): boolean {
-	return basename(resolve(sessionDir)).toLowerCase() === "sessions";
-}
-
-/** Return a recovery group only when every persisted artifact has the fixed
- * `<root>/<project>/worktrees/<group>/{worktree,changes.patch}` shape. Existing
- * path components must also stay inside that shape after junction resolution. */
-export async function managedRecoveryGroup(
-	configPath: string,
-	paths: { worktreePath?: string; patchPath?: string },
-): Promise<string | undefined> {
-	if (paths.worktreePath && !isCanonicalAbsolute(paths.worktreePath)) return undefined;
-	if (paths.patchPath && !isCanonicalAbsolute(paths.patchPath)) return undefined;
-	const fromWorktree = paths.worktreePath ? dirname(paths.worktreePath) : undefined;
-	const fromPatch = paths.patchPath ? dirname(paths.patchPath) : undefined;
-	const group = fromWorktree ?? fromPatch;
-	if (!group || (fromWorktree && fromPatch && !samePath(fromWorktree, fromPatch))) return undefined;
-	if (paths.worktreePath && !samePath(paths.worktreePath, join(group, "worktree"))) return undefined;
-	if (paths.patchPath && !samePath(paths.patchPath, join(group, "changes.patch"))) return undefined;
-	const worktreesRoot = dirname(group);
-	const projectRoot = dirname(worktreesRoot);
-	const subagentsRoot = getSubagentsRoot(configPath);
-	if (!await isTrustedRoot(subagentsRoot)) return undefined;
-	if (!samePath(worktreesRoot, join(projectRoot, "worktrees")) || !samePath(dirname(projectRoot), subagentsRoot)) {
-		return undefined;
+/** Return a recovery group only when every path matches `<root>/<project>/worktrees/<group>/{worktree,changes.patch}`. */
+export async function managedRecoveryGroup(configPath: string, paths: { worktreePath?: string; patchPath?: string }): Promise<string | undefined> {
+	const { worktreePath, patchPath } = paths;
+	if ((worktreePath && !isCanonicalAbsolute(worktreePath)) || (patchPath && !isCanonicalAbsolute(patchPath))) return undefined;
+	const fromW = worktreePath ? dirname(worktreePath) : undefined, fromP = patchPath ? dirname(patchPath) : undefined;
+	const group = fromW ?? fromP;
+	if (!group || (fromW && fromP && !samePath(fromW, fromP))) return undefined;
+	if ((worktreePath && !samePath(worktreePath, join(group, "worktree"))) || (patchPath && !samePath(patchPath, join(group, "changes.patch")))) return undefined;
+	const worktreesRoot = dirname(group), projectRoot = dirname(worktreesRoot), subagentsRoot = getSubagentsRoot(configPath);
+	if (!await isTrustedRoot(subagentsRoot) || !samePath(worktreesRoot, join(projectRoot, "worktrees")) || !samePath(dirname(projectRoot), subagentsRoot)) return undefined;
+	if (!isCanonicalAbsolute(projectRoot) || !PROJECT_DIR_NAME.test(basename(projectRoot)) || !isCanonicalAbsolute(group) || !WORKTREE_DIR_NAME.test(basename(group))) return undefined;
+	for (const [parent, child, kind] of [
+		[subagentsRoot, projectRoot, "directory"], [projectRoot, worktreesRoot, "directory"], [worktreesRoot, group, "directory"],
+		...(worktreePath ? [[group, worktreePath, "directory"]] : []), ...(patchPath ? [[group, patchPath, "file"]] : []),
+	] as Array<[string, string, "directory" | "file"]>) {
+		if (!await isOptionalPlainDirectChild(parent, child, kind)) return undefined;
 	}
-	if (!await isManagedDirectory(subagentsRoot, projectRoot, PROJECT_DIR_NAME)) return undefined;
-	if (!await isManagedContainer(projectRoot, worktreesRoot, "worktrees")) return undefined;
-	if (!await isManagedDirectory(worktreesRoot, group, WORKTREE_DIR_NAME)) return undefined;
-	const [validWorktree, validPatch] = await Promise.all([
-		paths.worktreePath ? isOptionalPlainDirectChild(group, paths.worktreePath, "directory") : true,
-		paths.patchPath ? isOptionalPlainDirectChild(group, paths.patchPath, "file") : true,
-	]);
-	return validWorktree && validPatch ? group : undefined;
+	return group;
 }

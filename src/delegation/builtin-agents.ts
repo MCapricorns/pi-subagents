@@ -1,21 +1,6 @@
-/**
- * Built-in role definitions.
- *
- * The built-in roles ship as code and are the whole catalog: all are
- * always enabled and there are no user or project role files.
- *
- * Each role gets a short procedure and a handoff that main can review quickly.
- *
- * Worker prompts stay tool-agnostic: the host decides whether a writer
- * reaches its tools directly or through a script tool such as
- * codemode. Researcher receives only direct read-only tools.
- */
+/** Built-in role definitions (researcher and worker). */
 
-interface BuiltinAgentDefinition {
-	name: string;
-	description: string;
-	systemPrompt: string;
-}
+interface BuiltinAgentDefinition { name: string; description: string; systemPrompt: string }
 
 const LEAF_RESPONSIBILITIES = "Leave delegation, version bumps, commits, pushes, publishing, tags, and releases to main.";
 
@@ -61,15 +46,6 @@ Notes: assumptions, blockers, or decisions main needs. Omit if empty.
 `;
 
 export const BUILTIN_AGENTS: readonly BuiltinAgentDefinition[] = [
-	{
-		name: "researcher",
-		description:
-			"Read-only retrieval in code, Git diffs, docs, or the web; returns an answer with citations. No edits or shell commands.",
-		systemPrompt: RESEARCHER_SYSTEM_PROMPT,
-	},
-	{
-		name: "worker",
-		description: "Implements a bounded change with its tests and docs, runs the checks, and reports evidence.",
-		systemPrompt: WORKER_SYSTEM_PROMPT,
-	},
+	{ name: "researcher", description: "Read-only retrieval in code, Git diffs, docs, or the web; returns an answer with citations. No edits or shell commands.", systemPrompt: RESEARCHER_SYSTEM_PROMPT },
+	{ name: "worker", description: "Implements a bounded change with its tests and docs, runs the checks, and reports evidence.", systemPrompt: WORKER_SYSTEM_PROMPT },
 ];

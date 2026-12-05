@@ -1,226 +1,111 @@
-/**
- * Shared per-session runtime state for pi-subagents.
- *
- * The extension registers dispatch, read-only status, and messaging controls
- * that share the background queue, completion batcher, active logical threads,
- * and settled-results store.
- * `createRuntime` builds those once per extension load and hands the same object
- * to every registration site, so state stays in one place without globals.
- */
+/** Shared per-session runtime state for pi-subagents. */
 
 import type { ExtensionAPI, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { rm } from "node:fs/promises";
+import type { ThinkingLevel } from "../configuration/config.ts";
 import { BackgroundTaskQueue } from "../execution/background.ts";
-import {
-	createCompletionBatcher,
-	formatActiveRunsFooter,
-	formatCompletionMessage,
-	perModelTotals,
-	type CompletionBatcher,
-	type CompletionMessageItem,
-} from "./completion.ts";
-import { type ThinkingLevel } from "../configuration/config.ts";
-import { isRunActiveStatus, monitor, statusLabel } from "../presentation/monitor.ts";
 import type { RunControl, SteeringReceipt } from "../execution/run-control.ts";
 import { getSubagentsRoot, removeSessionArtifact, type SingleResult } from "../execution/spawn.ts";
 import { comparablePath, isFlatSessionsContainer } from "../isolation/managed-paths.ts";
 import { pruneEmptyProjectDirs, type DirectoryOccupancyLock } from "../isolation/temp-hygiene.ts";
 import { releaseWorktreeLock, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../isolation/worktree.ts";
+import { isRunActiveStatus, monitor, statusLabel } from "../presentation/monitor.ts";
+import { createCompletionBatcher, formatActiveRunsFooter, formatCompletionMessage, perModelTotals, type CompletionBatcher, type CompletionMessageItem } from "./completion.ts";
 
 export const CANCELLATION_STATS_ENTRY = "subagent-cancellation-stats";
-
 export type ThreadState = "queued" | "running" | "interrupting" | "completed" | "failed" | "stopped";
-
 export type ThreadLifecycleOperation = "stop" | "settle";
 
 export interface SubagentThread {
-	/** Stable manifest identity; display ids are local to a Pi window. */
-	durableId?: string;
-	id: number;
-	generation: number;
-	agentName: string;
-	task: string;
-	/** Caller-facing cwd in the original worktree. */
-	cwd: string;
-	/** Directory of the Pi session that dispatched this run. */
-	parentCwd?: string;
-	/** Actual child cwd (the equivalent path inside an isolated worktree). */
-	executionCwd: string;
-	thinkingLevel?: ThinkingLevel;
-	isolation: IsolationMode;
-	worktree?: WorktreeIsolation;
-	state: ThreadState;
-	control: RunControl;
-	/** Last child acknowledgement; queued delivery does not prove model execution. */
+	id: number; generation: number; durableId?: string;
+	agentName: string; task: string;
+	cwd: string; parentCwd?: string; executionCwd: string;
+	thinkingLevel?: ThinkingLevel; isolation: IsolationMode; worktree?: WorktreeIsolation;
+	state: ThreadState; control: RunControl;
 	lastSteering?: SteeringReceipt & { message: string };
-	queueController?: AbortController;
-	/** Resolves after the child, isolation finalization, and queue work fully quiesce. */
-	generationCompletion: Promise<void>;
-	/** Arbitration between asynchronous settlement and destructive stop. */
-	lifecycleVersion: number;
-	lifecycleOperation?: ThreadLifecycleOperation;
-	sessionId?: string;
-	sessionDir?: string;
-	elapsedMs: number;
-	/** Terminal or interrupted partial result; independent of the transient monitor row. */
-	lastResult?: SingleResult;
-	/** Retired by a destructive stop: its session is deleted and it cannot be continued. */
-	retired?: boolean;
-	/** Overlapping writers this queued run waits for, e.g. `#5 (src/a.ts)`. */
-	waitingFor?: string;
-	/** All owners finalize under the same per-repository worktree lock. */
+	queueController?: AbortController; generationCompletion: Promise<void>;
+	lifecycleVersion: number; lifecycleOperation?: ThreadLifecycleOperation;
+	sessionId?: string; sessionDir?: string;
+	elapsedMs: number; lastResult?: SingleResult;
+	retired?: boolean; waitingFor?: string;
 	finalizeIsolation: (generation: number, result?: SingleResult) => Promise<WorktreeFinalization | undefined>;
 }
 
 export interface SubagentRuntime {
-	configPath: string;
-	backgroundQueue: BackgroundTaskQueue;
-	/** Live parent tool names from ExtensionAPI, read again for each child launch. */
-	getActiveTools: () => string[];
-	/** Live metadata used to filter the tools reachable by each child. */
-	getToolInfos: () => ToolInfo[];
-	/** False after session_shutdown; guards delivery and queue work. */
-	sessionActive: boolean;
-	/** Cancelling a parent must not wake it again with old child results. */
-	suppressCompletions: boolean;
+	configPath: string; backgroundQueue: BackgroundTaskQueue;
+	getActiveTools: () => string[]; getToolInfos: () => ToolInfo[];
+	sessionActive: boolean; suppressCompletions: boolean;
 	discardCompletions: (preserveDeferred?: boolean) => void;
-	/** Hand held completions to the next user turn and return the number queued. */
 	deferPendingCompletions: () => number;
-	/** Route a run that already finished its child to the next user turn, even
-	 * while completions are suppressed: its result is real and must not be lost.
-	 * Returns true when newly deferred, false if already deferred. */
 	deferRunDelivery: (runId: number) => boolean;
-	/** Release delivery bookkeeping for a run retired before normal publication. */
 	releaseRunDelivery: (runId: number) => void;
-	/** Show optional terminal stats and queue the cancellation receipt for the next user turn. */
 	recordCancellation: (runIds: number[], stats?: string[]) => void;
-	/** Deliver a batch at the next safe parent turn boundary and wake an idle parent. */
 	sendCompletionGroup: (items: CompletionMessageItem[]) => void;
-	/** Claim the sole delivery route before a generation can settle. */
 	claimRunDelivery: (runId: number, route: "background" | "await") => void;
-	/** Publish a terminal completion through its claimed route. Immediate failures
-	 * flush older successful batches first. Accepts a lazy builder so suppressed
-	 * or awaited runs skip formatting and result artifact writes. */
-	publishRunCompletion: (
-		runId: number,
-		item: CompletionMessageItem | (() => CompletionMessageItem),
-		immediate: boolean,
-	) => void;
-	/** Mark awaited results as returned in the tool response. */
+	publishRunCompletion: (runId: number, item: CompletionMessageItem | (() => CompletionMessageItem), immediate: boolean) => void;
 	completeAwaitDelivery: (runIds: readonly number[]) => void;
-	/** Hand still-running awaited runs back to background delivery after an earlier run finishes. */
 	releaseAwaitToBackground: (runIds: readonly number[]) => void;
 	completionBatcher: CompletionBatcher<CompletionMessageItem>;
-	/** Final results keyed by run id, so a dispatch with wait: true can hand the
-	 * model the actual result in-turn instead of it sleeping/polling for a
-	 * wake-up message. */
 	settledRuns: Map<number, SingleResult>;
 	settledListeners: Map<number, Set<(result: SingleResult) => void>>;
-	/** Notified whenever any non-suppressed, non-deferred run publishes a completion,
-	 * so concurrent interactive waiters unblock as soon as the first run finishes. */
 	anySettledListeners: Set<(runId: number | undefined) => void>;
 	registerRunResult: (runId: number, result: SingleResult) => void;
-	/** Logical threads outlive process attempts and completed generations. */
 	threads: Map<number, SubagentThread>;
-	/** Session-teardown tasks that must run before runtime state is released. */
 	shutdownHooks: Array<() => Promise<void> | void>;
-	/** Every dedicated per-run session directory retained for this parent session. */
-	sessionDirs: Set<string>;
-	/** Working directories of the active Swarm mode, whose idle members hold no live thread. */
-	swarmProjects: Set<string>;
+	sessionDirs: Set<string>; swarmProjects: Set<string>; swarmSessions: Set<string>;
 	retainSession: (result: Pick<SingleResult, "sessionDir" | "sessionId">) => void;
-	/** Track active per-run occupancy locks so shutdown releases every handle cleanly. */
 	registerRunLock: (runId: number, lock: DirectoryOccupancyLock) => void;
 	releaseRunLock: (runId: number) => void;
-	/** Every result artifact written during this parent session. */
-	resultFiles: Set<string>;
-	retainResultFile: (path: string) => void;
-	/** Directories already notified about automatic shared fallback in this session. */
+	resultFiles: Set<string>; retainResultFile: (path: string) => void;
 	notifiedSharedFallbackDirs: Set<string>;
 	retireThreadSession: (thread: SubagentThread) => void;
-	/** Flip sessionActive off and release all session-scoped resources. */
 	shutdown: () => Promise<void>;
 }
 
-/** Build the active-runs footer from current monitor state at delivery time. */
 export function formatLiveActiveRunsFooter(): string {
-	const active = monitor
-		.getRuns()
-		.filter((run) => isRunActiveStatus(run.status))
-		.map((run) => {
-			const label = statusLabel(run);
-			return {
-				id: run.id,
-				agent: run.agent,
-				label: run.label,
-				...(label === "queued" ? { queued: true } : label === "starting" ? { starting: true } : {}),
-			};
-		});
-	return formatActiveRunsFooter(active);
+	return formatActiveRunsFooter(monitor.getRuns().filter((r) => isRunActiveStatus(r.status)).map((r) => {
+		const l = statusLabel(r);
+		return { id: r.id, agent: r.agent, label: r.label, ...(l === "queued" ? { queued: true } : l === "starting" ? { starting: true } : {}) };
+	}));
+}
+
+function invokeListeners<T>(listeners: Iterable<(arg: T) => void>, arg: T): void {
+	for (const fn of listeners) { try { fn(arg); } catch { /* listener errors must not disrupt delivery */ } }
 }
 
 export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRuntime {
 	const backgroundQueue = new BackgroundTaskQueue();
-	// Compaction reads the whole history, summarizes it, and replaces it. A
-	// completion injected into that window can be swallowed by the summary,
-	// silently losing a result a child spent minutes producing — so delivery is
-	// held until compaction settles (either outcome) instead.
+	// Hold completion delivery across compaction so summaries never swallow finished results.
 	let compactionInFlight = false;
 	let heldCompletions: CompletionMessageItem[] = [];
-
 	const runDeliveries = new Map<number, "background" | "await">();
 	const deferredRuns = new Set<number>();
 	const retainedFlatSessions = new Map<string, { sessionDir: string; sessionId: string }>();
 	const activeRunLocks = new Map<number, DirectoryOccupancyLock>();
-	const flatSessionKey = (sessionDir: string, sessionId: string): string => `${comparablePath(sessionDir)}|${sessionId}`;
-	const resultDetails = (items: readonly CompletionMessageItem[]) => {
+	const flatKey = (dir: string, id: string): string => `${comparablePath(dir)}|${id}`;
+
+	const sendResultMessage = (items: CompletionMessageItem[], suffix: string, deliverAs: "nextTurn" | "steer", triggerTurn: boolean): void => {
 		const totals = perModelTotals(items);
-		const resultFiles = items.flatMap((item) => item.resultFile ? [item.resultFile] : []);
-		return totals || resultFiles.length > 0
-			? { ...(totals ? { totals } : {}), ...(resultFiles.length > 0 ? { resultFiles } : {}) }
-			: undefined;
+		const resultFiles = items.flatMap((i) => (i.resultFile ? [i.resultFile] : []));
+		const details = totals || resultFiles.length > 0 ? { ...(totals ? { totals } : {}), ...(resultFiles.length > 0 ? { resultFiles } : {}) } : undefined;
+		pi.sendMessage({ customType: "subagent-result", content: formatCompletionMessage(items) + suffix, display: true, ...(details ? { details } : {}) }, { deliverAs, triggerTurn });
 	};
-	const notifyAnySettled = (runId: number | undefined): void => {
-		if (runtime.anySettledListeners.size === 0) return;
-		for (const listener of [...runtime.anySettledListeners]) {
-			try { listener(runId); } catch { /* listener errors must never break delivery */ }
-		}
-	};
-	const sendNextTurn = (items: CompletionMessageItem[]): void => {
-		if (!runtime.sessionActive || items.length === 0) return;
-		const details = resultDetails(items);
-		pi.sendMessage({
-			customType: "subagent-result",
-			content: formatCompletionMessage(items),
-			display: true,
-			...(details ? { details } : {}),
-		}, { deliverAs: "nextTurn", triggerTurn: false });
-	};
+	const sendNextTurn = (items: CompletionMessageItem[]): void => { if (runtime.sessionActive && items.length > 0) sendResultMessage(items, "", "nextTurn", false); };
+	const notifyAnySettled = (runId: number | undefined): void => { if (runtime.anySettledListeners.size > 0) invokeListeners([...runtime.anySettledListeners], runId); };
+
 	const runtime: SubagentRuntime = {
-		configPath,
-		backgroundQueue,
+		configPath, backgroundQueue,
 		getActiveTools: () => pi.getActiveTools(),
 		getToolInfos: () => pi.getAllTools(),
-		sessionActive: true,
-		suppressCompletions: false,
+		sessionActive: true, suppressCompletions: false,
 		recordCancellation: (runIds, stats) => {
 			if (!runIds.length) return;
 			let display = true;
-			if (stats) {
-				try {
-					// Custom entries render immediately and stay out of model context.
-					pi.appendEntry(CANCELLATION_STATS_ENTRY, stats);
-					display = false;
-				} catch {
-					/* Keep the next-turn receipt visible if the entry could not be saved. */
-				}
-			}
-			const targets = "runs " + runIds.map((id) => `#${id}`).join(", ");
+			if (stats) { try { pi.appendEntry(CANCELLATION_STATS_ENTRY, stats); display = false; } catch { /* keep receipt visible */ } }
 			pi.sendMessage({
 				customType: "subagent-cancelled",
-				content: `Parent cancellation stopped ${targets}. Do not restart cancelled work unless the user requests it. Partial edits and retained integration artifacts may remain; inspect them only if continuing the task.`,
-				display,
-				details: { runIds },
+				content: `Parent cancellation stopped runs ${runIds.map((id) => `#${id}`).join(", ")}. Do not restart cancelled work unless the user requests it. Partial edits and retained integration artifacts may remain; inspect them only if continuing the task.`,
+				display, details: { runIds },
 			}, { deliverAs: "nextTurn", triggerTurn: false });
 		},
 		discardCompletions: (preserveDeferred = false) => {
@@ -230,254 +115,111 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			if (!preserveDeferred) deferredRuns.clear();
 		},
 		deferPendingCompletions: () => {
-			// heldCompletions arrived earlier (held across compaction); batcher items are newer.
 			const pending = [...heldCompletions, ...runtime.completionBatcher.dispose()];
 			heldCompletions = [];
 			sendNextTurn(pending);
 			return pending.length;
 		},
-		deferRunDelivery: (runId) => {
-			if (deferredRuns.has(runId)) return false;
-			deferredRuns.add(runId);
-			return true;
-		},
-		releaseRunDelivery: (runId) => {
-			runDeliveries.delete(runId);
-			deferredRuns.delete(runId);
-		},
+		deferRunDelivery: (runId) => (deferredRuns.has(runId) ? false : (deferredRuns.add(runId), true)),
+		releaseRunDelivery: (runId) => { runDeliveries.delete(runId); deferredRuns.delete(runId); },
 		sendCompletionGroup: (items) => {
 			if (!runtime.sessionActive || runtime.suppressCompletions || items.length === 0) return;
-			// Direct (immediate-failure/stop) delivery must follow successes already
-			// held by the debounce batcher. A batcher's own emit sees an empty batch.
 			runtime.completionBatcher.flush();
-			if (compactionInFlight) {
-				heldCompletions.push(...items);
-				return;
-			}
-			// A result arriving for one run does not mean sibling runs are done.
-			// Computing this at delivery (emit) time — not when the item was
-			// pushed — reflects the current monitor state, since finishing runs
-			// are stamped terminal before their completion is pushed.
-			const details = resultDetails(items);
-			const message = {
-				customType: "subagent-result",
-				content: formatCompletionMessage(items) + formatLiveActiveRunsFooter(),
-				display: true,
-				...(details ? { details } : {}),
-			};
-			// Steer delivers after the current assistant turn's tool calls and before
-			// the next model call. A follow-up would wait for the whole parent run to
-			// settle, allowing completions and stop results to arrive after its final reply.
-			pi.sendMessage(message, { deliverAs: "steer", triggerTurn: true });
-			// Wake any interactive waiter that started after an earlier completion
-			// entered the debounce batcher so the steered result reaches main now.
-			notifyAnySettled(items.find((entry) => entry.runId !== undefined)?.runId);
+			if (compactionInFlight) { heldCompletions.push(...items); return; }
+			sendResultMessage(items, formatLiveActiveRunsFooter(), "steer", true);
+			notifyAnySettled(items.find((e) => e.runId !== undefined)?.runId);
 		},
-		claimRunDelivery: (runId, route) => {
-			runDeliveries.set(runId, route);
-		},
+		claimRunDelivery: (runId, route) => { runDeliveries.set(runId, route); },
 		publishRunCompletion: (runId, item, immediate) => {
-			const materialize = (): CompletionMessageItem => (typeof item === "function" ? item() : item);
-			if (deferredRuns.delete(runId)) {
-				runDeliveries.delete(runId);
-				sendNextTurn([materialize()]);
-				return;
-			}
+			const materialize = () => (typeof item === "function" ? item() : item);
+			if (deferredRuns.delete(runId)) { runDeliveries.delete(runId); sendNextTurn([materialize()]); return; }
 			if (runtime.suppressCompletions) { runDeliveries.delete(runId); return; }
-			if (runDeliveries.get(runId) === "await") {
-				notifyAnySettled(runId);
-				return;
-			}
+			if (runDeliveries.get(runId) === "await") { notifyAnySettled(runId); return; }
 			runDeliveries.delete(runId);
 			const resolved = materialize();
-			if (immediate) {
-				runtime.sendCompletionGroup([resolved]);
-			} else {
-				runtime.completionBatcher.push(resolved);
-				notifyAnySettled(runId);
-			}
+			if (immediate) runtime.sendCompletionGroup([resolved]);
+			else { runtime.completionBatcher.push(resolved); notifyAnySettled(runId); }
 		},
-		completeAwaitDelivery: (runIds) => {
-			for (const runId of runIds) {
-				if (runDeliveries.get(runId) === "await") runDeliveries.delete(runId);
-			}
-		},
-		releaseAwaitToBackground: (runIds) => {
-			for (const runId of runIds) {
-				if (runDeliveries.get(runId) === "await" && !runtime.settledRuns.has(runId)) {
-					runDeliveries.set(runId, "background");
-				}
-			}
-		},
-
+		completeAwaitDelivery: (runIds) => { for (const id of runIds) if (runDeliveries.get(id) === "await") runDeliveries.delete(id); },
+		releaseAwaitToBackground: (runIds) => { for (const id of runIds) if (runDeliveries.get(id) === "await" && !runtime.settledRuns.has(id)) runDeliveries.set(id, "background"); },
 		completionBatcher: undefined as unknown as CompletionBatcher<CompletionMessageItem>,
-		settledRuns: new Map<number, SingleResult>(),
-		settledListeners: new Map<number, Set<(result: SingleResult) => void>>(),
-		anySettledListeners: new Set<(runId: number | undefined) => void>(),
-		threads: new Map<number, SubagentThread>(),
-		shutdownHooks: [],
-		sessionDirs: new Set<string>(),
-		swarmProjects: new Set<string>(),
-		retainSession: (result) => {
-			if (!result.sessionDir) return;
-			if (isFlatSessionsContainer(result.sessionDir)) {
-				if (result.sessionId) {
-					retainedFlatSessions.set(flatSessionKey(result.sessionDir, result.sessionId), {
-						sessionDir: result.sessionDir,
-						sessionId: result.sessionId,
-					});
-				}
-				return;
-			}
-			runtime.sessionDirs.add(result.sessionDir);
+		settledRuns: new Map(), settledListeners: new Map(), anySettledListeners: new Set(), threads: new Map(),
+		shutdownHooks: [], sessionDirs: new Set(), swarmProjects: new Set(), swarmSessions: new Set(),
+		retainSession: ({ sessionDir, sessionId }) => {
+			if (!sessionDir) return;
+			if (isFlatSessionsContainer(sessionDir)) { if (sessionId) retainedFlatSessions.set(flatKey(sessionDir, sessionId), { sessionDir, sessionId }); }
+			else runtime.sessionDirs.add(sessionDir);
 		},
-		registerRunLock: (runId, lock) => {
-			activeRunLocks.get(runId)?.release();
-			activeRunLocks.set(runId, lock);
-		},
-		releaseRunLock: (runId) => {
-			const lock = activeRunLocks.get(runId);
-			if (!lock) return;
-			activeRunLocks.delete(runId);
-			lock.release();
-		},
-		resultFiles: new Set<string>(),
-		retainResultFile: (path) => {
-			if (path) runtime.resultFiles.add(path);
-		},
-		notifiedSharedFallbackDirs: new Set<string>(),
+		registerRunLock: (runId, lock) => { activeRunLocks.get(runId)?.release(); activeRunLocks.set(runId, lock); },
+		releaseRunLock: (runId) => { const lock = activeRunLocks.get(runId); if (lock) { activeRunLocks.delete(runId); lock.release(); } },
+		resultFiles: new Set(),
+		retainResultFile: (path) => { if (path) runtime.resultFiles.add(path); },
+		notifiedSharedFallbackDirs: new Set(),
 		retireThreadSession: (thread) => {
 			thread.retired = true;
 			if (!thread.sessionDir) return;
-			const sessionDir = thread.sessionDir;
-			const sessionId = thread.sessionId;
+			const { sessionDir, sessionId } = thread;
 			try {
 				removeSessionArtifact(sessionDir, sessionId);
-				if (isFlatSessionsContainer(sessionDir)) {
-					if (sessionId) retainedFlatSessions.delete(flatSessionKey(sessionDir, sessionId));
-				} else {
-					runtime.sessionDirs.delete(sessionDir);
-				}
-				thread.sessionDir = undefined;
-				thread.sessionId = undefined;
-			} catch {
-				/* best-effort; shutdown retries the still-retained artifact */
-			}
+				if (isFlatSessionsContainer(sessionDir)) { if (sessionId) retainedFlatSessions.delete(flatKey(sessionDir, sessionId)); }
+				else runtime.sessionDirs.delete(sessionDir);
+				thread.sessionDir = thread.sessionId = undefined;
+			} catch { /* shutdown retries still-retained artifacts */ }
 		},
 		registerRunResult: (runId, result) => {
 			runtime.settledRuns.set(runId, result);
 			const listeners = runtime.settledListeners.get(runId);
-			if (listeners) {
-				runtime.settledListeners.delete(runId);
-				for (const listener of listeners) {
-					try {
-						listener(result);
-					} catch {
-						/* listener errors must never break settling */
-					}
-				}
-			}
+			if (listeners) { runtime.settledListeners.delete(runId); invokeListeners(listeners, result); }
 		},
 		shutdown: async () => {
 			if (!runtime.sessionActive) return;
 			runtime.sessionActive = false;
 			const shutdownThreads = [...runtime.threads.values()];
 			const liveStates = new Set<ThreadState>(["queued", "running", "interrupting"]);
-			// Invalidate pending lifecycle claims synchronously before the first await.
-			// A generation already inside its settlement keeps its own claim: it
-			// finalizes its worktree and persists its own recovery record.
-			const interrupting = shutdownThreads.filter((thread) =>
-				!thread.retired &&
-				thread.lifecycleOperation !== "settle" &&
-				liveStates.has(thread.state),
-			);
-			for (const thread of shutdownThreads) {
-				if (thread.lifecycleOperation === "settle") continue;
-				thread.lifecycleVersion++;
-				thread.lifecycleOperation = "stop";
-				if (!thread.retired && liveStates.has(thread.state)) thread.state = "stopped";
+			// Claim stop synchronously before awaiting; settling threads keep ownership for recovery records.
+			const interrupting = shutdownThreads.filter((t) => !t.retired && t.lifecycleOperation !== "settle" && liveStates.has(t.state));
+			for (const t of shutdownThreads) {
+				if (t.lifecycleOperation === "settle") continue;
+				t.lifecycleVersion++;
+				t.lifecycleOperation = "stop";
+				if (!t.retired && liveStates.has(t.state)) t.state = "stopped";
 			}
 			runtime.completionBatcher.dispose();
-			// The parent session is gone; no window remains for buffered delivery.
 			heldCompletions = [];
 			compactionInFlight = false;
 			runtime.backgroundQueue.cancelAll();
-			// Quiesce child processes, in-flight stop/settlement finalizations, and
-			// owned queue work before deleting anything this session created.
 			await Promise.all([
-				...interrupting.map((thread) => thread.control.stop("Parent session shut down").catch(() => undefined)),
-				...shutdownThreads.map((thread) => thread.generationCompletion?.catch(() => undefined)),
+				...interrupting.map((t) => t.control.stop("Parent session shut down").catch(() => undefined)),
+				...shutdownThreads.map((t) => t.generationCompletion?.catch(() => undefined)),
 				runtime.backgroundQueue.waitForIdle(),
 			]);
-			// Nothing outlives the parent process: every session and result excerpt
-			// this session created is deleted now, whether or not its run finished.
-			// Retained integration-failure artifacts are not among them; the
-			// finalization persisted their recovery records, which keep them for a
-			// later session.
-			const deletions: Array<Promise<unknown>> = [];
-			for (const sessionDir of runtime.sessionDirs) {
-				if (isFlatSessionsContainer(sessionDir)) continue;
-				deletions.push(rm(sessionDir, { recursive: true, force: true }).catch(() => undefined));
-			}
-			for (const entry of retainedFlatSessions.values()) {
-				try {
-					removeSessionArtifact(entry.sessionDir, entry.sessionId);
-				} catch {
-					/* best-effort; the state-root sweep catches leftovers later */
-				}
-			}
-			for (const resultFile of runtime.resultFiles) {
-				deletions.push(rm(resultFile, { force: true }).catch(() => undefined));
-			}
-			await Promise.all([
-				...deletions,
-				Promise.allSettled(runtime.shutdownHooks.map((hook) => hook())),
-			]);
+			const deletions: Array<Promise<unknown>> = [
+				...[...runtime.sessionDirs].filter((d) => !isFlatSessionsContainer(d)).map((d) => rm(d, { recursive: true, force: true }).catch(() => undefined)),
+				...[...runtime.resultFiles].map((f) => rm(f, { force: true }).catch(() => undefined)),
+			];
+			for (const e of retainedFlatSessions.values()) { try { removeSessionArtifact(e.sessionDir, e.sessionId); } catch { /* swept later */ } }
+			await Promise.all([...deletions, Promise.allSettled(runtime.shutdownHooks.map((hook) => hook()))]);
 			for (const lock of activeRunLocks.values()) lock.release();
 			activeRunLocks.clear();
-			for (const thread of runtime.threads.values()) {
-				if (thread.worktree) releaseWorktreeLock(thread.worktree.tempDir);
-			}
+			for (const t of runtime.threads.values()) if (t.worktree) releaseWorktreeLock(t.worktree.tempDir);
 			pruneEmptyProjectDirs(getSubagentsRoot(runtime.configPath));
-			runtime.settledRuns.clear();
-			runtime.settledListeners.clear();
-			runtime.anySettledListeners.clear();
-			runDeliveries.clear();
-			deferredRuns.clear();
-			// Every session tracked here was deleted above.
-			runtime.sessionDirs.clear();
-			retainedFlatSessions.clear();
-			runtime.resultFiles.clear();
-			runtime.notifiedSharedFallbackDirs.clear();
-			runtime.threads.clear();
+			for (const c of [runtime.settledRuns, runtime.settledListeners, runtime.anySettledListeners, runDeliveries, deferredRuns, runtime.sessionDirs, runtime.swarmProjects, runtime.swarmSessions, retainedFlatSessions, runtime.resultFiles, runtime.notifiedSharedFallbackDirs, runtime.threads]) c.clear();
 			runtime.shutdownHooks = [];
 			monitor.clear();
 		},
 	};
 
-	// Hold delivery across compaction. `session_before_compact` opens the
-	// window; BOTH terminal events close it, because a failed or aborted
-	// compaction that never released would strand every held result forever.
-	pi.on("session_before_compact", () => {
-		compactionInFlight = true;
-	});
-	const releaseHeldCompletions = (): void => {
-		// Drain the debounce while the compaction gate is still closed so newer
-		// pending successes append after completions already held by that gate.
+	pi.on("session_before_compact", () => { compactionInFlight = true; });
+	const releaseHeld = (): void => {
 		runtime.completionBatcher.flush();
 		compactionInFlight = false;
-		if (heldCompletions.length === 0) return;
+		if (!heldCompletions.length) return;
 		const items = heldCompletions;
 		heldCompletions = [];
-		// Re-enter the normal path now that the gate is open so the active-runs
-		// footer reflects delivery time, not the moment the items were held.
 		runtime.sendCompletionGroup(items);
 	};
-	pi.on("session_compact", releaseHeldCompletions);
-	pi.on("session_compact_failed", releaseHeldCompletions);
-
-	runtime.completionBatcher = createCompletionBatcher<CompletionMessageItem>({
-		emit: runtime.sendCompletionGroup,
-	});
+	pi.on("session_compact", releaseHeld);
+	pi.on("session_compact_failed", releaseHeld);
+	runtime.completionBatcher = createCompletionBatcher<CompletionMessageItem>({ emit: runtime.sendCompletionGroup });
 	return runtime;
 }

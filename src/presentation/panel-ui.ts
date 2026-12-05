@@ -1,142 +1,47 @@
-/**
- * Unified keyboard-driven interactive panel for subagent runs and Swarm mode
- * (Alt+S / /subagents / /swarm board).
- */
+/** Unified keyboard-driven interactive panel for subagent runs and Swarm mode (Alt+S / /subagents / /swarm board). */
 
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
-	Key,
-	matchesKey,
-	truncateToWidth,
-	visibleWidth,
-	wrapTextWithAnsi,
-	type Component,
-	type KeybindingsManager,
-	type TUI,
+	Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi,
+	type Component, type KeybindingsManager, type TUI,
 } from "@earendil-works/pi-tui";
-import { getResultError, getResultOutput } from "../execution/spawn.ts";
+import { getResultError, getResultOutput, type SingleResult } from "../execution/spawn.ts";
 import type { IsolationMode } from "../isolation/worktree.ts";
 import type { SubagentThread } from "../lifecycle/runtime.ts";
 import { statusDisplayState } from "../lifecycle/thread-shared.ts";
-import { readAllBoardPostsSince, type BoardPost } from "../swarm/board.ts";
+import { countSwarmMemberStates, readAllBoardPostsSince, type BoardPost } from "../swarm/board.ts";
 import type { SwarmController, SwarmSnapshot } from "../swarm/controller.ts";
 import {
-	formatDuration,
-	formatElapsed,
-	formatTaskSummary,
-	formatWorktreeStatus,
-	isRunActiveStatus,
-	monitor,
-	resolveRunLabels,
-	statusIcon,
-	statusLabel,
-	type MonitorStore,
-	type RunIconStatus,
-	type RunView,
+	formatDuration, formatElapsed, formatTaskSummary, formatWorktreeStatus, hasTickingRuns,
+	isRunActiveStatus, monitor, resolveRunLabels, statusIcon, statusLabel,
+	type MonitorStore, type RunIconStatus, type RunView,
 } from "./monitor.ts";
 
 const VIEWPORT_ROWS = 16;
-const LIST_PAGE_STEP = 8;
-const EXPANDED_RESULT_MAX_BYTES = 64 * 1024;
-/** Newest posts shown in the Board tab and member details; older history stays on disk. */
-const BOARD_TAIL_POSTS = 400;
-const SEPARATOR = " · ";
+const SEP = " · ";
 const TAB_LABELS = ["1 Overview", "2 Board", "3 Members"] as const;
-/** The panel is its own card: a framed dialog on a tinted background, so it never blends into the transcript. */
-const CARD_BG = "toolPendingBg" as const;
-const HIGHLIGHT_BG = "selectedBg" as const;
-const FRAME_COLOR = "borderAccent" as const;
-const RULE_COLOR = "borderMuted" as const;
-const LIST_HINTS = [
-  "↑/↓ j/k move · Enter details · PgUp/PgDn · g/G · Esc/q close",
-  "↑/↓ move · Enter details · Esc close",
-  "↑↓ · Enter · Esc",
-] as const;
-const DETAIL_HINTS = [
-  "↑/↓ j/k scroll · PgUp/PgDn · g/G · Esc back",
-  "↑/↓ scroll · Esc back",
-  "↑↓ · Esc back",
-] as const;
-const SWARM_HINTS = [
-  "Tab/1-3 tabs · ↑/↓ j/k move · Enter details · g/G · Esc/q close",
-  "Tab/1-3 · ↑/↓ · Enter · Esc close",
-  "Tab · ↑↓ · Enter · Esc",
-] as const;
+const HINTS = {
+	list: ["↑/↓ j/k move · Enter details · PgUp/PgDn · g/G · Esc/q close", "↑/↓ move · Enter details · Esc close", "↑↓ · Enter · Esc"],
+	detail: ["↑/↓ j/k scroll · PgUp/PgDn · g/G · Esc back", "↑/↓ scroll · Esc back", "↑↓ · Esc back"],
+	swarm: ["Tab/1-3 tabs · ↑/↓ j/k move · Enter details · g/G · Esc/q close", "Tab/1-3 · ↑/↓ · Enter · Esc close", "Tab · ↑↓ · Enter · Esc"],
+	board: ["Tab/1-3 tabs · c channel · ↑/↓ j/k move · Enter details · g/G · Esc/q close", "Tab/1-3 · c channel · ↑/↓ · Enter · Esc", "Tab · c · ↑↓ · Enter · Esc"],
+} as const;
 
-interface CardGeometry {
-  width: number;
-  inset: number;
-  content: number;
-}
-
-interface PanelListModel {
-  title: string;
-  summary: string;
-  lines: string[];
-  blocks: SelectableBlock[];
-  selection: number;
-  count: number;
-  hints: readonly string[];
-}
-
-interface PanelDetailModel {
-  title: string;
-  summary: string;
-  body: string[];
-  hints: readonly string[];
-}
-
-export interface SubagentsPanelRuntime {
-	threads: ReadonlyMap<number, SubagentThread>;
-}
-
-type PanelSwarmController = Pick<
-	SwarmController,
-	"isActive" | "getSwarmDir" | "getSnapshot" | "subscribe" | "formatCompactStatus"
->;
-
+export interface SubagentsPanelRuntime { threads: ReadonlyMap<number, SubagentThread>; }
+type PanelSwarmController = Pick<SwarmController, "isActive" | "getSwarmDir" | "getSnapshot" | "subscribe" | "formatCompactStatus">;
 type SwarmMemberView = SwarmSnapshot["members"][number];
-
-type PanelDetail =
-	| { kind: "run"; runId: number }
-	| { kind: "post"; seq: number }
-	| { kind: "member"; memberName: string };
-
+type PanelDetail = { kind: "run"; runId: number } | { kind: "post"; seq: number } | { kind: "member"; memberName: string };
+type SelectableBlock = { startLine: number; endLine: number };
+type PanelListModel = { title: string; summary: string; lines: string[]; blocks: SelectableBlock[]; selection: number; count: number; hints: readonly string[] };
+type PanelDetailModel = { title: string; summary: string; body: string[]; hints: readonly string[] };
 interface PanelRunEntry {
-	id: number;
-	agent: string;
-	task: string;
-	label: string;
-	/** True when §label§ came from the caller (a Swarm "@member"). */
-	explicitLabel?: boolean;
-	stateLabel: string;
-	iconStatus: RunIconStatus;
-	priority: number;
-	order: number;
-	model?: string;
-	thinking?: string;
-	isolation?: IsolationMode;
-	isolationNote?: string;
-	integrationStatus?: RunView["integrationStatus"];
-	integrationApplied?: boolean;
-	integrationError?: string;
-	integrationWorktreePath?: string;
-	integrationPatchPath?: string;
-	cwd?: string;
-	executionCwd?: string;
-	elapsed: string;
-	activity?: string;
-	recentActivity: string[];
-	errorMessage?: string;
-	resultFile?: string;
-	inlineOutput?: string;
-}
-
-interface SelectableBlock {
-	startLine: number;
-	endLine: number;
+	id: number; agent: string; task: string; label: string; explicitLabel?: boolean;
+	stateLabel: string; iconStatus: RunIconStatus; priority: number; order: number;
+	model?: string; thinking?: string; isolation?: IsolationMode; integrationStatus?: RunView["integrationStatus"];
+	cwd?: string; executionCwd?: string; elapsed: string; activity?: string; recentActivity: string[];
+	errorMessage?: string; result?: SingleResult;
 }
 
 /** Read a saved result file safely up to 64 KiB (ANSI-stripped, UTF-8 boundary safe). */
@@ -145,353 +50,191 @@ export function readResultPreview(path: string): string {
 		const raw = stripVTControlCharacters(readFileSync(path, "utf8")).trimEnd();
 		if (!raw) return "(empty result file)";
 		const buf = Buffer.from(raw, "utf8");
-		if (buf.length <= EXPANDED_RESULT_MAX_BYTES) return raw;
-		let end = EXPANDED_RESULT_MAX_BYTES;
+		if (buf.length <= 64 * 1024) return raw;
+		let end = 64 * 1024;
 		while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
 		return `${buf.subarray(0, end).toString("utf8")}\n… (truncated at 64 KiB; open ${path} for full output)`;
-	} catch {
-		return `(result file no longer on disk: ${path})`;
-	}
+	} catch { return `(result file no longer on disk: ${path})`; }
 }
 
-function sanitizeMultiline(text: string): string {
-	return stripVTControlCharacters(text).replace(/\r\n?/gu, "\n").replace(/\t/gu, "  ");
-}
-
-/** Board posts carry ISO timestamps; rows and titles only need the time of day. */
-function shortPostTime(time: string | undefined): string | undefined {
-	if (!time) return undefined;
-	const match = /T(\d{2}:\d{2}:\d{2})/u.exec(time);
-	return match?.[1] ?? time;
-}
-
-function sanitizeInline(text: string): string {
-	return stripVTControlCharacters(text).replace(/\s+/gu, " ").trim();
-}
+const shortPostTime = (t?: string): string | undefined => (t ? /T(\d{2}:\d{2}:\d{2})/u.exec(t)?.[1] ?? t : undefined);
+const sanitizeInline = (t: string): string => stripVTControlCharacters(t).replace(/\s+/gu, " ").trim();
+const STATUS_COLORS: Record<RunIconStatus, "error" | "warning" | "accent" | "success" | "dim"> = {
+	failed: "error", interrupting: "warning", queued: "warning", running: "accent", done: "success", inactive: "dim",
+};
+const memberStateColor = (state: SwarmMemberView["state"]): "accent" | "error" | "success" | "dim" =>
+	state === "working" || state === "queued" ? "accent" : state === "failed" ? "error" : state === "waiting" ? "success" : "dim";
 
 function wrapPlainText(text: string, width: number, indent = ""): string[] {
 	if (width <= 0) return [];
-	const indentWidth = visibleWidth(indent);
-	const effectiveIndent = indentWidth < width ? indent : "";
-	const contentWidth = Math.max(1, width - visibleWidth(effectiveIndent));
+	const effective = visibleWidth(indent) < width ? indent : "";
+	const contentWidth = Math.max(1, width - visibleWidth(effective));
 	const out: string[] = [];
-	for (const rawLine of sanitizeMultiline(text).split("\n")) {
-		if (!rawLine) {
-			out.push("");
-			continue;
-		}
-		const wrapped = wrapTextWithAnsi(rawLine, contentWidth);
-		for (const part of wrapped) {
-			out.push(effectiveIndent + part);
-		}
+	for (const raw of stripVTControlCharacters(text).replace(/\r\n?/gu, "\n").replace(/\t/gu, "  ").split("\n")) {
+		if (!raw) { out.push(""); continue; }
+		for (const part of wrapTextWithAnsi(raw, contentWidth)) out.push(effective + part);
 	}
 	return out;
 }
+const wrapFg = (theme: Theme, color: "dim" | "error" | "warning", text: string, width: number, indent = "  "): string[] =>
+	wrapPlainText(text, width, indent).map((l) => theme.fg(color, l));
 
-/** Left text plus an already-styled telemetry block on the right, both fitted to `width`. */
 function splitRow(left: string, right: string, width: number): string {
-	const rightWidth = visibleWidth(right);
-	const budget = width - rightWidth - 2;
-	if (!right || budget < Math.min(24, Math.ceil(width / 2))) {
-		return truncateToWidth(left, width, "…");
-	}
+	const rw = visibleWidth(right), budget = width - rw - 2;
+	if (!right || budget < Math.min(24, Math.ceil(width / 2))) return truncateToWidth(left, width, "…");
 	const clipped = truncateToWidth(left, budget, "…");
-	const pad = Math.max(2, width - visibleWidth(clipped) - rightWidth);
-	return clipped + " ".repeat(pad) + right;
+	return clipped + " ".repeat(Math.max(2, width - visibleWidth(clipped) - rw)) + right;
 }
-
-/** Panel width minus the frame and inner padding, shared by every row builder. */
-function cardGeometry(width: number): CardGeometry {
-	const total = Math.max(8, width);
-	const inner = Math.max(1, total - 2);
-	const inset = inner >= 5 ? 1 : 0;
+function cardGeometry(width: number): { width: number; inset: number; content: number } {
+	const total = Math.max(8, width), inner = Math.max(1, total - 2), inset = inner >= 5 ? 1 : 0;
 	return { width: total, inset, content: Math.max(1, inner - inset * 2) };
 }
-
-function fitToWidth(text: string, width: number): string {
-	const clipped = truncateToWidth(text, width, "…");
-	const pad = width - visibleWidth(clipped);
-	return pad > 0 ? clipped + " ".repeat(pad) : clipped;
-}
-
 /** `╭─ title ────── summary ─╮` / `╰─ hints ───── 1/2 ─╯`, always exactly `width` columns. */
-function composeBorderRow(
-	theme: Theme,
-	width: number,
-	top: boolean,
-	leftLabel?: string,
-	rightLabel?: string,
-): string {
+function composeBorderRow(theme: Theme, width: number, top: boolean, leftLabel?: string, rightLabel?: string): string {
 	const [open, close] = top ? ["╭", "╮"] : ["╰", "╯"];
-	const inner = Math.max(0, width - 2);
-	const rule = (text: string): string => theme.fg(FRAME_COLOR, text);
-	const cost = (left: string, right: string): number =>
-		(left ? visibleWidth(left) + 4 : 0) + (right ? visibleWidth(right) + 4 : 0);
-	let left = leftLabel ?? "";
-	let right = rightLabel ?? "";
+	const inner = Math.max(0, width - 2), rule = (t: string): string => theme.fg("borderAccent", t);
+	const cost = (l: string, r: string): number => (l ? visibleWidth(l) + 4 : 0) + (r ? visibleWidth(r) + 4 : 0);
+	let left = leftLabel ?? "", right = rightLabel ?? "";
 	if (right && cost(left, right) > inner) right = "";
-	if (left && cost(left, "") > inner) {
-		const budget = inner - 4;
-		left = budget > 6 ? truncateToWidth(left, budget, "…") : "";
-	}
+	if (left && cost(left, "") > inner) left = inner - 4 > 6 ? truncateToWidth(left, inner - 4, "…") : "";
 	if (left && cost(left, "") > inner) left = "";
-	const leftSeg = left ? rule("─ ") + left + rule(" ") : "";
-	const rightSeg = right ? rule(" ") + right + rule(" ─") : "";
+	const leftSeg = left ? rule("─ ") + left + rule(" ") : "", rightSeg = right ? rule(" ") + right + rule(" ─") : "";
 	const fill = rule("─".repeat(Math.max(0, inner - visibleWidth(leftSeg) - visibleWidth(rightSeg))));
 	return rule(open) + leftSeg + fill + rightSeg + rule(close);
 }
-
-/** `Label ─────` section rule used to separate blocks inside a card. */
 function sectionHeading(theme: Theme, label: string, width: number, color: "accent" | "error" = "accent"): string {
 	const text = label + " ";
-	const fill = Math.max(0, width - visibleWidth(text));
-	return theme.fg(color, theme.bold(text)) + theme.fg(RULE_COLOR, "─".repeat(fill));
+	return theme.fg(color, theme.bold(text)) + theme.fg("borderMuted", "─".repeat(Math.max(0, width - visibleWidth(text))));
 }
-
-function statusColor(status: RunIconStatus): "error" | "warning" | "accent" | "success" | "dim" {
-	if (status === "failed") return "error";
-	if (status === "interrupting" || status === "queued") return "warning";
-	if (status === "running") return "accent";
-	if (status === "done") return "success";
-	return "dim";
+const clampScroll = (scroll: number, total: number): number => Math.max(0, Math.min(scroll, Math.max(0, total - VIEWPORT_ROWS)));
+function ensureBlockVisible(scroll: number, block: SelectableBlock | undefined, total: number): number {
+	const next = !block ? scroll : block.startLine < scroll ? block.startLine
+		: block.endLine >= scroll + VIEWPORT_ROWS ? block.endLine - VIEWPORT_ROWS + 1 : scroll;
+	return clampScroll(next, total);
 }
-
-/** Map a block selection onto the visible slice, offset by the rows drawn above the scrolled list. */
-function sliceVisible(
-	lines: readonly string[],
-	block: SelectableBlock | undefined,
-	scroll: number,
-	offset: number,
-): { visible: string[]; highlight?: SelectableBlock } {
-	const visible = lines.slice(scroll, scroll + VIEWPORT_ROWS);
-	if (!block) return { visible };
-	const start = Math.max(0, block.startLine - scroll);
-	const end = Math.min(visible.length - 1, block.endLine - scroll);
-	if (start > end || start >= visible.length) return { visible };
-	return { visible, highlight: { startLine: start + offset, endLine: end + offset } };
+function syncSelection<T, K>(items: readonly T[], current: number, key: K | undefined, keyOf: (item: T) => K): { index: number; key: K | undefined } {
+	if (!items.length) return { index: 0, key: undefined };
+	const idx = key !== undefined ? items.findIndex((item) => keyOf(item) === key) : -1;
+	const index = Math.max(0, Math.min(idx !== -1 ? idx : current, items.length - 1));
+	return { index, key: keyOf(items[index]!) };
+}
+function buildBlocks<T>(lines: string[], items: readonly T[], selectedIdx: number, renderItem: (item: T, selected: boolean) => string[]): SelectableBlock[] {
+	return items.map((item, i) => {
+		const startLine = lines.length;
+		lines.push(...renderItem(item, i === selectedIdx));
+		return { startLine, endLine: lines.length - 1 };
+	});
 }
 
 function rightTelemetry(entry: PanelRunEntry, width: number, theme: Theme): string {
-	const separator = theme.fg("dim", SEPARATOR);
-	const state = theme.fg(statusColor(entry.iconStatus), entry.stateLabel);
+	const sep = theme.fg("dim", SEP), state = theme.fg(STATUS_COLORS[entry.iconStatus], entry.stateLabel);
 	const elapsed = entry.elapsed ? theme.fg("dim", entry.elapsed) : "";
-	const tail = [state, elapsed].filter(Boolean).join(separator);
-	const plainTail = [entry.stateLabel, entry.elapsed].filter(Boolean).join(SEPARATOR);
-	if (width < 52) {
-		if (visibleWidth(plainTail) <= Math.floor(width * 0.45)) return tail;
-		return elapsed || state;
-	}
-	const model = entry.model;
-	const thinking = entry.thinking ? "think:" + entry.thinking : undefined;
-	// Keep at least half the row for the label so a long model name never squeezes the task.
-	const maxRight = Math.max(20, Math.floor(width * 0.48));
-	for (const group of [[model, thinking], [model], []]) {
-		const meta = group.filter((value): value is string => Boolean(value));
-		const plain = [...meta, ...(plainTail ? [plainTail] : [])].join(SEPARATOR);
-		if (visibleWidth(plain) <= maxRight) {
-			return [meta.length ? theme.fg("dim", meta.join(SEPARATOR)) : "", tail].filter(Boolean).join(separator);
+	const tail = [state, elapsed].filter(Boolean).join(sep), plainTail = [entry.stateLabel, entry.elapsed].filter(Boolean).join(SEP);
+	if (width < 52) return visibleWidth(plainTail) <= Math.floor(width * 0.45) ? tail : (elapsed || state);
+	const maxRight = Math.max(20, Math.floor(width * 0.48)), thinking = entry.thinking ? "think:" + entry.thinking : undefined;
+	for (const group of [[entry.model, thinking], [entry.model], []]) {
+		const meta = group.filter((v): v is string => Boolean(v));
+		if (visibleWidth([...meta, ...(plainTail ? [plainTail] : [])].join(SEP)) <= maxRight) {
+			return [meta.length ? theme.fg("dim", meta.join(SEP)) : "", tail].filter(Boolean).join(sep);
 		}
 	}
 	return tail;
 }
 
-function resolveRunPresentation(
-	thread: SubagentThread | undefined,
-	runView: RunView | undefined,
-): { stateLabel: string; iconStatus: RunIconStatus; priority: number } {
+const DISPLAY_META: Record<string, { iconStatus: RunIconStatus; priority: number }> = {
+	failed: { iconStatus: "failed", priority: 0 }, stopping: { iconStatus: "interrupting", priority: 1 },
+	running: { iconStatus: "running", priority: 2 }, settling: { iconStatus: "running", priority: 2 },
+	queued: { iconStatus: "queued", priority: 3 }, completed: { iconStatus: "done", priority: 4 },
+};
+function resolveRunPresentation(thread: SubagentThread | undefined, runView: RunView | undefined): { stateLabel: string; iconStatus: RunIconStatus; priority: number } {
 	if (thread && runView) {
 		if (thread.retired) return { stateLabel: "stopped", iconStatus: "inactive", priority: 4 };
-		if (thread.lifecycleOperation === "stop" || runView.status === "interrupting") {
-			return { stateLabel: "stopping", iconStatus: "interrupting", priority: 1 };
-		}
+		if (thread.lifecycleOperation === "stop" || runView.status === "interrupting") return { stateLabel: "stopping", iconStatus: "interrupting", priority: 1 };
 		if (isRunActiveStatus(runView.status)) {
-			const label = statusLabel(runView);
-			return {
-				stateLabel: label,
-				iconStatus: label === "applying" ? "running" : runView.status,
-				priority: runView.status === "running" ? 2 : 3,
-			};
+			const stateLabel = statusLabel(runView);
+			return { stateLabel, iconStatus: stateLabel === "applying" ? "running" : runView.status, priority: runView.status === "running" ? 2 : 3 };
 		}
-		if (runView.status === "failed" || thread.state === "failed") {
-			return { stateLabel: "failed", iconStatus: "failed", priority: 0 };
-		}
+		if (runView.status === "failed" || thread.state === "failed") return { stateLabel: "failed", iconStatus: "failed", priority: 0 };
 		const label = statusDisplayState(thread);
-		if (label === "settling") return { stateLabel: "settling", iconStatus: "running", priority: 2 };
-		if (label === "completed") return { stateLabel: "completed", iconStatus: "done", priority: 4 };
-		return { stateLabel: label, iconStatus: "inactive", priority: 4 };
+		if (label === "settling") return { stateLabel: label, iconStatus: "running", priority: 2 };
+		return { stateLabel: label, iconStatus: label === "completed" ? "done" : "inactive", priority: 4 };
 	}
 	if (thread) {
-		const label = statusDisplayState(thread);
-		if (label === "failed") return { stateLabel: label, iconStatus: "failed", priority: 0 };
-		if (label === "stopping") return { stateLabel: label, iconStatus: "interrupting", priority: 1 };
-		if (label === "running" || label === "settling") return { stateLabel: label, iconStatus: "running", priority: 2 };
-		if (label === "queued") return { stateLabel: label, iconStatus: "queued", priority: 3 };
-		if (label === "completed") return { stateLabel: label, iconStatus: "done", priority: 4 };
-		return { stateLabel: label, iconStatus: "inactive", priority: 4 };
+		const stateLabel = statusDisplayState(thread);
+		return { stateLabel, ...(DISPLAY_META[stateLabel] ?? { iconStatus: "inactive", priority: 4 }) };
 	}
-	const view = runView!;
-	const label = statusLabel(view);
-	const iconStatus = label === "applying" ? "running" : view.status;
-	if (view.status === "failed") return { stateLabel: label, iconStatus, priority: 0 };
-	if (view.status === "interrupting") return { stateLabel: label, iconStatus, priority: 1 };
-	if (view.status === "running") return { stateLabel: label, iconStatus, priority: 2 };
-	if (view.status === "queued") return { stateLabel: label, iconStatus, priority: 3 };
-	return { stateLabel: label === "done" ? "completed" : label, iconStatus, priority: 4 };
+	const view = runView!, label = statusLabel(view), iconStatus: RunIconStatus = label === "applying" ? "running" : view.status;
+	const priority = view.status === "failed" ? 0 : view.status === "interrupting" ? 1 : view.status === "running" ? 2 : view.status === "queued" ? 3 : 4;
+	return { stateLabel: label === "done" ? "completed" : label, iconStatus, priority };
 }
 
-function collectPanelRuns(
-	runtime: SubagentsPanelRuntime,
-	monitorStore: MonitorStore,
-	now = Date.now(),
-): PanelRunEntry[] {
+function collectPanelRuns(runtime: SubagentsPanelRuntime, monitorStore: MonitorStore, now = Date.now()): PanelRunEntry[] {
 	const monitorRuns = monitorStore.getRuns();
-	const runById = new Map<number, { run: RunView; order: number }>();
-	for (const [index, run] of monitorRuns.entries()) {
-		runById.set(run.id, { run, order: index });
-	}
-	const ids = new Set<number>([...runById.keys(), ...runtime.threads.keys()]);
+	const runById = new Map(monitorRuns.map((run, order) => [run.id, { run, order }]));
 	const entries: PanelRunEntry[] = [];
 	let fallbackOrder = monitorRuns.length;
-
-	for (const id of ids) {
-		const thread = runtime.threads.get(id);
-		const runPair = runById.get(id);
-		const runView = runPair?.run;
-		const order = runPair ? runPair.order : fallbackOrder++;
-		const task = thread?.task ?? runView?.task ?? "";
-		const agent = thread?.agentName ?? runView?.agent ?? "subagent";
+	for (const id of new Set<number>([...runById.keys(), ...runtime.threads.keys()])) {
+		const thread = runtime.threads.get(id), pair = runById.get(id), runView = pair?.run, lastResult = thread?.lastResult;
 		const { stateLabel, iconStatus, priority } = resolveRunPresentation(thread, runView);
-		const lastResult = thread?.lastResult;
 		const errorMessage = lastResult
-			? (getResultError(lastResult)
-				|| (lastResult.stopReason === "aborted"
-					? (lastResult.errorMessage?.trim() || "Subagent was aborted.")
-					: undefined))
+			? (getResultError(lastResult) || (lastResult.stopReason === "aborted" ? (lastResult.errorMessage?.trim() || "Subagent was aborted.") : undefined))
 			: (iconStatus === "failed" ? runView?.activity : undefined);
-		const inlineOutput = lastResult ? getResultOutput(lastResult) : undefined;
-		const elapsed = runView
-			? formatElapsed(runView, now)
-			: (thread && thread.elapsedMs > 0 ? formatDuration(thread.elapsedMs) : "");
-		const activity = runView?.activity ?? (thread?.waitingFor ? "waiting for " + thread.waitingFor : undefined);
-
 		entries.push({
-			id,
-			agent,
-			task,
-			label: runView?.label ?? "",
-			...(runView?.explicitLabel ? { explicitLabel: true } : {}),
-			stateLabel,
-			iconStatus,
-			priority,
-			order,
-			model: runView?.model ?? lastResult?.model,
-			thinking: runView?.thinking ?? lastResult?.thinking ?? thread?.thinkingLevel,
+			id, agent: thread?.agentName ?? runView?.agent ?? "subagent", task: thread?.task ?? runView?.task ?? "",
+			label: runView?.label ?? "", ...(runView?.explicitLabel ? { explicitLabel: true } : {}),
+			stateLabel, iconStatus, priority, order: pair ? pair.order : fallbackOrder++,
+			model: runView?.model ?? lastResult?.model, thinking: runView?.thinking ?? lastResult?.thinking ?? thread?.thinkingLevel,
 			isolation: runView?.isolation ?? thread?.isolation ?? lastResult?.isolation,
-			isolationNote: lastResult?.isolationNote,
 			integrationStatus: runView?.integrationStatus ?? lastResult?.integrationStatus,
-			integrationApplied: lastResult?.integrationApplied,
-			integrationError: lastResult?.integrationError,
-			integrationWorktreePath: lastResult?.integrationWorktreePath,
-			integrationPatchPath: lastResult?.integrationPatchPath,
-			cwd: thread?.cwd ?? runView?.cwd,
-			executionCwd: thread?.executionCwd,
-			elapsed,
-			activity,
+			cwd: thread?.cwd ?? runView?.cwd, executionCwd: thread?.executionCwd,
+			elapsed: runView ? formatElapsed(runView, now) : (thread && thread.elapsedMs > 0 ? formatDuration(thread.elapsedMs) : ""),
+			activity: runView?.activity ?? (thread?.waitingFor ? "waiting for " + thread.waitingFor : undefined),
 			recentActivity: runView?.recentActivity ? [...runView.recentActivity] : [],
-			errorMessage,
-			resultFile: lastResult?.resultFile,
-			inlineOutput,
+			errorMessage, result: lastResult,
 		});
 	}
-
-	// Runs listed together must not share a title: colliding labels are re-cut
-	// from what differs between the briefs (a unique path or symbol, else the
-	// text after the longest common prefix). Explicit "@member" labels stay.
-	const labels = resolveRunLabels(entries.map((entry) => ({
-		task: entry.task,
-		...(entry.explicitLabel ? { explicitLabel: entry.label } : {}),
-		...(entry.cwd ? { cwd: entry.cwd } : {}),
+	const labels = resolveRunLabels(entries.map((e) => ({
+		task: e.task, ...(e.explicitLabel ? { explicitLabel: e.label } : {}), ...(e.cwd ? { cwd: e.cwd } : {}),
 	})));
-	entries.forEach((entry, index) => { entry.label = labels[index] ?? ""; });
-
-	entries.sort((a, b) => {
-
-		if (a.priority !== b.priority) return a.priority - b.priority;
-		if (a.priority < 4) return a.order - b.order;
-		return b.id - a.id;
-	});
-	return entries;
+	entries.forEach((e, i) => { e.label = labels[i] ?? ""; });
+	return entries.sort((a, b) => a.priority !== b.priority ? a.priority - b.priority : a.priority < 4 ? a.order - b.order : b.id - a.id);
 }
 
-function countSwarmMemberStates(snapshot: SwarmSnapshot): { working: number; waiting: number; failed: number; retired: number } {
-	let working = 0;
-	let waiting = 0;
-	let failed = 0;
-	let retired = 0;
-	for (const member of snapshot.members) {
-		if (member.state === "working" || member.state === "queued") working++;
-		else if (member.state === "waiting") waiting++;
-		else if (member.state === "failed") failed++;
-		else if (member.state === "retired") retired++;
+function pushSection(body: string[], theme: Theme, label: string, width: number, color: "accent" | "error" = "accent"): void {
+	if (body.length) body.push("");
+	body.push(sectionHeading(theme, label, width, color));
+}
+function pushActivityTrail(body: string[], theme: Theme, recent: readonly string[] | undefined, live: string | undefined, width: number): void {
+	const trail = recent ? [...recent] : [];
+	if (live && trail.at(-1) !== live) trail.push(live);
+	if (!trail.length) return;
+	pushSection(body, theme, "Activity", width);
+	for (const item of trail) {
+		for (const [idx, part] of wrapPlainText(item, Math.max(1, width - 4)).entries()) {
+			body.push(theme.fg("dim", (idx === 0 ? "  ↳ " : "    ") + part));
+		}
 	}
-	return { working, waiting, failed, retired };
-}
-
-function memberStateColor(state: SwarmMemberView["state"]): "accent" | "error" | "success" | "dim" {
-	if (state === "working" || state === "queued") return "accent";
-	if (state === "failed") return "error";
-	if (state === "waiting") return "success";
-	return "dim";
-}
-
-function clampScroll(scroll: number, totalLines: number): number {
-	return Math.max(0, Math.min(scroll, Math.max(0, totalLines - VIEWPORT_ROWS)));
-}
-
-function ensureBlockVisible(scroll: number, block: SelectableBlock | undefined, totalLines: number): number {
-	let next = scroll;
-	if (block) {
-		if (block.startLine < next) next = block.startLine;
-		else if (block.endLine >= next + VIEWPORT_ROWS) next = block.endLine - VIEWPORT_ROWS + 1;
-	}
-	return clampScroll(next, totalLines);
-}
-
-/** Longest key-hint line that fits the border label budget, dimmed and clipped. */
-function formatAdaptiveFooter(theme: Theme, width: number, candidates: readonly string[]): string {
-	for (const candidate of candidates) {
-		if (visibleWidth(candidate) <= width) return theme.fg("dim", candidate);
-	}
-	return theme.fg("dim", truncateToWidth(candidates.at(-1) ?? "", width, "…"));
 }
 
 export class SubagentsPanelComponent implements Component {
-	private normalSelection = 0;
+	private sel = { normal: 0, overview: 0, board: 0, members: 0 };
+	private scroll = { normal: 0, overview: 0, board: 0, members: 0 };
 	private selectedRunId: number | undefined;
-	private normalListScroll = 0;
-
-	private swarmTab: 0 | 1 | 2 = 0;
-	private overviewSelection = 0;
-	private overviewScroll = 0;
-	private overviewTouched = false;
-	private boardSelection = 0;
 	private selectedPostSeq: number | undefined;
-	private boardScroll = 0;
-	private membersSelection = 0;
 	private selectedMemberName: string | undefined;
-	private membersScroll = 0;
-
+	private swarmTab: 0 | 1 | 2 = 0;
+	private overviewTouched = false;
 	private detail: PanelDetail | undefined;
 	private detailScroll = 0;
 	private detailPinToBottom = false;
 	private lastDetailMaxScroll = 0;
-
 	private posts: BoardPost[] = [];
+	private channelFilter: string | undefined;
+	private openedInSwarm = false;
 	private loadVersion = 0;
 	private disposed = false;
 	private timer: ReturnType<typeof setInterval> | undefined;
 	private readonly resultCache = new Map<string, { mtimeMs: number; size: number; text: string }>();
-
 	private readonly runtime: SubagentsPanelRuntime;
 	private readonly swarmController: PanelSwarmController | undefined;
 	private readonly monitorStore: MonitorStore;
@@ -503,1092 +246,474 @@ export class SubagentsPanelComponent implements Component {
 	private readonly unsubSwarm: (() => void) | undefined;
 
 	constructor(
-		runtime: SubagentsPanelRuntime,
-		swarmController: PanelSwarmController | undefined,
-		tui: TUI,
-		theme: Theme,
-		keys: KeybindingsManager,
-		done: (value: undefined) => void,
-		monitorStore: MonitorStore = monitor,
+		runtime: SubagentsPanelRuntime, swarmController: PanelSwarmController | undefined, tui: TUI,
+		theme: Theme, keys: KeybindingsManager, done: (value: undefined) => void, monitorStore: MonitorStore = monitor,
 	) {
-		this.runtime = runtime;
-		this.swarmController = swarmController;
-		this.monitorStore = monitorStore;
-		this.tui = tui;
-		this.theme = theme;
-		this.keys = keys;
-		this.done = done;
-
+		this.runtime = runtime; this.swarmController = swarmController; this.monitorStore = monitorStore;
+		this.tui = tui; this.theme = theme; this.keys = keys; this.done = done;
 		const syncTimer = (): void => {
 			if (this.disposed) return;
-			const ticking = this.monitorStore.getRuns().some((run) => isRunActiveStatus(run.status) && run.status !== "queued"
-				&& (run.activeSince !== undefined || (run.startedAt !== undefined && run.endedAt === undefined)));
-			if (ticking) {
-				if (this.timer) return;
-				this.timer = setInterval(() => {
-					if (!this.disposed) this.tui.requestRender();
-				}, 1_000);
+			const ticking = hasTickingRuns(this.monitorStore.getRuns());
+			if (ticking && !this.timer) {
+				this.timer = setInterval(() => { if (!this.disposed) this.tui.requestRender(); }, 1_000);
 				this.timer.unref?.();
-			} else if (this.timer) {
-				clearInterval(this.timer);
-				this.timer = undefined;
-			}
+			} else if (!ticking && this.timer) { clearInterval(this.timer); this.timer = undefined; }
 		};
-		this.unsubMonitor = this.monitorStore.subscribe(() => {
-			if (this.disposed) return;
-			syncTimer();
-			this.tui.requestRender();
-		});
+		this.unsubMonitor = this.monitorStore.subscribe(() => { if (!this.disposed) { syncTimer(); this.tui.requestRender(); } });
+		this.openedInSwarm = Boolean(this.swarmController?.isActive());
 		this.unsubSwarm = this.swarmController?.subscribe(() => {
 			if (this.disposed) return;
+			const nowActive = Boolean(this.swarmController?.isActive());
+			if (this.openedInSwarm && !nowActive) { this.openedInSwarm = false; this.posts = []; this.channelFilter = undefined; this.done(undefined); return; }
+			if (nowActive) this.openedInSwarm = true;
 			void this.refreshPosts();
 			this.tui.requestRender();
 		});
-		if (this.swarmController?.isActive()) {
-			void this.refreshPosts();
-		}
+		if (this.openedInSwarm) void this.refreshPosts();
 		syncTimer();
 	}
 
 	async refreshPosts(): Promise<void> {
-		const dir = this.swarmController?.getSwarmDir();
-		const version = ++this.loadVersion;
-		if (!dir) {
-			if (!this.disposed && version === this.loadVersion) this.posts = [];
-			return;
-		}
+		const dir = this.swarmController?.getSwarmDir(), version = ++this.loadVersion;
+		if (!dir) { if (!this.disposed && version === this.loadVersion) this.posts = []; return; }
 		try {
-			// Read the newest tail so long boards keep showing the latest posts.
 			const { posts } = await readAllBoardPostsSince(dir, 0);
 			if (this.disposed || version !== this.loadVersion) return;
-			this.posts = posts.slice(-BOARD_TAIL_POSTS);
+			this.posts = posts.slice(-400);
 			this.tui.requestRender();
-		} catch {
-			/* board may have been cleaned up on end */
-		}
-	}
-
-	private readCachedResult(path: string): string {
-		try {
-			const st = statSync(path);
-			const cached = this.resultCache.get(path);
-			if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.text;
-			const text = readResultPreview(path);
-			this.resultCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, text });
-			return text;
-		} catch {
-			this.resultCache.delete(path);
-			return readResultPreview(path);
-		}
+		} catch { /* board may have been cleaned up on end */ }
 	}
 
 	private renderRunOutputLines(entry: PanelRunEntry, width: number): string[] {
-		const theme = this.theme;
-		const heading = sectionHeading(theme, "Result", width);
-		if (entry.resultFile) {
-			if (existsSync(entry.resultFile)) {
-				return [heading, ...wrapPlainText(this.readCachedResult(entry.resultFile), width, "  ")];
+		const theme = this.theme, heading = sectionHeading(theme, "Result", width);
+		const file = entry.result?.resultFile, inline = entry.result ? getResultOutput(entry.result) : undefined;
+		const hasInline = Boolean(inline && inline !== "(no output)");
+		if (file) {
+			if (existsSync(file)) {
+				let text: string;
+				try {
+					const st = statSync(file), cached = this.resultCache.get(file);
+					text = cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size ? cached.text : readResultPreview(file);
+					if (!cached || cached.mtimeMs !== st.mtimeMs || cached.size !== st.size) this.resultCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, text });
+				} catch { this.resultCache.delete(file); text = readResultPreview(file); }
+				return [heading, ...wrapPlainText(text, width, "  ")];
 			}
-			if (entry.inlineOutput && entry.inlineOutput !== "(no output)") {
-				return [
-					heading,
-					theme.fg("dim", "  (result file no longer on disk; showing inline output)"),
-					...wrapPlainText(entry.inlineOutput, width, "  "),
-				];
-			}
-			return [
-				heading,
-				...wrapPlainText(`(result file no longer on disk: ${entry.resultFile})`, width, "  ")
-					.map((line) => theme.fg("dim", line)),
-			];
+			if (hasInline) return [heading, theme.fg("dim", "  (result file no longer on disk; showing inline output)"), ...wrapPlainText(inline!, width, "  ")];
+			return [heading, ...wrapFg(theme, "dim", `(result file no longer on disk: ${file})`, width)];
 		}
-		if (entry.inlineOutput && entry.inlineOutput !== "(no output)") {
-			return [heading, ...wrapPlainText(entry.inlineOutput, width, "  ")];
-		}
-		return [];
+		return hasInline ? [heading, ...wrapPlainText(inline!, width, "  ")] : [];
+	}
+
+	private marker(selected: boolean): string { return selected ? this.theme.fg("accent", this.theme.bold("▸ ")) : "  "; }
+	private memberPrefix(m: SwarmMemberView, selected: boolean, tintName: boolean): string {
+		const color = memberStateColor(m.state);
+		const name = selected ? this.theme.fg("accent", this.theme.bold("@" + m.name)) : tintName ? this.theme.fg(color, "@" + m.name) : "@" + m.name;
+		return `${this.marker(selected)}${this.theme.fg(color, "●")} ${name} ${this.theme.fg(color, m.state)}`;
+	}
+	private emptyList(title: string, summary: string, lines: string[], hints: readonly string[]): PanelListModel {
+		return { title, summary, lines, blocks: [], selection: 0, count: 0, hints };
+	}
+	private unavailableDetail(heading: string, msg: string, leadingBlank = false): PanelDetailModel {
+		return {
+			title: this.theme.fg("accent", this.theme.bold(heading)) + this.theme.fg("dim", SEP + "unavailable"),
+			summary: "", body: [...(leadingBlank ? [""] : []), this.theme.fg("dim", msg)], hints: HINTS.detail,
+		};
 	}
 
 	private renderNormalList(entries: readonly PanelRunEntry[], panelWidth: number): PanelListModel {
-		const theme = this.theme;
-		const width = cardGeometry(panelWidth).content;
-		const counts = new Map<string, number>();
-		for (const entry of entries) counts.set(entry.stateLabel, (counts.get(entry.stateLabel) ?? 0) + 1);
-		const summaryParts = ["failed", "stopping", "running", "applying", "settling", "starting", "queued", "completed", "stopped"]
-			.filter((state) => counts.has(state))
-			.map((state) => counts.get(state) + " " + state);
-		const summary = entries.length === 0
-			? "0 runs"
-			: summaryParts.join(SEPARATOR) + (summaryParts.length > 1 ? SEPARATOR + entries.length + " total" : "");
+		const theme = this.theme, width = cardGeometry(panelWidth).content;
+		const parts = ["failed", "stopping", "running", "applying", "settling", "starting", "queued", "completed", "stopped"]
+			.map((s) => [s, entries.filter((e) => e.stateLabel === s).length] as const).filter(([, n]) => n > 0).map(([s, n]) => `${n} ${s}`);
+		const summary = !entries.length ? "0 runs" : parts.join(SEP) + (parts.length > 1 ? `${SEP}${entries.length} total` : "");
 		const title = theme.fg("accent", theme.bold("Subagents"));
-
-		if (entries.length === 0) {
-			this.normalSelection = 0;
-			this.selectedRunId = undefined;
-			this.normalListScroll = 0;
-			return {
-				title,
-				summary,
-				lines: [
-					theme.fg("dim", "No subagent runs in this session yet."),
-					theme.fg("dim", "Ask the agent to delegate, then reopen this panel."),
-				],
-				blocks: [],
-				selection: 0,
-				count: 0,
-				hints: ["Esc/q close"],
-			};
+		if (!entries.length) {
+			this.sel.normal = 0; this.selectedRunId = undefined; this.scroll.normal = 0;
+			return this.emptyList(title, summary, [theme.fg("dim", "No subagent runs in this session yet."), theme.fg("dim", "Ask the agent to delegate, then reopen this panel.")], ["Esc/q close"]);
 		}
-
-		if (this.selectedRunId !== undefined) {
-			const idx = entries.findIndex((entry) => entry.id === this.selectedRunId);
-			if (idx !== -1) this.normalSelection = idx;
-		}
-		this.normalSelection = Math.max(0, Math.min(this.normalSelection, entries.length - 1));
-		this.selectedRunId = entries[this.normalSelection]!.id;
-
+		const synced = syncSelection(entries, this.sel.normal, this.selectedRunId, (e) => e.id);
+		this.sel.normal = synced.index; this.selectedRunId = synced.key;
 		const lines: string[] = [];
-		const blocks: SelectableBlock[] = [];
-		for (const [index, entry] of entries.entries()) {
-			const selected = index === this.normalSelection;
-			const startLine = lines.length;
-			const marker = selected ? theme.fg("accent", theme.bold("▸ ")) : "  ";
-			const idText = theme.fg("dim", "#" + entry.id);
-
-			// A Swarm member run shows its mode, not the child role it happens to use.
+		const blocks = buildBlocks(lines, entries, this.sel.normal, (entry, selected) => {
 			const agentName = entry.explicitLabel ? "swarm" : entry.agent;
 			const agentText = selected ? theme.fg("accent", theme.bold(agentName)) : agentName;
-
 			const label = entry.label || formatTaskSummary(entry.task, Math.max(1, width - 22));
-			const left = marker + statusIcon(entry.iconStatus, theme) + " " + idText + " " + agentText + SEPARATOR + label;
-			lines.push(splitRow(left, rightTelemetry(entry, width, theme), width));
-
-			const detailBadge = entry.isolation === "worktree" && entry.integrationStatus === "retained"
-				? "apply failed"
-				: undefined;
-			const detailText = entry.errorMessage && entry.iconStatus === "failed"
+			const row = splitRow(`${this.marker(selected)}${statusIcon(entry.iconStatus, theme)} ${theme.fg("dim", "#" + entry.id)} ${agentText}${SEP}${label}`, rightTelemetry(entry, width, theme), width);
+			const badge = entry.isolation === "worktree" && entry.integrationStatus === "retained" ? "apply failed" : undefined;
+			const detail = entry.errorMessage && entry.iconStatus === "failed"
 				? "✗ " + formatTaskSummary(entry.errorMessage, Math.max(1, width - 8), false)
-				: entry.activity
-					? "↳ " + formatTaskSummary(entry.activity, Math.max(1, width - 8), false)
-					: detailBadge;
-			if (detailText) {
-				const extra = detailBadge && detailText !== detailBadge ? SEPARATOR + detailBadge : "";
-				const color = entry.iconStatus === "failed" && detailText.startsWith("✗") ? "error" : "dim";
-				lines.push(theme.fg(color, "  " + detailText + extra));
-			}
-			blocks.push({ startLine, endLine: lines.length - 1 });
-		}
-
-		return {
-			title,
-			summary,
-			lines,
-			blocks,
-			selection: this.normalSelection,
-			count: entries.length,
-			hints: LIST_HINTS,
-		};
+				: entry.activity ? "↳ " + formatTaskSummary(entry.activity, Math.max(1, width - 8), false) : badge;
+			if (!detail) return [row];
+			const color = entry.iconStatus === "failed" && detail.startsWith("✗") ? "error" : "dim";
+			return [row, theme.fg(color, "  " + detail + (badge && detail !== badge ? SEP + badge : ""))];
+		});
+		return { title, summary, lines, blocks, selection: this.sel.normal, count: entries.length, hints: HINTS.list };
 	}
 
 	private renderRunDetail(entries: readonly PanelRunEntry[], runId: number, panelWidth: number): PanelDetailModel {
-		const theme = this.theme;
-		const width = cardGeometry(panelWidth).content;
-		const entry = entries.find((item) => item.id === runId);
-		if (!entry) {
-			return {
-				title: theme.fg("accent", theme.bold("#" + runId)) + theme.fg("dim", SEPARATOR + "unavailable"),
-				summary: "",
-				body: ["", theme.fg("dim", "This run is no longer present in the current session.")],
-				hints: DETAIL_HINTS,
-			};
-		}
-
-		const title = statusIcon(entry.iconStatus, theme) + " "
-			+ theme.fg("accent", theme.bold("#" + entry.id + " " + entry.agent))
-			+ (entry.label ? theme.fg("dim", SEPARATOR + entry.label) : "");
-		const summary = [entry.stateLabel, entry.elapsed].filter(Boolean).join(SEPARATOR);
-
-		const body: string[] = [];
-		const pushSection = (label: string, color: "accent" | "error" = "accent"): void => {
-			if (body.length > 0) body.push("");
-			body.push(sectionHeading(theme, label, width, color));
-		};
+		const theme = this.theme, width = cardGeometry(panelWidth).content, entry = entries.find((i) => i.id === runId);
+		if (!entry) return this.unavailableDetail("#" + runId, "This run is no longer present in the current session.", true);
+		const title = `${statusIcon(entry.iconStatus, theme)} ${theme.fg("accent", theme.bold(`#${entry.id} ${entry.agent}`))}${entry.label ? theme.fg("dim", SEP + entry.label) : ""}`;
+		const body: string[] = [], res = entry.result;
 		const pushMeta = (label: string, value: string, color?: "error" | "warning" | "dim"): void => {
 			const prefix = theme.bold(label + ": ");
-			const wrapped = wrapPlainText(value, Math.max(1, width - 2));
-			for (const [idx, line] of wrapped.entries()) {
-				const text = idx === 0 ? prefix + (color ? theme.fg(color, line) : line) : "  " + (color ? theme.fg(color, line) : line);
-				body.push("  " + text);
+			for (const [idx, line] of wrapPlainText(value, Math.max(1, width - 2)).entries()) {
+				const styled = color ? theme.fg(color, line) : line;
+				body.push("  " + (idx === 0 ? prefix + styled : "  " + styled));
 			}
 		};
-
-		const modelSummary = [
-			entry.model ?? "default",
-			entry.thinking ? "think:" + entry.thinking : undefined,
-		].filter(Boolean).join(SEPARATOR);
-		pushMeta("Model", modelSummary);
-
-		const integrationNote = entry.integrationStatus
-			? formatWorktreeStatus(entry.integrationStatus, entry.integrationApplied)
-			: undefined;
-		const isoParts = [
-			entry.isolation ?? "shared",
-			integrationNote,
-			entry.isolationNote,
-		].filter(Boolean).join(SEPARATOR);
-		pushMeta("Isolation", isoParts);
-
+		pushMeta("Model", [entry.model ?? "default", entry.thinking && "think:" + entry.thinking].filter(Boolean).join(SEP));
+		const isoNote = entry.integrationStatus ? formatWorktreeStatus(entry.integrationStatus, res?.integrationApplied) : undefined;
+		pushMeta("Isolation", [entry.isolation ?? "shared", isoNote, res?.isolationNote].filter(Boolean).join(SEP));
 		if (entry.cwd) pushMeta("Directory", entry.cwd);
-		if (entry.executionCwd && entry.executionCwd !== entry.cwd) {
-			pushMeta("Worktree cwd", entry.executionCwd);
-		}
-		if (entry.integrationError) pushMeta("Integration error", entry.integrationError, "error");
-		if (entry.integrationWorktreePath) pushMeta("Recovery worktree", entry.integrationWorktreePath, "warning");
-		if (entry.integrationPatchPath) pushMeta("Recovery patch", entry.integrationPatchPath, "warning");
-		if (entry.resultFile) pushMeta("Result file", entry.resultFile, "dim");
-
-		pushSection("Task");
+		if (entry.executionCwd && entry.executionCwd !== entry.cwd) pushMeta("Worktree cwd", entry.executionCwd);
+		if (res?.integrationError) pushMeta("Integration error", res.integrationError, "error");
+		if (res?.integrationWorktreePath) pushMeta("Recovery worktree", res.integrationWorktreePath, "warning");
+		if (res?.integrationPatchPath) pushMeta("Recovery patch", res.integrationPatchPath, "warning");
+		if (res?.resultFile) pushMeta("Result file", res.resultFile, "dim");
+		pushSection(body, theme, "Task", width);
 		body.push(...wrapPlainText(entry.task || "(no task brief)", width, "  "));
-
-		const trail = [...entry.recentActivity];
-		if (entry.activity && trail.at(-1) !== entry.activity) trail.push(entry.activity);
-		if (trail.length > 0) {
-			pushSection("Activity");
-			for (const item of trail) {
-				const wrapped = wrapPlainText(item, Math.max(1, width - 4));
-				for (const [idx, part] of wrapped.entries()) {
-					body.push(theme.fg("dim", (idx === 0 ? "  ↳ " : "    ") + part));
-				}
-			}
-		}
-
-		if (entry.errorMessage) {
-			pushSection("Error", "error");
-			for (const line of wrapPlainText(entry.errorMessage, width, "  ")) {
-				body.push(theme.fg("error", line));
-			}
-		}
-
+		pushActivityTrail(body, theme, entry.recentActivity, entry.activity, width);
+		if (entry.errorMessage) { pushSection(body, theme, "Error", width, "error"); body.push(...wrapFg(theme, "error", entry.errorMessage, width)); }
 		const outputLines = this.renderRunOutputLines(entry, width);
-		if (outputLines.length > 0) {
-			if (body.length > 0) body.push("");
-			body.push(...outputLines);
-		}
-
-		return { title, summary, body, hints: DETAIL_HINTS };
+		if (outputLines.length) { if (body.length) body.push(""); body.push(...outputLines); }
+		return { title, summary: [entry.stateLabel, entry.elapsed].filter(Boolean).join(SEP), body, hints: HINTS.detail };
 	}
 
-	/** Title and counters shared by all three swarm tabs, so the header never jumps when switching. */
 	private swarmHeader(snapshot: SwarmSnapshot): { title: string; summary: string } {
-		const theme = this.theme;
-		const { working, waiting, failed } = countSwarmMemberStates(snapshot);
-		const summary = [
-			working + " working",
-			waiting + " waiting",
-			failed > 0 ? failed + " failed" : undefined,
-			"#" + snapshot.head + " posts",
-		].filter(Boolean).join(SEPARATOR);
-		const title = theme.fg("accent", theme.bold("Swarm · " + (snapshot.title || "Swarm")))
-			+ (snapshot.done ? theme.fg("success", theme.bold(" · done")) : "");
-		return { title, summary };
+		const theme = this.theme, { working, waiting, failed } = countSwarmMemberStates(snapshot.members);
+		const summary = [`${working} working`, `${waiting} waiting`, failed > 0 ? `${failed} failed` : undefined, `#${snapshot.head} posts`].filter(Boolean).join(SEP);
+		const rawTitle = snapshot.title.trim();
+		const heading = rawTitle && rawTitle.toLowerCase() !== "swarm" ? "Swarm · " + rawTitle : "Swarm";
+		return { title: theme.fg("accent", theme.bold(heading)) + (snapshot.done ? theme.fg("success", theme.bold(" · done")) : ""), summary };
 	}
+
+	private visibleBoardPosts(): BoardPost[] { return this.channelFilter ? this.posts.filter((p) => p.channel === this.channelFilter) : this.posts; }
 
 	private renderSwarmOverview(snapshot: SwarmSnapshot, panelWidth: number): PanelListModel {
-		const theme = this.theme;
-		const width = cardGeometry(panelWidth).content;
-		const header = this.swarmHeader(snapshot);
-		const lines: string[] = [];
-		if (snapshot.goal) {
-			lines.push(sectionHeading(theme, "Goal", width));
-			lines.push(...wrapPlainText(snapshot.goal, width, "  "));
-			lines.push("");
-		}
-
-		if (snapshot.plan && snapshot.plan.threads.length > 0) {
+		const theme = this.theme, width = cardGeometry(panelWidth).content, header = this.swarmHeader(snapshot), lines: string[] = [];
+		if (snapshot.goal) lines.push(sectionHeading(theme, "Goal", width), ...wrapPlainText(snapshot.goal, width, "  "), "");
+		if (snapshot.plan?.threads.length) {
 			lines.push(sectionHeading(theme, "Threads", width));
-			for (const thread of snapshot.plan.threads) {
-				const roster = thread.members.length ? "  " + thread.members.map((m) => "@" + m).join(" ") : "";
-				lines.push("  " + theme.fg("accent", theme.bold(thread.id)) + " " + sanitizeInline(thread.title) + theme.fg("dim", roster));
-				if (thread.goal) {
-					for (const part of wrapPlainText(thread.goal, width, "    ")) {
-						lines.push(theme.fg("dim", part));
-					}
-				}
+			const byName = new Map(snapshot.members.map((m) => [m.name, m]));
+			for (const t of snapshot.plan.threads) {
+				const tag = t.status ? " " + theme.fg(t.status === "done" ? "success" : t.status === "blocked" ? "error" : t.status === "verifying" ? "warning" : "dim", `[${t.status}]`) : "";
+				const roster = t.members.length
+					? "  " + t.members.map((n) => { const m = byName.get(n); return (m ? theme.fg(memberStateColor(m.state), "●") : "") + theme.fg("dim", "@" + n); }).join(" ") : "";
+				lines.push(`  ${theme.fg("accent", theme.bold(t.id))}${tag} ${sanitizeInline(t.title)}${roster}`);
+				if (t.goal) lines.push(...wrapFg(theme, "dim", t.goal, width, "    "));
 			}
 			lines.push("");
 		}
-
 		lines.push(sectionHeading(theme, "Channels", width));
 		for (const [name, meta] of Object.entries(snapshot.channels)) {
-			const subs = snapshot.members
-				.filter((m) => m.state !== "retired" && m.channels.includes(name))
-				.map((m) => "@" + m.name);
-			const flags = [meta.archived ? "archived" : undefined, meta.topic ? sanitizeInline(meta.topic) : undefined]
-				.filter(Boolean).join(SEPARATOR);
-			lines.push(
-				"  " + theme.fg("accent", "#" + name)
-				+ (flags ? theme.fg("dim", " (" + flags + ")") : "")
-				+ theme.fg("dim", "  " + (subs.length ? subs.join(" ") : "coordinator only")),
-			);
+			const subs = snapshot.members.filter((m) => m.state !== "retired" && m.channels.includes(name)).map((m) => "@" + m.name);
+			const flags = [meta.archived && "archived", meta.topic && sanitizeInline(meta.topic)].filter(Boolean).join(SEP);
+			lines.push(`  ${theme.fg("accent", "#" + name)}${flags ? theme.fg("dim", ` (${flags})`) : ""}${theme.fg("dim", "  " + (subs.length ? subs.join(" ") : "coordinator only"))}`);
 		}
-		lines.push("");
-
-		lines.push(sectionHeading(theme, "Roster", width));
-		const blocks: SelectableBlock[] = [];
+		lines.push("", sectionHeading(theme, "Roster", width));
 		const members = snapshot.members;
-		if (members.length === 0) {
-			lines.push(theme.fg("dim", "  No swarm members added yet."));
-			this.overviewSelection = 0;
-			return { ...header, lines, blocks, selection: 0, count: 0, hints: SWARM_HINTS };
+		if (!members.length) {
+			this.sel.overview = 0; lines.push(theme.fg("dim", "  No swarm members added yet."));
+			return this.emptyList(header.title, header.summary, lines, HINTS.swarm);
 		}
-
-		if (this.selectedMemberName) {
-			const idx = members.findIndex((m) => m.name === this.selectedMemberName);
-			if (idx !== -1) this.overviewSelection = idx;
-		}
-		this.overviewSelection = Math.max(0, Math.min(this.overviewSelection, members.length - 1));
-		this.selectedMemberName = members[this.overviewSelection]!.name;
-
-		for (const [index, member] of members.entries()) {
-			const selected = index === this.overviewSelection;
-			const startLine = lines.length;
-			const color = memberStateColor(member.state);
-			const marker = selected ? theme.fg("accent", theme.bold("▸ ")) : "  ";
-			const nameText = selected ? theme.fg("accent", theme.bold("@" + member.name)) : "@" + member.name;
-			const detail = [
-				member.role,
-				member.model,
-				member.activity ? sanitizeInline(member.activity) : undefined,
-			].filter(Boolean).join(SEPARATOR);
-			lines.push(
-				marker + theme.fg(color, "●") + " " + nameText
-				+ " " + theme.fg(color, member.state)
-				+ (detail ? theme.fg("dim", SEPARATOR) + theme.fg("dim", detail) : ""),
-			);
-			blocks.push({ startLine, endLine: lines.length - 1 });
-		}
-
-		return { ...header, lines, blocks, selection: this.overviewSelection, count: members.length, hints: SWARM_HINTS };
+		const synced = syncSelection(members, this.sel.overview, this.selectedMemberName, (m) => m.name);
+		this.sel.overview = synced.index; this.selectedMemberName = synced.key;
+		const blocks = buildBlocks(lines, members, this.sel.overview, (m, selected) => {
+			const detail = [m.role, m.model, m.activity && sanitizeInline(m.activity)].filter(Boolean).join(SEP);
+			return [`${this.memberPrefix(m, selected, false)}${detail ? theme.fg("dim", SEP) + theme.fg("dim", detail) : ""}`];
+		});
+		return { ...header, lines, blocks, selection: this.sel.overview, count: members.length, hints: HINTS.swarm };
 	}
 
 	private renderSwarmBoard(snapshot: SwarmSnapshot, panelWidth: number): PanelListModel {
-		const theme = this.theme;
-		const width = cardGeometry(panelWidth).content;
-		const header = this.swarmHeader(snapshot);
-		const posts = this.posts;
-		if (posts.length === 0) {
-			this.boardSelection = 0;
-			this.selectedPostSeq = undefined;
-			return {
-				...header,
-				lines: [theme.fg("dim", "No board posts yet.")],
-				blocks: [],
-				selection: 0,
-				count: 0,
-				hints: SWARM_HINTS,
-			};
+		const theme = this.theme, width = cardGeometry(panelWidth).content, header = this.swarmHeader(snapshot);
+		const hints = Object.keys(snapshot.channels).length > 1 ? HINTS.board : HINTS.swarm;
+		const title = header.title + (this.channelFilter ? theme.fg("accent", ` [#${this.channelFilter}]`) : ""), posts = this.visibleBoardPosts();
+		if (!posts.length) {
+			this.sel.board = 0; this.selectedPostSeq = undefined;
+			return this.emptyList(title, header.summary, [theme.fg("dim", this.channelFilter ? `No board posts in #${this.channelFilter} yet.` : "No board posts yet.")], hints);
 		}
-
-		if (this.selectedPostSeq !== undefined) {
-			const idx = posts.findIndex((p) => p.seq === this.selectedPostSeq);
-			if (idx !== -1) this.boardSelection = idx;
-		}
-		this.boardSelection = Math.max(0, Math.min(this.boardSelection, posts.length - 1));
-		this.selectedPostSeq = posts[this.boardSelection]!.seq;
-
+		const synced = syncSelection(posts, this.sel.board, this.selectedPostSeq, (p) => p.seq);
+		this.sel.board = synced.index; this.selectedPostSeq = synced.key;
 		const lines: string[] = [];
-		const blocks: SelectableBlock[] = [];
-		for (const [index, post] of posts.entries()) {
-			const selected = index === this.boardSelection;
-			const startLine = lines.length;
-			const marker = selected ? theme.fg("accent", theme.bold("▸ ")) : "  ";
-			const metaPrefix = "#" + post.seq + " #" + post.channel + " @" + post.from;
+		const blocks = buildBlocks(lines, posts, this.sel.board, (post, selected) => {
 			const timeText = shortPostTime(post.time) ?? "";
-			// Leave room for the marker, the meta block, the gap, and the time column so the
-			// preview is clipped once instead of being truncated again by splitRow().
-			const previewBudget = Math.max(8, width - visibleWidth(metaPrefix) - 6 - visibleWidth(timeText));
-			const preview = formatTaskSummary(post.text, previewBudget, false);
-			const styledMeta = theme.fg("dim", "#" + post.seq) + " "
-				+ theme.fg("accent", "#" + post.channel) + " "
-				+ (selected ? theme.fg("accent", theme.bold("@" + post.from)) : theme.bold("@" + post.from));
-			const right = theme.fg("dim", shortPostTime(post.time) ?? "");
-			lines.push(splitRow(marker + styledMeta + "  " + preview, right, width));
-			blocks.push({ startLine, endLine: lines.length - 1 });
-		}
-		return { ...header, lines, blocks, selection: this.boardSelection, count: posts.length, hints: SWARM_HINTS };
+			const budget = Math.max(8, width - visibleWidth(`#${post.seq} #${post.channel} @${post.from}`) - 6 - visibleWidth(timeText));
+			const meta = `${theme.fg("dim", "#" + post.seq)} ${theme.fg("accent", "#" + post.channel)} ${selected ? theme.fg("accent", theme.bold("@" + post.from)) : theme.bold("@" + post.from)}`;
+			return [splitRow(`${this.marker(selected)}${meta}  ${formatTaskSummary(post.text, budget, false)}`, theme.fg("dim", timeText), width)];
+		});
+		return { ...header, title, lines, blocks, selection: this.sel.board, count: posts.length, hints };
 	}
 
 	private renderSwarmMembers(snapshot: SwarmSnapshot, panelWidth: number): PanelListModel {
-		const theme = this.theme;
-		const width = cardGeometry(panelWidth).content;
-		const header = this.swarmHeader(snapshot);
-		const members = snapshot.members;
-		if (members.length === 0) {
-			this.membersSelection = 0;
-			this.selectedMemberName = undefined;
-			return {
-				...header,
-				lines: [theme.fg("dim", "No swarm members yet.")],
-				blocks: [],
-				selection: 0,
-				count: 0,
-				hints: SWARM_HINTS,
-			};
+		const theme = this.theme, width = cardGeometry(panelWidth).content, header = this.swarmHeader(snapshot), members = snapshot.members;
+		if (!members.length) {
+			this.sel.members = 0; this.selectedMemberName = undefined;
+			return this.emptyList(header.title, header.summary, [theme.fg("dim", "No swarm members yet.")], HINTS.swarm);
 		}
-
-		if (this.selectedMemberName) {
-			const idx = members.findIndex((m) => m.name === this.selectedMemberName);
-			if (idx !== -1) this.membersSelection = idx;
-		}
-		this.membersSelection = Math.max(0, Math.min(this.membersSelection, members.length - 1));
-		this.selectedMemberName = members[this.membersSelection]!.name;
-
+		const synced = syncSelection(members, this.sel.members, this.selectedMemberName, (m) => m.name);
+		this.sel.members = synced.index; this.selectedMemberName = synced.key;
 		const lines: string[] = [];
-		const blocks: SelectableBlock[] = [];
-		for (const [index, member] of members.entries()) {
-			const selected = index === this.membersSelection;
-			const startLine = lines.length;
-			const color = memberStateColor(member.state);
-			const marker = selected ? theme.fg("accent", theme.bold("▸ ")) : "  ";
-			const nameText = selected
-				? theme.fg("accent", theme.bold("@" + member.name))
-				: theme.fg(color, "@" + member.name);
-			const meta = [
-				member.role,
-				member.model ?? "default",
-				member.thinking ? "think:" + member.thinking : undefined,
-			].filter(Boolean).join(SEPARATOR);
-			const right = member.unread > 0
-				? theme.fg("warning", "✉ " + member.unread)
-				: theme.fg("dim", member.isolation);
-			lines.push(splitRow(
-				marker + theme.fg(color, "●") + " " + nameText + " " + theme.fg(color, member.state) + theme.fg("dim", SEPARATOR) + theme.fg("dim", meta),
-				right,
-				width,
-			));
-			if (member.lastError) {
-				lines.push(theme.fg("error", "  ✗ " + formatTaskSummary(member.lastError, Math.max(8, width - 6), false)));
-			} else if (member.activity) {
-				lines.push(theme.fg("dim", "  ↳ " + formatTaskSummary(member.activity, Math.max(8, width - 6), false)));
-			}
-			blocks.push({ startLine, endLine: lines.length - 1 });
-		}
-		return { ...header, lines, blocks, selection: this.membersSelection, count: members.length, hints: SWARM_HINTS };
+		const blocks = buildBlocks(lines, members, this.sel.members, (m, selected) => {
+			const meta = [m.role, m.model ?? "default", m.thinking && "think:" + m.thinking].filter(Boolean).join(SEP);
+			const right = m.unread > 0 ? theme.fg("warning", "✉ " + m.unread) : theme.fg("dim", m.isolation);
+			const row = splitRow(`${this.memberPrefix(m, selected, true)}${theme.fg("dim", SEP)}${theme.fg("dim", meta)}`, right, width);
+			const sub = m.lastError ? theme.fg("error", "  ✗ " + formatTaskSummary(m.lastError, Math.max(8, width - 6), false))
+				: m.activity ? theme.fg("dim", "  ↳ " + formatTaskSummary(m.activity, Math.max(8, width - 6), false)) : undefined;
+			return sub ? [row, sub] : [row];
+		});
+		return { ...header, lines, blocks, selection: this.sel.members, count: members.length, hints: HINTS.swarm };
 	}
 
 	private renderPostDetail(seq: number, panelWidth: number): PanelDetailModel {
-		const theme = this.theme;
-		const width = cardGeometry(panelWidth).content;
-		const post = this.posts.find((item) => item.seq === seq);
-		if (!post) {
-			return {
-				title: theme.fg("accent", theme.bold("Post #" + seq)) + theme.fg("dim", SEPARATOR + "unavailable"),
-				summary: "",
-				body: [theme.fg("dim", "Board post #" + seq + " is no longer loaded.")],
-				hints: DETAIL_HINTS,
-			};
-		}
-
-		const title = theme.fg("accent", theme.bold("Post #" + post.seq))
-			+ theme.fg("dim", " · #" + post.channel + " · @" + post.from);
-
-		const mentionTokens = [
-			...post.mentions.map((m) => "@" + m),
-			...post.channelMentions.map((ch) => "@#" + ch),
-			...(post.all ? ["@all"] : []),
-		];
-
-		const body: string[] = [
-			"  " + theme.bold("Channel: ") + theme.fg("accent", "#" + post.channel)
-				+ theme.fg("dim", SEPARATOR) + theme.bold("From: ") + "@" + post.from,
-			...(post.time ? ["  " + theme.bold("Time: ") + theme.fg("dim", post.time)] : []),
-			"  " + theme.bold("Mentions: ")
-				+ (mentionTokens.length > 0 ? theme.fg("accent", mentionTokens.join(", ")) : theme.fg("dim", "(none)")),
-			"",
-			sectionHeading(theme, "Message", width),
-			...wrapPlainText(post.text, width, "  "),
-		];
-		return { title, summary: shortPostTime(post.time) ?? "", body, hints: DETAIL_HINTS };
+		const theme = this.theme, width = cardGeometry(panelWidth).content, post = this.posts.find((i) => i.seq === seq);
+		if (!post) return this.unavailableDetail("Post #" + seq, `Board post #${seq} is no longer loaded.`);
+		const mentions = [...post.mentions.map((m) => "@" + m), ...post.channelMentions.map((c) => "@#" + c), ...(post.all ? ["@all"] : [])];
+		return {
+			title: theme.fg("accent", theme.bold("Post #" + post.seq)) + theme.fg("dim", ` · #${post.channel} · @${post.from}`),
+			summary: shortPostTime(post.time) ?? "", hints: HINTS.detail,
+			body: [
+				`  ${theme.bold("Channel: ")}${theme.fg("accent", "#" + post.channel)}${theme.fg("dim", SEP)}${theme.bold("From: ")}@${post.from}`,
+				...(post.time ? [`  ${theme.bold("Time: ")}${theme.fg("dim", post.time)}`] : []),
+				`  ${theme.bold("Mentions: ")}${mentions.length ? theme.fg("accent", mentions.join(", ")) : theme.fg("dim", "(none)")}`,
+				"", sectionHeading(theme, "Message", width), ...wrapPlainText(post.text, width, "  "),
+			],
+		};
 	}
 
 	private renderMemberDetail(snapshot: SwarmSnapshot, memberName: string, panelWidth: number): PanelDetailModel {
-		const theme = this.theme;
-		const width = cardGeometry(panelWidth).content;
-		const member = snapshot.members.find((m) => m.name === memberName);
-		if (!member) {
-			return {
-				title: theme.fg("accent", theme.bold("Member @" + memberName)) + theme.fg("dim", SEPARATOR + "unavailable"),
-				summary: "",
-				body: [theme.fg("dim", "Member @" + memberName + " is no longer in this swarm.")],
-				hints: DETAIL_HINTS,
-			};
-		}
-
-		const color = memberStateColor(member.state);
-		const title = theme.fg(color, "●") + " " + theme.fg("accent", theme.bold("Member @" + member.name));
-		const summary = member.role + SEPARATOR + member.state;
-
-		const body: string[] = [];
-		const pushSection = (label: string, sectionColor: "accent" | "error" = "accent"): void => {
-			if (body.length > 0) body.push("");
-			body.push(sectionHeading(theme, label, width, sectionColor));
-		};
-		const channels = member.channels.length ? member.channels.map((c) => "#" + c).join(" ") : "#main";
-		const model = [member.model ?? "default", member.thinking ? "think:" + member.thinking : undefined]
-			.filter(Boolean).join(SEPARATOR);
-
-		body.push("  " + theme.bold("Role: ") + member.role + theme.fg("dim", SEPARATOR) + theme.bold("Isolation: ") + member.isolation);
-		body.push("  " + theme.bold("Model: ") + model);
-		body.push("  " + theme.bold("Channels: ") + channels);
-		body.push("  " + theme.bold("Cursors: ") + theme.fg("dim", `read:#${member.lastReadSeq} · post:#${member.lastPostSeq} · unread:${member.unread}`));
-		if (member.cwd) {
-			body.push(...wrapPlainText("Directory: " + member.cwd, width, "  "));
-		}
-
-		const linkedThread = member.runId !== undefined ? this.runtime.threads.get(member.runId) : undefined;
-		const linkedRunView = member.runId !== undefined ? this.monitorStore.findRun(member.runId) : undefined;
-		const linkedEntry = member.runId !== undefined
-			? collectPanelRuns(this.runtime, this.monitorStore).find((item) => item.id === member.runId)
-			: undefined;
-
-		if (member.runId !== undefined) {
-			const runStatus = linkedEntry ? [linkedEntry.stateLabel, linkedEntry.elapsed].filter(Boolean).join(SEPARATOR) : member.state;
-			body.push("  " + theme.bold("Latest run: ") + "#" + member.runId + (runStatus ? theme.fg("dim", SEPARATOR + runStatus) : ""));
-		}
-
-		if (member.lastError) {
-			pushSection("Error", "error");
-			for (const line of wrapPlainText(member.lastError, width, "  ")) {
-				body.push(theme.fg("error", line));
-			}
-		}
-
-		const briefText = member.brief || linkedThread?.task;
-		if (briefText) {
-			pushSection("Brief");
-			body.push(...wrapPlainText(briefText, width, "  "));
-		}
-
-		if (linkedThread || linkedRunView || member.activity) {
-			const trail = linkedRunView?.recentActivity ? [...linkedRunView.recentActivity] : [];
-			const liveActivity = linkedRunView?.activity ?? member.activity;
-			if (liveActivity && trail.at(-1) !== liveActivity) trail.push(liveActivity);
-
-			if (linkedThread?.executionCwd && linkedThread.executionCwd !== linkedThread.cwd) {
-				body.push("");
-				body.push(...wrapPlainText("Worktree cwd: " + linkedThread.executionCwd, width, "  ").map((l) => theme.fg("dim", l)));
-			}
-			if (linkedEntry?.integrationWorktreePath) {
-				body.push(...wrapPlainText("Recovery worktree: " + linkedEntry.integrationWorktreePath, width, "  ").map((l) => theme.fg("warning", l)));
-			}
-			if (linkedEntry?.integrationPatchPath) {
-				body.push(...wrapPlainText("Recovery patch: " + linkedEntry.integrationPatchPath, width, "  ").map((l) => theme.fg("warning", l)));
-			}
-			if (trail.length > 0) {
-				pushSection("Activity");
-				for (const item of trail) {
-					const wrapped = wrapPlainText(item, Math.max(1, width - 4));
-					for (const [idx, part] of wrapped.entries()) {
-						body.push(theme.fg("dim", (idx === 0 ? "  ↳ " : "    ") + part));
-					}
-				}
-			}
-			if (linkedEntry) {
-				const outLines = this.renderRunOutputLines(linkedEntry, width);
-				if (outLines.length > 0) {
-					body.push("");
-					body.push(...outLines);
-				}
-			}
-		}
-
-		const authored = this.posts.filter((p) => p.from === member.name).slice(-10);
-		pushSection("Recent Board Posts");
-		if (authored.length === 0) {
-			body.push(theme.fg("dim", "  (no posts authored yet)"));
-		} else {
-			for (const post of authored) {
-				body.push(
-					"  " + theme.fg("dim", "#" + post.seq) + " "
-					+ theme.fg("accent", "#" + post.channel)
-					+ (post.time ? theme.fg("dim", " (" + post.time + ")") : ""),
-				);
-				body.push(...wrapPlainText(post.text, width, "    "));
-			}
-		}
-
-		return { title, summary, body, hints: DETAIL_HINTS };
-	}
-
-	private cardPaint(text: string): string {
-		return this.theme.bg(CARD_BG, text);
-	}
-
-	/** One interior row: `│ content │`, with the selection bar behind the content. */
-	private composeCardRow(line: string, geometry: CardGeometry, selected: boolean): string {
-		const theme = this.theme;
-		const pad = " ".repeat(geometry.inset);
-		const edge = this.cardPaint(theme.fg(FRAME_COLOR, "│"));
-		const content = fitToWidth(line, geometry.content);
-		const painted = selected ? theme.bg(HIGHLIGHT_BG, content) : this.cardPaint(content);
-		return edge + this.cardPaint(pad) + painted + this.cardPaint(pad) + edge;
-	}
-
-	/** Compose the whole dialog: titled top border, tinted interior rows, hinted bottom border. */
-	private renderCard(spec: {
-		width: number;
-		title?: string;
-		summary?: string;
-		body: readonly string[];
-		highlight?: SelectableBlock;
-		hints: readonly string[];
-		note?: string;
-	}): string[] {
-		const theme = this.theme;
-		const geometry = cardGeometry(spec.width);
-		const noteText = spec.note ?? "";
-		const rows: string[] = [
-			this.cardPaint(composeBorderRow(theme, geometry.width, true, spec.title, spec.summary)),
+		const theme = this.theme, width = cardGeometry(panelWidth).content, member = snapshot.members.find((m) => m.name === memberName);
+		if (!member) return this.unavailableDetail("Member @" + memberName, `Member @${memberName} is no longer in this swarm.`);
+		const runId = member.runId;
+		const linkedThread = runId !== undefined ? this.runtime.threads.get(runId) : undefined;
+		const linkedRunView = runId !== undefined ? this.monitorStore.findRun(runId) : undefined;
+		const linkedEntry = runId !== undefined ? collectPanelRuns(this.runtime, this.monitorStore).find((i) => i.id === runId) : undefined;
+		const wtStatus = linkedEntry?.integrationStatus ? formatWorktreeStatus(linkedEntry.integrationStatus, linkedEntry.result?.integrationApplied) : undefined;
+		const isoLabel = wtStatus && wtStatus !== member.isolation ? `${member.isolation} (${wtStatus})` : member.isolation;
+		const body: string[] = [
+			`  ${theme.bold("Role: ")}${member.role}${theme.fg("dim", SEP)}${theme.bold("Isolation: ")}${isoLabel}`,
+			`  ${theme.bold("Model: ")}${[member.model ?? "default", member.thinking && "think:" + member.thinking].filter(Boolean).join(SEP)}`,
+			`  ${theme.bold("Channels: ")}${member.channels.length ? member.channels.map((c) => "#" + c).join(" ") : "#main"}`,
+			`  ${theme.bold("Cursors: ")}${theme.fg("dim", `read:#${member.lastReadSeq} · post:#${member.lastPostSeq} · unread:${member.unread}`)}`,
+			...(member.cwd ? wrapPlainText("Directory: " + member.cwd, width, "  ") : []),
 		];
-		// One blank row of air under the title border keeps the card readable without
-		// pushing the visible row count past a short terminal's overlay height.
-		const body = ["", ...(spec.body.length > 0 ? spec.body : [""])];
-		for (const [index, line] of body.entries()) {
-			const contentIndex = index - 1;
-			const selected = spec.highlight !== undefined
-				&& contentIndex >= spec.highlight.startLine
-				&& contentIndex <= spec.highlight.endLine;
-			rows.push(this.composeCardRow(line, geometry, selected));
+		if (runId !== undefined) {
+			const runStatus = linkedEntry ? [linkedEntry.stateLabel, linkedEntry.elapsed].filter(Boolean).join(SEP) : member.state;
+			body.push(`  ${theme.bold("Latest run: ")}#${runId}${runStatus ? theme.fg("dim", SEP + runStatus) : ""}`);
 		}
-		// Border chrome costs 10 columns with both labels (`╰─ ` + ` ─╯`), so hints
-		// and the position counter always fit together.
-		const hints = formatAdaptiveFooter(
-			theme,
-			Math.max(8, geometry.width - 10 - visibleWidth(noteText)),
-			spec.hints,
-		);
-		rows.push(this.cardPaint(composeBorderRow(
-			theme,
-			geometry.width,
-			false,
-			hints,
-			noteText ? theme.fg("dim", noteText) : undefined,
-		)));
+		if (member.lastError) { pushSection(body, theme, "Error", width, "error"); body.push(...wrapFg(theme, "error", member.lastError, width)); }
+		const briefText = member.brief || linkedThread?.task;
+		if (briefText) { pushSection(body, theme, "Brief", width); body.push(...wrapPlainText(briefText, width, "  ")); }
+		if (linkedThread || linkedRunView || member.activity) {
+			const res = linkedEntry?.result;
+			if (linkedThread?.executionCwd && linkedThread.executionCwd !== linkedThread.cwd) body.push("", ...wrapFg(theme, "dim", "Worktree cwd: " + linkedThread.executionCwd, width));
+			if (res?.integrationError) body.push(...wrapFg(theme, "error", "Integration error: " + res.integrationError, width));
+			if (res?.integrationWorktreePath) body.push(...wrapFg(theme, "warning", "Recovery worktree: " + res.integrationWorktreePath, width));
+			if (res?.integrationPatchPath) body.push(...wrapFg(theme, "warning", "Recovery patch: " + res.integrationPatchPath, width));
+			pushActivityTrail(body, theme, linkedRunView?.recentActivity, linkedRunView?.activity ?? member.activity, width);
+			const outLines = linkedEntry ? this.renderRunOutputLines(linkedEntry, width) : [];
+			if (outLines.length) body.push("", ...outLines);
+		}
+		const authored = this.posts.filter((p) => p.from === member.name).slice(-10);
+		pushSection(body, theme, "Recent Board Posts", width);
+		if (!authored.length) body.push(theme.fg("dim", "  (no posts authored yet)"));
+		else for (const post of authored) {
+			body.push(`  ${theme.fg("dim", "#" + post.seq)} ${theme.fg("accent", "#" + post.channel)}${post.time ? theme.fg("dim", ` (${post.time})`) : ""}`);
+			body.push(...wrapPlainText(post.text, width, "    "));
+		}
+		return {
+			title: `${theme.fg(memberStateColor(member.state), "●")} ${theme.fg("accent", theme.bold("Member @" + member.name))}`,
+			summary: member.role + SEP + member.state, body, hints: HINTS.detail,
+		};
+	}
+
+	private renderCard(spec: {
+		width: number; title?: string; summary?: string; body: readonly string[];
+		highlight?: SelectableBlock; hints: readonly string[]; note?: string;
+	}): string[] {
+		const theme = this.theme, g = cardGeometry(spec.width), noteText = spec.note ?? "";
+		const paint = (t: string): string => theme.bg("toolPendingBg", t), pad = " ".repeat(g.inset), edge = paint(theme.fg("borderAccent", "│"));
+		const rows = [paint(composeBorderRow(theme, g.width, true, spec.title, spec.summary))];
+		// One blank row of air under the title border without exceeding short-terminal overlay height.
+		for (const [index, line] of ["", ...(spec.body.length > 0 ? spec.body : [""])].entries()) {
+			const ci = index - 1, selected = spec.highlight !== undefined && ci >= spec.highlight.startLine && ci <= spec.highlight.endLine;
+			const clipped = truncateToWidth(line, g.content, "…"), fill = g.content - visibleWidth(clipped);
+			const content = fill > 0 ? clipped + " ".repeat(fill) : clipped;
+			rows.push(edge + paint(pad) + (selected ? theme.bg("selectedBg", content) : paint(content)) + paint(pad) + edge);
+		}
+		const hintWidth = Math.max(8, g.width - 10 - visibleWidth(noteText));
+		const hints = theme.fg("dim", spec.hints.find((c) => visibleWidth(c) <= hintWidth) ?? truncateToWidth(spec.hints.at(-1) ?? "", hintWidth, "…"));
+		rows.push(paint(composeBorderRow(theme, g.width, false, hints, noteText ? theme.fg("dim", noteText) : undefined)));
 		return rows;
 	}
 
 	private renderDetailCard(model: PanelDetailModel, width: number): string[] {
 		const maxScroll = Math.max(0, model.body.length - VIEWPORT_ROWS);
 		this.lastDetailMaxScroll = maxScroll;
-		if (this.detailPinToBottom) this.detailScroll = maxScroll;
-		else this.detailScroll = Math.max(0, Math.min(this.detailScroll, maxScroll));
+		this.detailScroll = this.detailPinToBottom ? maxScroll : Math.max(0, Math.min(this.detailScroll, maxScroll));
 		const visible = model.body.slice(this.detailScroll, this.detailScroll + VIEWPORT_ROWS);
-		const note = model.body.length > VIEWPORT_ROWS
-			? (this.detailScroll + 1) + "-" + Math.min(model.body.length, this.detailScroll + VIEWPORT_ROWS) + "/" + model.body.length
-			: undefined;
-		return this.renderCard({
-			width,
-			title: model.title,
-			summary: model.summary,
-			body: visible,
-			hints: model.hints,
-			note,
-		});
+		const note = model.body.length > VIEWPORT_ROWS ? `${this.detailScroll + 1}-${Math.min(model.body.length, this.detailScroll + VIEWPORT_ROWS)}/${model.body.length}` : undefined;
+		return this.renderCard({ width, title: model.title, summary: model.summary, body: visible, hints: model.hints, note });
 	}
-
-	private renderSwarmTabs(): string {
-		const theme = this.theme;
-		return TAB_LABELS.map((label, index) => index === this.swarmTab
-			? theme.bg(HIGHLIGHT_BG, theme.fg("accent", theme.bold(" " + label + " ")))
-			: theme.fg("dim", " " + label + " ")).join(" ");
+	private renderListCard(list: PanelListModel, scroll: number, prefix: readonly string[], width: number): string[] {
+		const visible = list.lines.slice(scroll, scroll + VIEWPORT_ROWS), block = list.blocks[list.selection];
+		const start = block ? Math.max(0, block.startLine - scroll) : 0, end = block ? Math.min(visible.length - 1, block.endLine - scroll) : -1;
+		const highlight = block && start <= end && start < visible.length ? { startLine: start + prefix.length, endLine: end + prefix.length } : undefined;
+		return this.renderCard({
+			width, title: list.title, summary: list.summary, body: [...prefix, ...visible], highlight,
+			hints: list.hints, note: list.count > 0 ? `${list.selection + 1}/${list.count}` : undefined,
+		});
 	}
 
 	render(width: number): string[] {
 		if (width <= 0) return [];
-		const swarmActive = Boolean(this.swarmController?.isActive());
-
-		if (!swarmActive) {
-			if (this.detail && this.detail.kind !== "run") {
-				this.detail = undefined;
-				this.detailScroll = 0;
-				this.detailPinToBottom = false;
-			}
+		if (!this.swarmController?.isActive()) {
+			if (this.detail && this.detail.kind !== "run") this.closeDetail();
 			const entries = collectPanelRuns(this.runtime, this.monitorStore);
-			if (this.detail?.kind === "run") {
-				return this.renderDetailCard(this.renderRunDetail(entries, this.detail.runId, width), width);
-			}
+			if (this.detail?.kind === "run") return this.renderDetailCard(this.renderRunDetail(entries, this.detail.runId, width), width);
 			const list = this.renderNormalList(entries, width);
-			this.normalListScroll = ensureBlockVisible(this.normalListScroll, list.blocks[list.selection], list.lines.length);
-			const sliced = sliceVisible(list.lines, list.blocks[list.selection], this.normalListScroll, 0);
-			return this.renderCard({
-				width,
-				title: list.title,
-				summary: list.summary,
-				body: sliced.visible,
-				highlight: sliced.highlight,
-				hints: list.hints,
-				note: list.count > 0 ? (list.selection + 1) + "/" + list.count : undefined,
-			});
+			this.scroll.normal = ensureBlockVisible(this.scroll.normal, list.blocks[list.selection], list.lines.length);
+			return this.renderListCard(list, this.scroll.normal, [], width);
 		}
-
-		const snapshot = this.swarmController!.getSnapshot();
-		if (this.detail?.kind === "post") {
-			return this.renderDetailCard(this.renderPostDetail(this.detail.seq, width), width);
-		}
-		if (this.detail?.kind === "member") {
-			return this.renderDetailCard(this.renderMemberDetail(snapshot, this.detail.memberName, width), width);
-		}
-		if (this.detail?.kind === "run") {
-			this.detail = undefined;
-			this.detailScroll = 0;
-			this.detailPinToBottom = false;
-		}
-
-		const tabPrefix = [this.renderSwarmTabs()];
-		let list: PanelListModel;
-		if (this.swarmTab === 0) {
-			list = this.renderSwarmOverview(snapshot, width);
-			if (list.count > 0 && this.overviewTouched) {
-				this.overviewScroll = ensureBlockVisible(this.overviewScroll, list.blocks[list.selection], list.lines.length);
-			} else {
-				this.overviewScroll = clampScroll(this.overviewScroll, list.lines.length);
-			}
-		} else if (this.swarmTab === 1) {
-			list = this.renderSwarmBoard(snapshot, width);
-			this.boardScroll = ensureBlockVisible(this.boardScroll, list.blocks[list.selection], list.lines.length);
-		} else {
-			list = this.renderSwarmMembers(snapshot, width);
-			this.membersScroll = ensureBlockVisible(this.membersScroll, list.blocks[list.selection], list.lines.length);
-		}
-
-		const scroll = this.swarmTab === 0 ? this.overviewScroll : this.swarmTab === 1 ? this.boardScroll : this.membersScroll;
-		const sliced = sliceVisible(list.lines, list.blocks[list.selection], scroll, tabPrefix.length);
-		return this.renderCard({
-			width,
-			title: list.title,
-			summary: list.summary,
-			body: [...tabPrefix, ...sliced.visible],
-			highlight: sliced.highlight,
-			hints: list.hints,
-			note: list.count > 0 ? (list.selection + 1) + "/" + list.count : undefined,
-		});
+		const snapshot = this.swarmController.getSnapshot();
+		if (this.detail?.kind === "post") return this.renderDetailCard(this.renderPostDetail(this.detail.seq, width), width);
+		if (this.detail?.kind === "member") return this.renderDetailCard(this.renderMemberDetail(snapshot, this.detail.memberName, width), width);
+		if (this.detail?.kind === "run") this.closeDetail();
+		const tabs = TAB_LABELS.map((l, i) => i === this.swarmTab
+			? this.theme.bg("selectedBg", this.theme.fg("accent", this.theme.bold(` ${l} `))) : this.theme.fg("dim", ` ${l} `)).join(" ");
+		const list = this.swarmTab === 0 ? this.renderSwarmOverview(snapshot, width)
+			: this.swarmTab === 1 ? this.renderSwarmBoard(snapshot, width) : this.renderSwarmMembers(snapshot, width);
+		const key = this.swarmTab === 0 ? "overview" : this.swarmTab === 1 ? "board" : "members";
+		this.scroll[key] = this.swarmTab === 0 && !(list.count > 0 && this.overviewTouched)
+			? clampScroll(this.scroll.overview, list.lines.length) : ensureBlockVisible(this.scroll[key], list.blocks[list.selection], list.lines.length);
+		return this.renderListCard(list, this.scroll[key], [tabs], width);
 	}
 
-	private isEscape(data: string): boolean {
-		return this.keys.matches(data, "tui.select.cancel") || matchesKey(data, Key.escape) || data === "\x1b";
-	}
-
-	private isConfirm(data: string): boolean {
-		return this.keys.matches(data, "tui.select.confirm")
-			|| matchesKey(data, Key.enter)
-			|| matchesKey(data, Key.return)
-			|| data === "\r"
-			|| data === "\n";
-	}
-
-	private isBackspace(data: string): boolean {
-		return matchesKey(data, Key.backspace) || data === "\x7f" || data === "\b";
-	}
-
-	private isUp(data: string): boolean {
-		return data === "k" || this.keys.matches(data, "tui.select.up") || matchesKey(data, Key.up);
-	}
-
-	private isDown(data: string): boolean {
-		return data === "j" || this.keys.matches(data, "tui.select.down") || matchesKey(data, Key.down);
-	}
-
-	private isPageUp(data: string): boolean {
-		return this.keys.matches(data, "tui.select.pageUp") || matchesKey(data, Key.pageUp);
-	}
-
-	private isPageDown(data: string): boolean {
+	private isKey(data: string, kind: "esc" | "confirm" | "back" | "up" | "down" | "pgUp" | "pgDn"): boolean {
+		if (kind === "esc") return this.keys.matches(data, "tui.select.cancel") || matchesKey(data, Key.escape) || data === "\x1b";
+		if (kind === "confirm") return this.keys.matches(data, "tui.select.confirm") || matchesKey(data, Key.enter) || matchesKey(data, Key.return) || data === "\r" || data === "\n";
+		if (kind === "back") return matchesKey(data, Key.backspace) || data === "\x7f" || data === "\b";
+		if (kind === "up") return data === "k" || this.keys.matches(data, "tui.select.up") || matchesKey(data, Key.up);
+		if (kind === "down") return data === "j" || this.keys.matches(data, "tui.select.down") || matchesKey(data, Key.down);
+		if (kind === "pgUp") return this.keys.matches(data, "tui.select.pageUp") || matchesKey(data, Key.pageUp);
 		return this.keys.matches(data, "tui.select.pageDown") || matchesKey(data, Key.pageDown);
 	}
-
-	private openDetail(detail: PanelDetail): void {
-		this.detail = detail;
-		this.detailScroll = 0;
-		this.detailPinToBottom = false;
-		this.lastDetailMaxScroll = 0;
+	private stepIndex(current: number, data: string, pageStep: number, max: number): number | undefined {
+		if (this.isKey(data, "down")) return Math.min(max, current + 1);
+		if (this.isKey(data, "up")) return Math.max(0, current - 1);
+		if (this.isKey(data, "pgDn")) return Math.min(max, current + pageStep);
+		if (this.isKey(data, "pgUp")) return Math.max(0, current - pageStep);
+		return data === "g" ? 0 : data === "G" ? max : undefined;
 	}
+	private openDetail(detail: PanelDetail): void { this.detail = detail; this.detailScroll = 0; this.detailPinToBottom = false; this.lastDetailMaxScroll = 0; }
+	private closeDetail(): void { this.detail = undefined; this.detailScroll = 0; this.detailPinToBottom = false; }
 
-	private closeDetail(): void {
-		this.detail = undefined;
-		this.detailScroll = 0;
-		this.detailPinToBottom = false;
-	}
-
-	private handleDetailInput(data: string): void {
-		if (this.isEscape(data) || this.isBackspace(data) || data === "q") {
-			this.closeDetail();
-			this.tui.requestRender();
-			return;
-		}
-		if (this.isDown(data)) {
-			if (this.detailPinToBottom) this.detailScroll = this.lastDetailMaxScroll;
-			this.detailPinToBottom = false;
-			this.detailScroll++;
-		} else if (this.isUp(data)) {
-			if (this.detailPinToBottom) this.detailScroll = this.lastDetailMaxScroll;
-			this.detailPinToBottom = false;
-			this.detailScroll = Math.max(0, this.detailScroll - 1);
-		} else if (this.isPageDown(data)) {
-			if (this.detailPinToBottom) this.detailScroll = this.lastDetailMaxScroll;
-			this.detailPinToBottom = false;
-			this.detailScroll += VIEWPORT_ROWS;
-		} else if (this.isPageUp(data)) {
-			if (this.detailPinToBottom) this.detailScroll = this.lastDetailMaxScroll;
-			this.detailPinToBottom = false;
-			this.detailScroll = Math.max(0, this.detailScroll - VIEWPORT_ROWS);
-		} else if (data === "g") {
-			this.detailPinToBottom = false;
-			this.detailScroll = 0;
-		} else if (data === "G") {
-			this.detailPinToBottom = true;
+	private navigateList<T, K>(
+		items: readonly T[], slot: "normal" | "board" | "members", currentKey: K | undefined,
+		keyOf: (item: T) => K, setKey: (key: K | undefined) => void, open: (item: T) => PanelDetail, data: string,
+	): void {
+		if (!items.length) return;
+		const synced = syncSelection(items, this.sel[slot], currentKey, keyOf);
+		this.sel[slot] = synced.index;
+		if (this.isKey(data, "confirm")) {
+			const selected = items[synced.index];
+			if (selected) { setKey(keyOf(selected)); this.openDetail(open(selected)); }
+		} else {
+			this.sel[slot] = this.stepIndex(synced.index, data, 8, items.length - 1) ?? synced.index;
+			const next = items[this.sel[slot]];
+			setKey(next ? keyOf(next) : undefined);
 		}
 		this.tui.requestRender();
-	}
-
-	private handleNormalListInput(data: string): void {
-		if (data === "q" || this.isEscape(data)) {
-			this.done(undefined);
-			return;
-		}
-		const entries = collectPanelRuns(this.runtime, this.monitorStore);
-		if (entries.length === 0) return;
-
-		if (this.selectedRunId !== undefined) {
-			const idx = entries.findIndex((item) => item.id === this.selectedRunId);
-			if (idx !== -1) this.normalSelection = idx;
-		}
-		this.normalSelection = Math.max(0, Math.min(this.normalSelection, entries.length - 1));
-
-		if (this.isConfirm(data)) {
-			const selected = entries[this.normalSelection];
-			if (selected) {
-				this.selectedRunId = selected.id;
-				this.openDetail({ kind: "run", runId: selected.id });
-			}
-			this.tui.requestRender();
-			return;
-		}
-
-		if (this.isDown(data)) {
-			this.normalSelection = Math.min(entries.length - 1, this.normalSelection + 1);
-		} else if (this.isUp(data)) {
-			this.normalSelection = Math.max(0, this.normalSelection - 1);
-		} else if (this.isPageDown(data)) {
-			this.normalSelection = Math.min(entries.length - 1, this.normalSelection + LIST_PAGE_STEP);
-		} else if (this.isPageUp(data)) {
-			this.normalSelection = Math.max(0, this.normalSelection - LIST_PAGE_STEP);
-		} else if (data === "g") {
-			this.normalSelection = 0;
-		} else if (data === "G") {
-			this.normalSelection = entries.length - 1;
-		}
-		this.selectedRunId = entries[this.normalSelection]?.id;
-		this.tui.requestRender();
-	}
-
-	private switchSwarmTab(next: number): void {
-		this.swarmTab = (((next % TAB_LABELS.length) + TAB_LABELS.length) % TAB_LABELS.length) as 0 | 1 | 2;
-		if (this.swarmTab === 0) this.overviewTouched = false;
 	}
 
 	private handleSwarmListInput(data: string): void {
-		if (data === "q" || this.isEscape(data)) {
-			this.done(undefined);
-			return;
-		}
-		if (data === "\t" || matchesKey(data, Key.tab)) {
-			this.switchSwarmTab(this.swarmTab + 1);
+		const setTab = (next: number): void => {
+			this.swarmTab = (((next % TAB_LABELS.length) + TAB_LABELS.length) % TAB_LABELS.length) as 0 | 1 | 2;
+			if (this.swarmTab === 0) this.overviewTouched = false;
 			this.tui.requestRender();
-			return;
-		}
-		if (matchesKey(data, Key.shift("tab"))) {
-			this.switchSwarmTab(this.swarmTab - 1);
-			this.tui.requestRender();
-			return;
-		}
-		if (data === "1") {
-			this.switchSwarmTab(0);
-			this.tui.requestRender();
-			return;
-		}
-		if (data === "2") {
-			this.switchSwarmTab(1);
-			this.tui.requestRender();
-			return;
-		}
-		if (data === "3") {
-			this.switchSwarmTab(2);
-			this.tui.requestRender();
-			return;
-		}
-
+		};
+		if (data === "\t" || matchesKey(data, Key.tab)) return setTab(this.swarmTab + 1);
+		if (matchesKey(data, Key.shift("tab"))) return setTab(this.swarmTab - 1);
+		if (data === "1" || data === "2" || data === "3") return setTab(Number(data) - 1);
 		const snapshot = this.swarmController!.getSnapshot();
 		if (this.swarmTab === 0) {
 			const members = snapshot.members;
-			if (members.length === 0) {
-				if (this.isDown(data)) this.overviewScroll++;
-				else if (this.isUp(data)) this.overviewScroll = Math.max(0, this.overviewScroll - 1);
-				else if (this.isPageDown(data)) this.overviewScroll += VIEWPORT_ROWS;
-				else if (this.isPageUp(data)) this.overviewScroll = Math.max(0, this.overviewScroll - VIEWPORT_ROWS);
-				else if (data === "g") this.overviewScroll = 0;
-				else if (data === "G") this.overviewScroll = Number.MAX_SAFE_INTEGER;
-				this.tui.requestRender();
-				return;
+			if (!members.length) {
+				this.scroll.overview = this.stepIndex(this.scroll.overview, data, VIEWPORT_ROWS, Number.MAX_SAFE_INTEGER) ?? this.scroll.overview;
+				this.tui.requestRender(); return;
 			}
-			this.overviewSelection = Math.max(0, Math.min(this.overviewSelection, members.length - 1));
-			if (this.isConfirm(data)) {
-				const selected = members[this.overviewSelection];
-				if (selected) {
-					this.selectedMemberName = selected.name;
-					this.openDetail({ kind: "member", memberName: selected.name });
-				}
-				this.tui.requestRender();
-				return;
+			const synced = syncSelection(members, this.sel.overview, this.selectedMemberName, (m) => m.name);
+			this.sel.overview = synced.index;
+			if (this.isKey(data, "confirm")) {
+				const s = members[synced.index];
+				if (s) { this.selectedMemberName = s.name; this.openDetail({ kind: "member", memberName: s.name }); }
+				this.tui.requestRender(); return;
 			}
-			if (this.isDown(data)) {
-				this.overviewTouched = true;
-				this.overviewSelection = Math.min(members.length - 1, this.overviewSelection + 1);
-			} else if (this.isUp(data)) {
-				if (this.overviewSelection > 0) {
-					this.overviewTouched = true;
-					this.overviewSelection--;
-				} else {
-					// At the first roster item: scroll the Goal/Threads header back into view.
-					this.overviewTouched = false;
-					this.overviewScroll = Math.max(0, this.overviewScroll - 1);
-				}
-			} else if (this.isPageDown(data)) {
-				this.overviewTouched = true;
-				this.overviewSelection = Math.min(members.length - 1, this.overviewSelection + LIST_PAGE_STEP);
-			} else if (this.isPageUp(data)) {
-				this.overviewTouched = true;
-				this.overviewSelection = Math.max(0, this.overviewSelection - LIST_PAGE_STEP);
-			} else if (data === "g") {
-				this.overviewTouched = false;
-				this.overviewSelection = 0;
-				this.overviewScroll = 0;
-			} else if (data === "G") {
-				this.overviewTouched = true;
-				this.overviewSelection = members.length - 1;
+			if (this.isKey(data, "up") && this.sel.overview === 0) { this.overviewTouched = false; this.scroll.overview = Math.max(0, this.scroll.overview - 1); }
+			else if (data === "g") { this.overviewTouched = false; this.sel.overview = 0; this.scroll.overview = 0; }
+			else {
+				const next = this.stepIndex(this.sel.overview, data, 8, members.length - 1) ?? this.sel.overview;
+				if (next !== this.sel.overview || this.isKey(data, "down") || this.isKey(data, "pgDn") || data === "G") this.overviewTouched = true;
+				this.sel.overview = next;
 			}
-			this.selectedMemberName = members[this.overviewSelection]?.name;
+			this.selectedMemberName = members[this.sel.overview]?.name;
+			this.tui.requestRender();
 		} else if (this.swarmTab === 1) {
-			const posts = this.posts;
-			if (posts.length === 0) return;
-			this.boardSelection = Math.max(0, Math.min(this.boardSelection, posts.length - 1));
-			if (this.isConfirm(data)) {
-				const selected = posts[this.boardSelection];
-				if (selected) {
-					this.selectedPostSeq = selected.seq;
-					this.openDetail({ kind: "post", seq: selected.seq });
+			if (data === "c") {
+				const names = Object.keys(snapshot.channels);
+				if (names.length > 1) {
+					const order: Array<string | undefined> = [undefined, ...names];
+					this.channelFilter = order[(order.indexOf(this.channelFilter) + 1) % order.length];
+					this.sel.board = 0; this.selectedPostSeq = undefined; this.scroll.board = 0;
+					this.tui.requestRender();
 				}
-				this.tui.requestRender();
 				return;
 			}
-			if (this.isDown(data)) {
-				this.boardSelection = Math.min(posts.length - 1, this.boardSelection + 1);
-			} else if (this.isUp(data)) {
-				this.boardSelection = Math.max(0, this.boardSelection - 1);
-			} else if (this.isPageDown(data)) {
-				this.boardSelection = Math.min(posts.length - 1, this.boardSelection + LIST_PAGE_STEP);
-			} else if (this.isPageUp(data)) {
-				this.boardSelection = Math.max(0, this.boardSelection - LIST_PAGE_STEP);
-			} else if (data === "g") {
-				this.boardSelection = 0;
-			} else if (data === "G") {
-				this.boardSelection = posts.length - 1;
-			}
-			this.selectedPostSeq = posts[this.boardSelection]?.seq;
+			this.navigateList(this.visibleBoardPosts(), "board", this.selectedPostSeq, (p) => p.seq, (k) => { this.selectedPostSeq = k; }, (p) => ({ kind: "post", seq: p.seq }), data);
 		} else {
-			const members = snapshot.members;
-			if (members.length === 0) return;
-			this.membersSelection = Math.max(0, Math.min(this.membersSelection, members.length - 1));
-			if (this.isConfirm(data)) {
-				const selected = members[this.membersSelection];
-				if (selected) {
-					this.selectedMemberName = selected.name;
-					this.openDetail({ kind: "member", memberName: selected.name });
-				}
-				this.tui.requestRender();
-				return;
-			}
-			if (this.isDown(data)) {
-				this.membersSelection = Math.min(members.length - 1, this.membersSelection + 1);
-			} else if (this.isUp(data)) {
-				this.membersSelection = Math.max(0, this.membersSelection - 1);
-			} else if (this.isPageDown(data)) {
-				this.membersSelection = Math.min(members.length - 1, this.membersSelection + LIST_PAGE_STEP);
-			} else if (this.isPageUp(data)) {
-				this.membersSelection = Math.max(0, this.membersSelection - LIST_PAGE_STEP);
-			} else if (data === "g") {
-				this.membersSelection = 0;
-			} else if (data === "G") {
-				this.membersSelection = members.length - 1;
-			}
-			this.selectedMemberName = members[this.membersSelection]?.name;
+			this.navigateList(snapshot.members, "members", this.selectedMemberName, (m) => m.name, (k) => { this.selectedMemberName = k; }, (m) => ({ kind: "member", memberName: m.name }), data);
 		}
-		this.tui.requestRender();
 	}
 
 	handleInput(data: string): void {
 		if (this.detail) {
-			this.handleDetailInput(data);
-			return;
+			if (this.isKey(data, "esc") || this.isKey(data, "back") || data === "q") { this.closeDetail(); this.tui.requestRender(); return; }
+			if (data === "G") this.detailPinToBottom = true;
+			else {
+				const next = this.stepIndex(this.detailPinToBottom ? this.lastDetailMaxScroll : this.detailScroll, data, VIEWPORT_ROWS, Number.MAX_SAFE_INTEGER);
+				if (next !== undefined) { this.detailPinToBottom = false; this.detailScroll = next; }
+			}
+			this.tui.requestRender(); return;
 		}
-		if (this.swarmController?.isActive()) {
-			this.handleSwarmListInput(data);
-		} else {
-			this.handleNormalListInput(data);
-		}
+		if (data === "q" || this.isKey(data, "esc")) { this.done(undefined); return; }
+		if (this.swarmController?.isActive()) return this.handleSwarmListInput(data);
+		this.navigateList(collectPanelRuns(this.runtime, this.monitorStore), "normal", this.selectedRunId, (e) => e.id, (k) => { this.selectedRunId = k; }, (e) => ({ kind: "run", runId: e.id }), data);
 	}
 
-	invalidate(): void {
-		/* render computes directly from live runtime, monitor, and swarm state */
-	}
-
+	invalidate(): void { /* render computes directly from live state */ }
 	dispose(): void {
 		if (this.disposed) return;
-		this.disposed = true;
-		this.unsubMonitor();
-		this.unsubSwarm?.();
-		if (this.timer) clearInterval(this.timer);
-		this.timer = undefined;
-		this.resultCache.clear();
+		this.disposed = true; this.unsubMonitor(); this.unsubSwarm?.(); this.resultCache.clear();
+		if (this.timer) { clearInterval(this.timer); this.timer = undefined; }
 	}
 }
 
-function formatNonTuiSubagentsSummary(runtime: SubagentsPanelRuntime, monitorStore: MonitorStore = monitor): string {
-	const entries = collectPanelRuns(runtime, monitorStore);
-	if (entries.length === 0) return "No subagent runs in this session yet.";
-	const shown = entries.slice(0, 8).map((entry) => `#${entry.id} ${entry.agent} (${entry.stateLabel})`);
-	const overflow = entries.length > shown.length ? ` · +${entries.length - shown.length} more` : "";
-	return `Subagents (${entries.length} ${entries.length === 1 ? "run" : "runs"}): ${shown.join(SEPARATOR)}${overflow}`;
-}
-
-/** Open the unified interactive subagents / swarm panel in TUI mode, or notify
- * a compact status summary in non-TUI modes. */
+/** Open the unified interactive subagents / swarm panel in TUI mode, or notify a compact summary otherwise. */
 export async function openSubagentsPanel(
-	ctx: Pick<ExtensionContext, "mode" | "ui">,
-	runtime: SubagentsPanelRuntime,
-	swarmController?: PanelSwarmController,
+	ctx: Pick<ExtensionContext, "mode" | "ui">, runtime: SubagentsPanelRuntime, swarmController?: PanelSwarmController,
 ): Promise<void> {
 	if (ctx.mode !== "tui") {
-		if (swarmController?.isActive()) {
-			ctx.ui.notify(swarmController.formatCompactStatus(), "info");
-		} else {
-			ctx.ui.notify(formatNonTuiSubagentsSummary(runtime), "info");
-		}
-		return;
+		if (swarmController?.isActive()) return void ctx.ui.notify(swarmController.formatCompactStatus(), "info");
+		const entries = collectPanelRuns(runtime, monitor);
+		if (!entries.length) return void ctx.ui.notify("No subagent runs in this session yet.", "info");
+		const shown = entries.slice(0, 8).map((e) => `#${e.id} ${e.agent} (${e.stateLabel})`).join(SEP);
+		const overflow = entries.length > 8 ? ` · +${entries.length - 8} more` : "";
+		return void ctx.ui.notify(`Subagents (${entries.length} ${entries.length === 1 ? "run" : "runs"}): ${shown}${overflow}`, "info");
 	}
 	await ctx.ui.custom<undefined>(
 		(tui, theme, keys, done) => new SubagentsPanelComponent(runtime, swarmController, tui, theme, keys, done),
 		{
-			overlay: true,
-			overlayOptions: { width: "90%", maxHeight: "85%", anchor: "center" },
+			overlay: true, overlayOptions: { width: "90%", maxHeight: "85%", anchor: "center" },
 			blocked: { kind: "question", message: swarmController?.isActive() ? "Swarm board" : "Subagents panel" },
 		},
 	);

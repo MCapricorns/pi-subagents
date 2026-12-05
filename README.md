@@ -35,12 +35,12 @@ Needs Pi ≥ 1.7.0 and Node.js ≥ 22.19.0.
 
 ## Settings
 
-`/subagents-setup` is a menu; every change saves right away.
+`/subagents-setup` is a 3-role menu (`Researcher`, `Worker`, `Verifier (Swarm)`); pick a role to edit its model, thinking level, or reset it. Every change saves right away.
 
-- **Model:** type to filter, `↑`/`↓` to move, Enter to pick. "Follow main" tracks the main window's model.
+- **Model:** type to filter, `↑`/`↓` to move, Enter to pick. `Researcher` and `Worker` default to **Follow main** (`medium` thinking). `Verifier (Swarm)` defaults to **Follow worker** at that model's **strongest** supported thinking level, and can also be switched to **Follow main** or a pinned model.
 - **Thinking:** only levels the chosen model supports. A saved level the model cannot run is lowered.
-- A model that is no longer available shows `[unavailable]` and pauses that role. The main model is never used as a silent stand-in.
-- "Reset" asks before clearing both roles.
+- A model that is no longer available shows `[unavailable]` and pauses that role (including a verifier following an unavailable worker). The main model is never used as a silent stand-in.
+- **Reset** lets you clear one role or all roles back to defaults.
 
 Settings live in `~/.pi/agent/pi-subagents.json`:
 
@@ -48,11 +48,12 @@ Settings live in `~/.pi/agent/pi-subagents.json`:
 {
   "version": 2,
   "researcher": { "thinking": "medium" },
-  "worker": { "model": "provider/model-id", "thinking": "low" }
+  "worker": { "model": "provider/model-id", "thinking": "low" },
+  "verifier": { "model": "main", "thinking": "max" }
 }
 ```
 
-Broken JSON or an unknown `version` pauses new runs and leaves the file alone. `/subagents-setup` offers to repair it.
+The `verifier` block is optional; omitting it means `Follow worker · strongest`. Broken JSON or an unknown `version` pauses new runs and leaves the file alone. `/subagents-setup` offers to repair it.
 
 ## How a run works
 
@@ -66,7 +67,7 @@ Main keeps design decisions, direct answers, reading one or two files, and small
 | Role | Can do | Returns |
 | --- | --- | --- |
 | `researcher` | Read-only tools and read-only Git inspection | Answer, evidence, gaps |
-| `worker` | The main model's tools, including `codemode` | Status, changes, checks, notes |
+| `worker` | The main model's active tools (direct, `codemode` on/only, and any shell) | Status, changes, checks, notes |
 
 Subagents never delegate, commit, push, or release.
 
@@ -85,23 +86,26 @@ Subagents never delegate, commit, push, or release.
 
 ## Swarm mode
 
-Use it when one or two runs are not enough: three or more parallel streams, or work that needs an author and an independent reviewer.
+Use it when one or two runs are not enough: three or more parallel streams, or work that needs authors and an independent nitpicking reviewer discussing findings on a shared board.
 
 - **Start:** by itself, as soon as a `subagent` call would leave three or more runs live; those tasks become named members. `/swarm <goal>` starts it by hand, and main can call `swarm({ action: "start", title, goal })` to set up the board first. A `subagent` call with `swarm: false` keeps plain runs.
-- **Members:** named `worker`, `researcher`, and `verifier` runs talk on a shared board with `@mention` wakeups and channels.
-- **A verifier is mandatory.** The verifier is read-only, hunts for defects and unverified claims, and tags the author with the fix. If you add authors first, a standing `@verifier` joins by itself and wakes on the first mention. The last verifier cannot be retired while other members remain.
-- **Finish:** post `[done] <summary>`, then `/swarm end` to stop members and bring back the normal tools.
+- **Coordinator discipline:** while Swarm is active, the main model stays a coordinator (non-Swarm workspace, shell, `codemode`, and MCP tools are blocked dynamically) so authors and verifiers do the legwork inside the Swarm.
+- **Shared board & multi-agent critique:** named `worker`, `researcher`, and `verifier` members post results and critique each other via `swarm_post` and `swarm_board` with `@mention` wakeups (including CJK-adjacent mentions) and channels. If a member finishes cleanly with output but forgot `swarm_post`, its result is auto-published to the board so peers and `@verifier` can read and review it. Worktree workers hold outbound wakeups until Git integration succeeds so reviewers never inspect unapplied edits.
+- **Bounded helper delegation:** top-level Swarm workers can spawn depth-capped `researcher` or `worker` helpers into the same Swarm via `swarm_spawn` (helpers cannot spawn further helpers).
+- **Strongest mandatory verifier:** the verifier is read-only and defaults to **Worker's model at its strongest thinking level**. A standing `@verifier` joins automatically when authors are added, the last verifier cannot be retired while other members remain, and `swarm({ action: "end" })` guards against ending with unverified worker changes (unless `force: true`).
+- **Clean exit:** call `swarm({ action: "end", summary })` (or `/swarm end`) — or post `[done]` and finish the turn — to stop members, clear the widget, auto-close the open panel, and restore normal tools.
 
 | Tool | What it does |
 | --- | --- |
-| `swarm({ action })` | `start`, `title`, `add` (one member, 1–5 shards, or a fork), `model`, `retire`, `channel`, `status`, `end` |
-| `swarm_post({ text, channel? })` | Post to the board; tag `@name`, `@#channel`, or `@all` |
-| `swarm_board({ since?, seqs?, channel?, limit? })` | Read posts; no polling needed |
+| `swarm({ action })` | `start`, `title`, `add` (one member, 1–5 shards, or a fork), `models`, `model` (supports `resume: true`), `retire`, `channel`, `status` (optional `name`), `end` (optional `summary`, `force`) |
+| `swarm_post({ text, channel? })` | Post to the board; tag `@name`, `@#channel`, or `@all` (warns on unknown/retired targets) |
+| `swarm_board({ since?, seqs?, channel?, from?, tail?, limit? })` | Read or filter board posts; no polling needed |
+| `swarm_spawn({ name, role?, brief, isolation? })` | Available to top-level Swarm workers to request a bounded helper inside the same Swarm |
 
 ## Panel and widget
 
-- **Alt+S** (or `/swarm board`) opens the panel: `↑`/`↓` or `j`/`k` to move, Enter for details, Esc to go back, `q` to close. In Swarm mode, Tab or `1`–`3` switch Overview, Board, and Members.
-- The widget above the editor shows up to four running jobs and what each is doing right now. Every row has its own title, so parallel runs never look the same.
+- **Alt+S** (or `/swarm board`) opens the panel: `↑`/`↓` or `j`/`k` to move, Enter for details, `c` to cycle board channels, Esc to go back, `q` to close. In Swarm mode, Tab or `1`–`3` switch Overview, Board, and Members; the overlay closes automatically when Swarm ends.
+- The widget above the editor shows up to four running jobs and what each is doing right now (and disappears cleanly when Swarm ends). Every row has its own title, so parallel runs never look the same.
 
 ## Isolation and stopping
 

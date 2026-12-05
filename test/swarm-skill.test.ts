@@ -112,5 +112,27 @@ describe("swarm member child extension", () => {
 
 		const board = await tools.get("swarm_board").execute("t4", {});
 		assert.match(board.content[0].text, /\[#1 #api builder \d{2}:\d{2}\] @verifier \[done\] API ready/u);
+
+		// When PI_SWARM_ALLOW_HELPERS=1, depth-1 workers also receive direct swarm_spawn.
+		const prevHelpers = process.env.PI_SWARM_ALLOW_HELPERS;
+		process.env.PI_SWARM_ALLOW_HELPERS = "1";
+		try {
+			const helperTools = new Map<string, any>();
+			registerSwarmMemberExtension({
+				registerTool: (tool: any) => helperTools.set(tool.name, tool),
+			} as unknown as ExtensionAPI);
+			assert.deepEqual([...helperTools.keys()].sort(), ["swarm_board", "swarm_post", "swarm_spawn"]);
+			assert.equal(helperTools.get("swarm_spawn").exposure, "direct");
+			const spawned = await helperTools.get("swarm_spawn").execute("t5", {
+				name: "parser-check",
+				role: "researcher",
+				brief: "Audit parser edge cases",
+			});
+			assert.notEqual(spawned.isError, true);
+			assert.match(spawned.content[0].text, /Requested helper @parser-check/u);
+		} finally {
+			if (prevHelpers === undefined) delete process.env.PI_SWARM_ALLOW_HELPERS;
+			else process.env.PI_SWARM_ALLOW_HELPERS = prevHelpers;
+		}
 	});
 });
