@@ -221,9 +221,9 @@ describe("swarm escalator", () => {
 		assert.deepEqual(result.failures, ["@researcher-1: model unavailable"]);
 	});
 
-	it("serializes concurrent escalate() calls and derives meaningful title and plan threads", async (t) => {
+	it("serializes concurrent escalate() calls and uses the user's request as goal and title", async (t) => {
 		const h = await createHarness(t);
-		const escalator = createSwarmEscalator(h.controller);
+		const escalator = createSwarmEscalator(h.controller, { userGoal: () => "  Harden the parser and cache layers  " });
 		const [first, second] = await Promise.all([
 			escalator.escalate(h.ctx, [
 				{ agent: "researcher", task: "Audit parser edge cases", cwd: h.root },
@@ -238,9 +238,27 @@ describe("swarm escalator", () => {
 		const allNames = [...first.members, ...second.members].map((m) => m.name);
 		assert.deepEqual(allNames, ["researcher-1", "worker-1", "researcher-2"]);
 		const snap = h.controller.getSnapshot();
-		assert.ok(snap.title && snap.title !== "Subagent fan-out", "derived title reflects actual tasks");
-		assert.equal(snap.plan?.threads.length, 2);
-		assert.deepEqual(snap.plan?.threads[0]?.members, ["researcher-1"]);
+		assert.equal(snap.goal, "Harden the parser and cache layers");
+		assert.equal(snap.title, "Harden the parser and cache layers");
+		assert.equal(snap.threads.length, 2);
+		assert.deepEqual(snap.threads[0]?.members, ["researcher-1"]);
+		assert.equal(snap.threads[0]?.status, undefined, "no hard-coded thread status");
+	});
+
+	it("without a user request, leaves the goal empty and titles the swarm from its threads until renamed", async (t) => {
+		const h = await createHarness(t);
+		await createSwarmEscalator(h.controller).escalate(h.ctx, [
+			{ agent: "researcher", task: "Audit parser edge cases", cwd: h.root },
+			{ agent: "researcher", task: "Audit storage cleanup", cwd: h.root },
+		]);
+		let snap = h.controller.getSnapshot();
+		assert.equal(snap.goal, undefined);
+		assert.match(snap.title, /\+/u, "title joins the first two thread titles");
+		snap = await h.controller.setTitleAndPlan({ goal: "Ship the parser audit" });
+		assert.equal(snap.title, "Ship the parser audit", "auto title follows a newly set goal");
+		snap = await h.controller.setTitleAndPlan({ title: "Parser audit" });
+		snap = await h.controller.setTitleAndPlan({ goal: "Different goal" });
+		assert.equal(snap.title, "Parser audit", "an explicit title sticks");
 	});
 });
 

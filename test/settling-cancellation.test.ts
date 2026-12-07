@@ -64,7 +64,7 @@ async function settlingRun() {
 	assert.ok(started.runId);
 	const thread = runtime.threads.get(started.runId) as SubagentThread;
 	// Stand in for a worktree integration waiting in the repository lane.
-	thread.finalizeIsolation = async (_generation, result) => {
+	thread.finalizeIsolation = async (result) => {
 		entered();
 		await released;
 		if (result) result.integrationStatus = "integrated";

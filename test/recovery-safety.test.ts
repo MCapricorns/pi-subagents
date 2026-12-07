@@ -15,6 +15,7 @@ import {
 	getRecoveryManifestPath,
 	persistRecoveryRecords,
 	readRecoveryRecords,
+	referencedRecoveryPaths,
 	type RecoveryRecord,
 } from "../src/isolation/recovery.ts";
 import { runStartupCleanup } from "../src/isolation/startup.ts";
@@ -149,7 +150,7 @@ describe("recovery manifest path validation and retention", () => {
 			await persistRecoveryRecords(configPath, [record]);
 			const future = Date.now() + PROJECT_ROOT_MAX_AGE_MS + 60_000;
 
-			const removed = await pruneStaleProjectRoots(configPath, { now: future });
+			const removed = await pruneStaleProjectRoots(configPath, { now: future, referenced: await referencedRecoveryPaths(configPath, await readRecoveryRecords(configPath)) });
 			assert.deepEqual(removed, []);
 			assert.equal(existsSync(group), true);
 		});

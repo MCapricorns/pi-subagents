@@ -15,8 +15,10 @@ import {
 	extractBriefTargets,
 	findUnresolvedWriteOwner,
 	findWriteScopeOwners,
+	formatMergedWorkerTask,
 	recordChildToolStart,
 	registerLeaseGuardHooks,
+	splitMergedWorkerParts,
 	waitForWriteOwners,
 	writeOwnersToWait,
 } from "../src/lifecycle/lease-guard.ts";
@@ -27,7 +29,7 @@ import { monitor } from "../src/presentation/monitor.ts";
 function makeThread(id: number, agentName: "researcher" | "worker", task: string, cwd: string, state: ThreadState = "running"): SubagentThread {
 	return {
 		id,
-		generation: 1,
+		durableId: `fixture-${id}`,
 		agentName,
 		task,
 		cwd,
@@ -82,6 +84,14 @@ function makeHarness(root: string) {
 }
 
 describe("extractBriefTargets", () => {
+	it("round-trips merged worker briefs through their parser", () => {
+		const parts = ["Edit src/a.ts (see notes).\n\nKeep tests green.", "Update src/b.ts.", "Document src/a.ts."];
+		const merged = formatMergedWorkerTask(parts, ["src/a.ts", "src/b.ts"]);
+		assert.deepEqual(splitMergedWorkerParts(merged), parts);
+		assert.deepEqual(splitMergedWorkerParts(merged.replaceAll("\n", "\r\n")), parts.map((p) => p.replaceAll("\n", "\r\n")));
+		assert.equal(splitMergedWorkerParts(parts.join("\n\n")), undefined);
+	});
+
 	it("extracts positive write targets while ignoring negative and reference clauses", () => {
 		const cwd = process.cwd();
 		const targets = extractBriefTargets(
@@ -587,8 +597,8 @@ describe("runtime lease guard", () => {
 			// Live overlapping owners are returned for waiting instead of rejection.
 			h.runtime.threads.set(51, makeThread(51, "worker", "Edit src/a.ts", root, "running"));
 			const owners = findWriteScopeOwners(h.runtime, "worker", "Refactor src/a.ts", root);
-			assert.deepEqual(owners, { waitFor: [{ id: 51, path: "src/a.ts" }] });
-			assert.deepEqual(findWriteScopeOwners(h.runtime, "worker", "Refactor src/z.ts", root), { waitFor: [] });
+			assert.deepEqual(owners, [{ id: 51, path: "src/a.ts" }]);
+			assert.deepEqual(findWriteScopeOwners(h.runtime, "worker", "Refactor src/z.ts", root), []);
 		} finally { await h.cleanup(); }
 	});
 
@@ -665,7 +675,6 @@ describe("runtime lease guard", () => {
 				active: swarmActive,
 				verifiers: ["verifier"],
 				workers: ["builder"],
-				members: ["builder", "verifier"],
 			}),
 		});
 		const emitTool = async (toolName: string, input: Record<string, unknown> = {}) => {

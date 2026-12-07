@@ -88,7 +88,7 @@ Subagents never delegate, commit, push, or release.
 
 Use it when one or two runs are not enough: three or more parallel streams, or work that needs authors and an independent nitpicking reviewer discussing findings on a shared board.
 
-- **Start:** by itself, as soon as a `subagent` call would leave three or more runs live; those tasks become named members. `/swarm <goal>` starts it by hand, and main can call `swarm({ action: "start", title, goal })` to set up the board first. A `subagent` call with `swarm: false` keeps plain runs.
+- **Start:** by itself, as soon as a `subagent` call would leave three or more runs live; those tasks become named members and plan threads (`T1`, `T2`, ...), and the swarm's goal is your latest request. `/swarm <goal>` starts it by hand, and main can call `swarm({ action: "start", title, goal })` to set up the board first. Until a title is set explicitly, it follows the goal (or the first thread titles). A `subagent` call with `swarm: false` keeps plain runs.
 - **Coordinator discipline:** while Swarm is active, the main model stays a coordinator (non-Swarm workspace, shell, `codemode`, and MCP tools are blocked dynamically) so authors and verifiers do the legwork inside the Swarm.
 - **Shared board & multi-agent critique:** named `worker`, `researcher`, and `verifier` members post results and critique each other via `swarm_post` and `swarm_board` with `@mention` wakeups (including CJK-adjacent mentions) and channels. If a member finishes cleanly with output but forgot `swarm_post`, its result is auto-published to the board so peers and `@verifier` can read and review it. Worktree workers hold outbound wakeups until Git integration succeeds so reviewers never inspect unapplied edits.
 - **Bounded helper delegation:** top-level Swarm workers can spawn depth-capped `researcher` or `worker` helpers into the same Swarm via `swarm_spawn` (helpers cannot spawn further helpers).
@@ -104,8 +104,9 @@ Use it when one or two runs are not enough: three or more parallel streams, or w
 
 ## Panel and widget
 
-- **Alt+S** (or `/swarm board`) opens the panel: `↑`/`↓` or `j`/`k` to move, Enter for details, `c` to cycle board channels, Esc to go back, `q` to close. In Swarm mode, Tab or `1`–`3` switch Overview, Board, and Members; the overlay closes automatically when Swarm ends.
-- The widget above the editor shows up to four running jobs and what each is doing right now (and disappears cleanly when Swarm ends). Every row has its own title, so parallel runs never look the same.
+- **Alt+S** (or `/swarm board`) opens the panel: `↑`/`↓` or `j`/`k` to move, Enter for details, `c` to cycle board channels, Esc to go back, `q` to close. In Swarm mode, Tab or `1`–`3` switch Overview, Board, and Members; the overlay closes automatically when Swarm ends. Long thread titles wrap with their owners still visible, and the panel shrinks to fit short terminals.
+- The widget above the editor shows up to four running jobs and what each is doing right now (and disappears cleanly when Swarm ends). Every row has its own title, so parallel runs never look the same. A kept worktree shows `apply failed` only when its changes did not land; otherwise it shows `cleanup failed`.
+- Invisible characters (zero-width spaces, bidi controls, variation selectors, tag characters) are stripped from everything the panel, widget, and tool rows draw, so a task text carrying them can no longer garble a row or push it past the border.
 
 ## Isolation and stopping
 

@@ -20,8 +20,9 @@ Swarm mode starts in three ways:
 
 - **Automatic (fan-out):** a `subagent` call that would leave 3+ runs live
   escalates: the tasks become named members (`@researcher-1`, `@worker-1`, ...)
-  and the standing verifier joins. Pass `swarm: false` on that call to keep
-  plain one-shot runs.
+  and plan threads, the user's latest request becomes the goal, and the
+  standing verifier joins. Pass `swarm: false` on that call to keep plain
+  one-shot runs.
 - **Manual (user-triggered):** `/swarm <goal>` or `/skill:swarm <goal>`.
 - **By hand (model-triggered):** call `swarm({ action: "start", title, goal, threads })`
   to set up the board and plan before any member exists, then add members with
@@ -46,7 +47,8 @@ When all work is verified:
   to named Swarm members and keep coordinator turns short.
 - **Set the plan early.** Call `swarm({ action: "title", title, goal, threads })`
   (with thread `status`: `pending` | `in_progress` | `verifying` | `done` | `blocked`)
-  so `/swarm board` shows a clear Overview of goals, threads, and owners.
+  so `/swarm board` shows a clear Overview of goals, threads, and owners. An
+  auto title follows the goal until you set `title` yourself.
 - **Never poll `swarm_board`.** Pi wakes you automatically when a member tags
   `@coordinator`, `@all`, or `@#channel`, or when the zero-token stall detector
   fires `[stall]`. End your turn after assigning work and wait for wakeups.

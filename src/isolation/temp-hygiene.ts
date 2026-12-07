@@ -30,7 +30,7 @@ function loadSqliteDatabaseSync(): DatabaseSyncCtor | null {
 export interface DirectoryOccupancyLock { readonly lockPath: string; release(): void; }
 
 /** Hold an OS handle inside `dir` while active (SQLite omits FILE_SHARE_DELETE on Windows). */
-export function acquireDirectoryOccupancyLock(dir: string, fileName = `.active-${process.pid}-run.lock`): DirectoryOccupancyLock {
+export function acquireDirectoryOccupancyLock(dir: string, fileName: string): DirectoryOccupancyLock {
 	const lockPath = join(dir, fileName);
 	let released = false, db: { close(): void } | undefined, fd: number | undefined;
 	try {
@@ -165,6 +165,9 @@ export function isProcessAlive(pid: number): boolean {
 
 export const isTempOwnerAlive = (owner: TempOwner): boolean =>
 	(owner.bootId === undefined || isSameBoot(owner.bootId)) && isProcessAlive(owner.pid);
+/** An owned temp dir is live while a live process holds its occupancy lock or its owner marker names a live process. */
+export const isOwnedTempDirLive = (dir: string, owner = readTempOwnerMarker(dir)): boolean =>
+	hasLiveActiveLock(dir) || (owner !== undefined && isTempOwnerAlive(owner));
 
 function writeTempOwnerMarker(dir: string): void {
 	try {
@@ -192,10 +195,11 @@ function sweepOrphanTempDirs(rootDir: string, prefixes: readonly string[], optio
 	for (const entry of readPlainDirEntries(rootDir) ?? []) {
 		if (!entry.isDirectory() || entry.isSymbolicLink() || !prefixes.some((p) => entry.name.startsWith(p))) continue;
 		const path = join(rootDir, entry.name);
-		if (options.keep?.(path) || hasLiveActiveLock(path)) continue;
+		if (options.keep?.(path)) continue;
 		const owner = readTempOwnerMarker(path);
+		if (isOwnedTempDirLive(path, owner)) continue;
 		if (owner) {
-			if (!isTempOwnerAlive(owner)) try { rmSync(path, { recursive: true, force: true }); } catch { /* retry next sweep */ }
+			try { rmSync(path, { recursive: true, force: true }); } catch { /* retry next sweep */ }
 			continue;
 		}
 		try { if (now - statSync(path).mtimeMs > UNMARKED_TEMP_MAX_AGE_MS) rmSync(path, { recursive: true, force: true }); } catch { /* ignore */ }

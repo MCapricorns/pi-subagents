@@ -2,7 +2,7 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { stringEnum } from "../configuration/schema.ts";
+import { boardReadParams, optStr, reqStr, stringEnum } from "../configuration/schema.ts";
 import {
 	appendBoardPost, DEFAULT_CHANNEL, findInvalidMentionWarnings, formatBoardPage, normalizeChannelName,
 	normalizeMemberName, primaryChannelFor, readBoard, readMembersState, SWARM_HELPER_TOOL_NAME,
@@ -21,9 +21,6 @@ const channelsFromState = (state: SwarmMembersState | undefined, member: string,
 const ann = (readOnlyHint: boolean, openWorldHint = false) => ({ readOnlyHint, destructiveHint: false, idempotentHint: readOnlyHint, openWorldHint });
 const toolOk = <D>(text: string, details: D): ToolResult<D> => ({ content: [{ type: "text", text }], details });
 const toolErr = (text: string): ToolResult<Record<string, never>> => ({ content: [{ type: "text", text }], details: {}, isError: true });
-const reqStr = (description: string) => Type.String({ minLength: 1, pattern: "\\S", description });
-const optStr = (description: string) => Type.Optional(Type.String({ description }));
-const optInt = (minimum: number, description: string, maximum?: number) => Type.Optional(Type.Integer({ minimum, ...(maximum ? { maximum } : {}), description }));
 
 export default function (pi: ExtensionAPI): void {
 	const swarmDir = process.env.PI_SWARM_DIR?.trim();
@@ -57,14 +54,7 @@ export default function (pi: ExtensionAPI): void {
 		name: "swarm_board", label: "Swarm Board", exposure: "direct", executionMode: "parallel", annotations: ann(true),
 		description: "Read paginated posts from the shared Swarm message board. Defaults to #main, your subscribed channels, and any cross-channel @mentions targeting you.",
 		promptSnippet: "Read paginated posts from the shared Swarm message board",
-		parameters: Type.Object({
-			since: optInt(0, "Read posts strictly after this sequence number."),
-			seqs: Type.Optional(Type.Array(Type.Integer({ minimum: 1 }), { maxItems: 50, description: "Fetch specific sequence numbers." })),
-			channel: optStr('Filter to one channel, or "*" for all channels.'),
-			from: optStr("Filter to posts authored by one member or coordinator."),
-			limit: optInt(1, "Maximum number of posts to return.", 100),
-			tail: optInt(1, "Return only the newest N matching posts.", 100),
-		}),
+		parameters: boardReadParams({ channel: 'Filter to one channel, or "*" for all channels.', from: "Filter to posts authored by one member or coordinator." }),
 		async execute(_id, params) {
 			const memberChannels = channelsFromState(await readMembersState(swarmDir), memberName, fallback);
 			const channel = params.channel ? normalizeChannelName(params.channel) : undefined;

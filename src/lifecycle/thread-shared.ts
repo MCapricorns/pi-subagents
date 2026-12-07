@@ -15,10 +15,12 @@ import { monitor } from "../presentation/monitor.ts";
 import type { SubagentRuntime, SubagentThread, ThreadState } from "./runtime.ts";
 
 const CONTROL_QUIESCE_TIMEOUT_MS = 20_000;
-const isLiveState = (s: ThreadState): boolean => s === "queued" || s === "running" || s === "interrupting";
+export const isLiveState = (s: ThreadState): boolean => s === "queued" || s === "running" || s === "interrupting";
 
 export const isActiveThread = (thread: Pick<SubagentThread, "state" | "lifecycleOperation">): boolean =>
 	thread.lifecycleOperation !== undefined || isLiveState(thread.state);
+/** Active and not yet retired by a stop: the thread still owns its leases and child work. */
+export const isLiveThread = (thread: Pick<SubagentThread, "state" | "lifecycleOperation" | "retired">): boolean => !thread.retired && isActiveThread(thread);
 
 export function statusDisplayState(thread: Pick<SubagentThread, "state" | "lifecycleOperation" | "retired">): string {
 	if (thread.lifecycleOperation === "stop" || thread.state === "interrupting") return "stopping";
@@ -58,7 +60,6 @@ export function withWorktreeSystemPrompt(agent: AgentConfig, worktree: Pick<Work
 }
 
 export interface DispatchEnvironment { ctx: ExtensionContext; config: SubagentsConfig; agents: AgentConfig[]; }
-export interface ThreadLifecycleDeps { runtime: SubagentRuntime; runCtx?: ExtensionContext; }
 
 export interface StartBackgroundOptions {
 	resumeSession?: { sessionId: string; sessionDir: string };

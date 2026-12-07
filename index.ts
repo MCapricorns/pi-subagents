@@ -1,6 +1,5 @@
 /** pi-subagents extension entry point: wires runtime, tools, commands, shortcuts, and prompt hooks. */
 
-import { stripVTControlCharacters } from "node:util";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { errorMessage, getConfigPath, loadConfig } from "./src/configuration/config.ts";
@@ -15,12 +14,13 @@ import { runStartupCleanup } from "./src/isolation/startup.ts";
 import { isSettlingThread, registerCancellationHooks } from "./src/lifecycle/cancellation.ts";
 import { createDispatchCore } from "./src/lifecycle/dispatch-core.ts";
 import { registerLeaseGuardHooks } from "./src/lifecycle/lease-guard.ts";
-import { createRuntime } from "./src/lifecycle/runtime.ts";
+import { createRuntime, type SubagentThread } from "./src/lifecycle/runtime.ts";
 import { parseExactRunId, stopThreads } from "./src/lifecycle/stop.ts";
-import { formatRuntimeCompletionBlock, isActiveThread, statusDisplayState } from "./src/lifecycle/thread-shared.ts";
+import { formatRuntimeCompletionBlock, isLiveThread, statusDisplayState } from "./src/lifecycle/thread-shared.ts";
 import { registerLookupTools } from "./src/lifecycle/tools.ts";
 import { registerAnnouncements } from "./src/presentation/announcements.ts";
-import { monitor } from "./src/presentation/monitor.ts";
+import { formatRetainedWorktreeNote } from "./src/presentation/format.ts";
+import { cleanDisplayText, monitor } from "./src/presentation/monitor.ts";
 import { openSubagentsPanel, readResultPreview } from "./src/presentation/panel-ui.ts";
 import { clearActiveRunsWidget, setSwarmWidgetSource } from "./src/presentation/widget.ts";
 import { openSwarmBoardOverlay } from "./src/swarm/board-ui.ts";
@@ -69,12 +69,12 @@ export default function (pi: ExtensionAPI): void {
 
 	const renderPlain = (type: string, label: string, color: "toolTitle" | "warning") =>
 		pi.registerMessageRenderer(type, (msg, _o, theme) => {
-			const body = stripVTControlCharacters(String(msg.content ?? "")).trimEnd();
+			const body = cleanDisplayText(String(msg.content ?? "")).trimEnd();
 			return new Text([theme.fg(color, theme.bold(label)), ...(body ? [body] : [])].join("\n"), 0, 0);
 		});
 	pi.registerMessageRenderer("subagent-result", (msg, opts, theme) => {
 		const details = msg.details as { totals?: string; resultFiles?: string[] } | undefined;
-		const body = stripVTControlCharacters(String(msg.content ?? "")).trimEnd();
+		const body = cleanDisplayText(String(msg.content ?? "")).trimEnd();
 		const files = details?.resultFiles ?? [];
 		const lines = [
 			theme.fg("toolTitle", theme.bold("subagent result")), ...(body ? [body] : []),
@@ -89,7 +89,9 @@ export default function (pi: ExtensionAPI): void {
 
 	const dispatchCore = createDispatchCore(runtime);
 	const swarm = createSwarmController(pi, runtime, dispatchCore);
-	registerSubagentTool(pi, runtime, dispatchCore, { escalate: createSwarmEscalator(swarm) });
+	// Latest typed user request: the real goal when a fan-out auto-escalates to Swarm.
+	let lastUserRequest: string | undefined;
+	registerSubagentTool(pi, runtime, dispatchCore, { escalate: createSwarmEscalator(swarm, { userGoal: () => lastUserRequest }) });
 	registerLookupTools(pi, runtime, dispatchCore);
 	registerSwarmTools(pi, swarm);
 	setSwarmWidgetSource(swarm);
@@ -100,6 +102,7 @@ export default function (pi: ExtensionAPI): void {
 		monitor.beginTurn();
 		dispatchCore.scheduleCleanup();
 		const trimmed = event.text.trim();
+		if (event.source !== "extension" && trimmed && !trimmed.startsWith("/")) lastUserRequest = trimmed;
 		if (/^\/skill:swarm(?:\s|$)/u.test(trimmed) && !swarm.isActive()) {
 			try { await swarm.start(ctx, { goal: trimmed.replace(/^\/skill:swarm\s*/u, "").trim() || undefined }); }
 			catch (error) { ctx.ui.notify(`Could not start Swarm mode: ${errorMessage(error)}`, "error"); }
@@ -148,16 +151,18 @@ export default function (pi: ExtensionAPI): void {
 		handler: async (args, ctx) => {
 			if (!runtime.sessionActive) return;
 			const trimmed = args.trim();
+			// Stoppable: live (not retired; a stop retires) and not settling into its final answer.
+			const stoppable = (t: SubagentThread): boolean => isLiveThread(t) && !isSettlingThread(t);
 			let targets: number[];
 			if (!trimmed || trimmed.toLowerCase() === "all") {
-				targets = [...runtime.threads.values()].filter((t) => isActiveThread(t) && !t.retired && !isSettlingThread(t)).map((t) => t.id);
+				targets = [...runtime.threads.values()].filter(stoppable).map((t) => t.id);
 				if (!targets.length) { ctx.ui.notify("No active subagent runs to stop.", "info"); return; }
 			} else {
 				const id = parseExactRunId(trimmed);
 				if (id === undefined) { ctx.ui.notify(`Invalid run id "${trimmed}". Use /subagents-stop, /subagents-stop all, or /subagents-stop <id>.`, "warning"); return; }
 				const thread = runtime.threads.get(id);
 				if (!thread) { ctx.ui.notify(`No subagent run matches #${id}.`, "warning"); return; }
-				if (thread.retired || thread.lifecycleOperation === "stop" || isSettlingThread(thread) || !isActiveThread(thread)) { ctx.ui.notify(`Run #${id} is already ${statusDisplayState(thread)}.`, "info"); return; }
+				if (!stoppable(thread)) { ctx.ui.notify(`Run #${id} is already ${statusDisplayState(thread)}.`, "info"); return; }
 				targets = [id];
 			}
 			const { stopped, stoppedIds, retainedIntegration, pendingIntegration, completionResults } = await stopThreads(runtime, targets, "Stopped by /subagents-stop.");
@@ -169,12 +174,13 @@ export default function (pi: ExtensionAPI): void {
 				display: false, details: { runIds: stoppedIds },
 			}, { deliverAs: "nextTurn", triggerTurn: false });
 			const recovery = completionResults.filter((r) => r.integrationStatus === "retained").flatMap((r) => [r.integrationPatchPath, r.integrationWorktreePath].filter((v): v is string => Boolean(v)));
+			const retainedNote = formatRetainedWorktreeNote(retainedIntegration, recovery);
 			const notes = [
 				`Stopped ${plural(stopped.length, "subagent run")}: ${stopped.join(", ")}.`,
-				...(retainedIntegration.length ? [`Integration failed for ${retainedIntegration.join(", ")}; recovery artifacts kept${recovery.length ? ` (${recovery.join(", ")})` : ""}.`] : []),
+				...(retainedNote ? [retainedNote] : []),
 				...(pendingIntegration.length ? [`Integration is still finalizing in the background for ${pendingIntegration.join(", ")}.`] : []),
 			];
-			ctx.ui.notify(notes.join(" "), retainedIntegration.length ? "warning" : "info");
+			ctx.ui.notify(notes.join(" "), retainedNote ? "warning" : "info");
 		},
 	});
 

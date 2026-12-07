@@ -5,7 +5,6 @@ import { opendir, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { getSubagentsRoot } from "../execution/spawn.ts";
 import { hasLiveManifestLock } from "../isolation/manifest-mutation.ts";
-import { readRecoveryRecords, referencedRecoveryPaths, type RecoveryRecord } from "../isolation/recovery.ts";
 import { hasLiveActiveLock, isTempOwnerAlive, listProjectDirs, probeTrustedStorageRoot, PROJECT_SUBDIR_SET, readTempOwnerMarker } from "../isolation/temp-hygiene.ts";
 import { isPathInside } from "../isolation/worktree.ts";
 
@@ -25,10 +24,6 @@ export function removeLegacyThreadManifests(durableRoot: string): void {
 			} catch { /* already gone or locked; a later pass retries */ }
 		}
 	}
-}
-
-export async function readReferencedDurablePaths(configPath: string, recoveryRecords?: readonly RecoveryRecord[]): Promise<Set<string>> {
-	return referencedRecoveryPaths(configPath, recoveryRecords ?? await readRecoveryRecords(configPath));
 }
 
 const hasLiveDirLock = (dir: string): boolean => { const o = readTempOwnerMarker(dir); return Boolean(o && isTempOwnerAlive(o)) || hasLiveActiveLock(dir); };
@@ -86,10 +81,10 @@ async function isIdleSinceAsync(root: string, cutoffMs: number, now: number): Pr
 }
 
 /** Delete idle project dirs past PROJECT_ROOT_MAX_AGE_MS, preserving empty or recovery-referenced dirs. */
-export async function pruneStaleProjectRoots(configPath: string, options: { now?: number; referenced?: ReadonlySet<string> } = {}): Promise<string[]> {
-	const now = options.now ?? Date.now(), root = getSubagentsRoot(configPath);
+export async function pruneStaleProjectRoots(configPath: string, { now = Date.now(), referenced }: { now?: number; referenced: ReadonlySet<string> }): Promise<string[]> {
+	const root = getSubagentsRoot(configPath);
 	if (!probeTrustedStorageRoot(root)) return [];
-	const referenced = options.referenced ?? await readReferencedDurablePaths(configPath), cutoffMs = now - PROJECT_ROOT_MAX_AGE_MS;
+	const cutoffMs = now - PROJECT_ROOT_MAX_AGE_MS;
 	const removed = await Promise.all(listProjectDirs(root).map(async (projectDir) => {
 		for (const ref of referenced) if (isPathInside(projectDir, ref)) return undefined;
 		if (!await isIdleSinceAsync(projectDir, cutoffMs, now)) return undefined;

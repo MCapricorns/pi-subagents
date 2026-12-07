@@ -11,15 +11,16 @@ import { pruneEmptyProjectDirs, type DirectoryOccupancyLock } from "../isolation
 import { releaseWorktreeLock, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../isolation/worktree.ts";
 import { isRunActiveStatus, monitor, statusLabel } from "../presentation/monitor.ts";
 import { createCompletionBatcher, formatActiveRunsFooter, formatCompletionMessage, perModelTotals, type CompletionBatcher, type CompletionMessageItem } from "./completion.ts";
+import { isLiveState } from "./thread-shared.ts";
 
 export const CANCELLATION_STATS_ENTRY = "subagent-cancellation-stats";
 export type ThreadState = "queued" | "running" | "interrupting" | "completed" | "failed" | "stopped";
 export type ThreadLifecycleOperation = "stop" | "settle";
 
 export interface SubagentThread {
-	id: number; generation: number; durableId?: string;
+	id: number; durableId: string;
 	agentName: string; task: string;
-	cwd: string; parentCwd?: string; executionCwd: string;
+	cwd: string; executionCwd: string;
 	thinkingLevel?: ThinkingLevel; isolation: IsolationMode; worktree?: WorktreeIsolation;
 	state: ThreadState; control: RunControl;
 	lastSteering?: SteeringReceipt & { message: string };
@@ -28,7 +29,7 @@ export interface SubagentThread {
 	sessionId?: string; sessionDir?: string;
 	elapsedMs: number; lastResult?: SingleResult;
 	retired?: boolean; waitingFor?: string;
-	finalizeIsolation: (generation: number, result?: SingleResult) => Promise<WorktreeFinalization | undefined>;
+	finalizeIsolation: (result?: SingleResult) => Promise<WorktreeFinalization | undefined>;
 }
 
 export interface SubagentRuntime {
@@ -175,14 +176,13 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			if (!runtime.sessionActive) return;
 			runtime.sessionActive = false;
 			const shutdownThreads = [...runtime.threads.values()];
-			const liveStates = new Set<ThreadState>(["queued", "running", "interrupting"]);
 			// Claim stop synchronously before awaiting; settling threads keep ownership for recovery records.
-			const interrupting = shutdownThreads.filter((t) => !t.retired && t.lifecycleOperation !== "settle" && liveStates.has(t.state));
+			const interrupting: SubagentThread[] = [];
 			for (const t of shutdownThreads) {
 				if (t.lifecycleOperation === "settle") continue;
 				t.lifecycleVersion++;
 				t.lifecycleOperation = "stop";
-				if (!t.retired && liveStates.has(t.state)) t.state = "stopped";
+				if (!t.retired && isLiveState(t.state)) { interrupting.push(t); t.state = "stopped"; }
 			}
 			runtime.completionBatcher.dispose();
 			heldCompletions = [];

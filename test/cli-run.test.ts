@@ -6,23 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { appendBoundedStderr, buildChildLaunchArgs, CHILD_STDERR_MAX_CHARS, runCliAgentAttempt } from "../src/execution/cli-run.ts";
-import { getResultOutput, isFailedResult, isModelLevelFailure } from "../src/execution/spawn.ts";
+import { getResultOutput, isFailedResult, isModelLevelFailure, runWorker } from "../src/execution/spawn.ts";
 import { RunControl, type SteeringReceipt } from "../src/execution/run-control.ts";
 
-async function withChild(
-	onPrompt: string,
-	verify: (result: Awaited<ReturnType<typeof runCliAgentAttempt>>, receipt?: SteeringReceipt) => void,
-	stopOnStart = false,
-	onSteer?: string,
-	env?: NodeJS.ProcessEnv,
-	onUiResponse?: string,
-	timeoutMs = 10_000,
-	idleTimeoutMs = 0,
-): Promise<void> {
-	const root = await mkdtemp(join(tmpdir(), "pi-subagents-cli-test-"));
-	const child = join(root, "child.mjs");
-	const previousScript = process.argv[1];
-	await writeFile(child, `
+/** Minimal Pi RPC child: answers the initial prompt by running `onPrompt`. */
+const fakeChildScript = (onPrompt: string, onSteer?: string, onUiResponse?: string): string => `
 const send = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
 const assistant = (stopReason, text = "", errorMessage) => send({
  type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], stopReason, errorMessage }
@@ -43,7 +31,22 @@ process.stdin.on("data", chunk => {
   ${onPrompt}
  }
 });
-`, "utf8");
+`;
+
+async function withChild(
+	onPrompt: string,
+	verify: (result: Awaited<ReturnType<typeof runCliAgentAttempt>>, receipt?: SteeringReceipt) => void,
+	stopOnStart = false,
+	onSteer?: string,
+	env?: NodeJS.ProcessEnv,
+	onUiResponse?: string,
+	timeoutMs = 10_000,
+	idleTimeoutMs = 0,
+): Promise<void> {
+	const root = await mkdtemp(join(tmpdir(), "pi-subagents-cli-test-"));
+	const child = join(root, "child.mjs");
+	const previousScript = process.argv[1];
+	await writeFile(child, fakeChildScript(onPrompt, onSteer, onUiResponse), "utf8");
 	try {
 		process.argv[1] = child;
 		const control = new RunControl("Test native Pi");
@@ -367,12 +370,49 @@ globalThis.collectUi = (cmd) => {
 			const result = await pending;
 			assert.equal(result.stopReason, "aborted");
 			assert.equal(result.errorMessage, "User cancelled");
-			assert.deepEqual(control.getChildPids(), []);
 			assert.equal(control.getPhase(), "stopped");
 		} finally {
 			process.argv[1] = previousScript;
 			await rm(root, { recursive: true, force: true });
 		}
+	});
+
+	it("keeps a settled answer when a stop lands before the lingering child exits", { timeout: 15_000 }, async () => {
+		const root = await mkdtemp(join(tmpdir(), "pi-subagents-cli-late-stop-"));
+		const previousScript = process.argv[1];
+		try {
+			process.argv[1] = join(root, "child.mjs");
+			await writeFile(process.argv[1], fakeChildScript('assistant("stop", "Complete answer"); send({ type: "agent_settled" }); setInterval(() => undefined, 1_000);'), "utf8");
+			const control = new RunControl("Late stop");
+			let stopping: Promise<void> | undefined;
+			const result = await runWorker({
+				defaultCwd: root, agent: { name: "worker", description: "test", systemPrompt: "" },
+				agentName: "worker", task: "Late stop", thinkingLevel: "off", idleTimeoutMs: 0,
+				sessionRoot: join(root, "sessions"), scratchRoot: join(root, "tmp"), control, signal: AbortSignal.timeout(10_000),
+				// The answer and agent_settled arrive in one chunk; stop shortly after, well inside the 5s shutdown grace.
+				onLive: (event) => { if (event.kind === "usage" && !stopping) stopping = new Promise((r) => setTimeout(r, 200)).then(() => control.stop("User cancelled")); },
+			});
+			await stopping;
+			assert.equal(isFailedResult(result), false, result.errorMessage);
+			assert.equal(result.stopReason, "stop");
+			assert.equal(getResultOutput(result), "Complete answer");
+			assert.doesNotMatch(result.stderr, /terminated after settlement/u);
+			assert.equal(control.getPhase(), "stopped");
+		} finally {
+			process.argv[1] = previousScript;
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("skips a malformed record without dropping the rest of its stdout chunk", async () => {
+		await withChild(`process.stdout.write([
+  JSON.stringify({ type: "message_end", message: { role: "assistant", content: "not-an-array" } }),
+  JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Answer after bad record" }], stopReason: "stop" } }),
+  JSON.stringify({ type: "agent_settled" }), ""].join("\\n"), () => process.exit(0));`, (result) => {
+			assert.equal(isFailedResult(result), false, result.errorMessage);
+			assert.equal(getResultOutput(result), "Answer after bad record");
+			assert.match(result.stderr, /Ignored malformed subagent message_end record/u);
+		});
 	});
 
 	it("includes stderr without replacing a recorded provider error", async () => {

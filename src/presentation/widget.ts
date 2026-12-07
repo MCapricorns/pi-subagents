@@ -5,8 +5,8 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { formatSwarmWidgetSummary } from "../swarm/board-ui.ts";
 import type { SwarmSnapshot } from "../swarm/controller.ts";
 import {
-	formatElapsed, formatTaskSummary, hasTickingRuns, isRunActiveStatus, monitor, runLabel, statusIcon, statusLabel,
-	type RunView,
+	createTickTimer, formatElapsed, formatTaskSummary, isRunActiveStatus, monitor, retainedBadge, RUN_STATE_ORDER, runIconStatus, runLabel,
+	runPriority, splitRow, statusIcon, statusLabel, type RunView,
 } from "./monitor.ts";
 
 const WIDGET_ID = "pi-subagents";
@@ -32,7 +32,7 @@ function primaryRightBlock(run: RunView, state: string, elapsed: string, width: 
 }
 
 function detailLine(run: RunView, theme: Theme, width: number): string | undefined {
-	const badge = run.isolation === "worktree" && run.integrationStatus === "retained" ? "apply failed" : undefined;
+	const badge = retainedBadge(run);
 	if (!run.activity) return badge && visibleWidth(badge) <= width - 4 ? theme.fg("dim", "    " + badge) : undefined;
 	const fit = (max: number): string => "↳ " + formatTaskSummary(run.activity!, max, false);
 	let line = fit(Math.max(1, width - 6));
@@ -54,16 +54,14 @@ export function formatSubagentWidgetLines(
 	const rows = visible.map((run) => {
 		const state = statusLabel(run), narrowState = width < 60 && state !== "running" ? SEP + state : "";
 		const label = run.label ?? runLabel(run.task, { maxWidth: Math.max(1, width - 18), cwd: run.cwd });
-		const left = `${statusIcon(state === "applying" ? "running" : run.status, theme)} ${theme.fg("dim", "#" + run.id)} ${run.explicitLabel ? "swarm" : run.agent}${narrowState}${SEP}${label}`;
-		const right = primaryRightBlock(run, state, formatElapsed(run, now), width), budget = width - visibleWidth(right) - 2;
-		const clipped = right && budget >= Math.min(28, Math.ceil(width / 2)) ? truncateToWidth(left, budget, "…") : "";
-		const primary = clipped ? clipped + " ".repeat(width - visibleWidth(clipped) - visibleWidth(right)) + theme.fg("dim", right) : truncateToWidth(left, width, "…");
+		const left = `${statusIcon(runIconStatus(run), theme)} ${theme.fg("dim", "#" + run.id)} ${run.explicitLabel ? "swarm" : run.agent}${narrowState}${SEP}${label}`;
+		const right = primaryRightBlock(run, state, formatElapsed(run, now), width);
 		return {
-			primary, detail: detailLine(run, theme, width), state,
-			priority: run.status === "failed" ? 0 : run.status === "interrupting" ? 1 : run.status === "running" ? 2 : 3,
+			primary: splitRow(left, right && theme.fg("dim", right), width, Math.min(28, Math.ceil(width / 2))),
+			detail: detailLine(run, theme, width), state, priority: runPriority(run.status),
 		};
 	});
-	const counts = ["failed", "stopping", "running", "applying", "starting", "queued"]
+	const counts = RUN_STATE_ORDER
 		.map((s) => [s, rows.filter((r) => r.state === s).length] as const).filter(([, n]) => n > 0).map(([s, n]) => `${n} ${s}`).join(SEP);
 	const base = theme.bold("Subagents") + theme.fg("dim", "  " + counts);
 	const hinted = base + theme.fg("dim", SEP + "Alt+S");
@@ -78,29 +76,23 @@ export function formatSubagentWidgetLines(
 export function installActiveRunsWidget(ctx: Pick<ExtensionContext, "mode" | "ui">): void {
 	if (ctx.mode !== "tui") return;
 	ctx.ui.setWidget(WIDGET_ID, (tui, theme) => {
-		let timer: ReturnType<typeof setInterval> | undefined, disposed = false, cache: { width: number; lines: readonly string[] } | undefined;
+		let disposed = false, cache: { width: number; lines: readonly string[] } | undefined;
 		const invalidate = (): void => { cache = undefined; };
-		const syncTimer = (): void => {
-			if (disposed) return;
-			const ticking = hasTickingRuns(monitor.getRuns());
-			if (ticking && !timer) { timer = setInterval(() => { invalidate(); tui.requestRender(); }, 1_000); timer.unref?.(); }
-			else if (!ticking && timer) { clearInterval(timer); timer = undefined; }
-		};
-		const onUpdate = (): void => { if (!disposed) { invalidate(); syncTimer(); tui.requestRender(); } };
+		const ticker = createTickTimer(monitor, () => { invalidate(); tui.requestRender(); });
+		const onUpdate = (): void => { if (!disposed) { invalidate(); ticker.sync(); tui.requestRender(); } };
 		const unsubMonitor = monitor.subscribe(onUpdate);
 		let unsubSwarm = swarmWidgetSource?.subscribe(onUpdate);
 		const bindSwarm = (): void => { unsubSwarm?.(); unsubSwarm = swarmWidgetSource?.subscribe(onUpdate); onUpdate(); };
 		swarmSourceListeners.add(bindSwarm);
-		syncTimer();
+		ticker.sync();
 		return {
 			render: (width: number) => cache?.width === width ? cache.lines
 				: (cache = { width, lines: formatSubagentWidgetLines(monitor.getRuns(), theme, width, Date.now(), swarmWidgetSource?.getSnapshot()) }).lines,
 			invalidate,
 			dispose() {
-				disposed = true; invalidate(); unsubMonitor(); unsubSwarm?.();
+				disposed = true; invalidate(); unsubMonitor(); unsubSwarm?.(); ticker.stop();
 				swarmSourceListeners.delete(bindSwarm);
-				if (timer) clearInterval(timer);
-				timer = unsubSwarm = undefined;
+				unsubSwarm = undefined;
 			},
 		};
 	}, { placement: "aboveEditor" });

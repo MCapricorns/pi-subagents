@@ -17,12 +17,10 @@ import {
 	primaryChannelFor,
 	readBoard,
 	readMembersState,
-	readPlanState,
 	readSpawnRequests,
 	validateChannelName,
 	validateMemberName,
 	writeMembersState,
-	writePlanState,
 	writeSpawnRequest,
 } from "../src/swarm/board.ts";
 
@@ -208,7 +206,7 @@ describe("swarm board atomic appends and cursor-safe pagination", () => {
 		assert.equal(page.head, 2);
 	});
 
-	it("persists and reloads members.json and plan.json atomically", async (t) => {
+	it("persists and reloads members.json atomically", async (t) => {
 		const dir = await mkdtemp(join(tmpdir(), "pi-swarm-board-state-"));
 		t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -220,13 +218,6 @@ describe("swarm board atomic appends and cursor-safe pagination", () => {
 		};
 		await writeMembersState(dir, state);
 		assert.deepEqual(await readMembersState(dir), state);
-
-		const plan = {
-			goal: { title: "Parser refactor", line: "Split parser and verifier" },
-			threads: [{ id: "T1", title: "Parser", goal: "Rewrite tokenizer", members: ["parser"] }],
-		};
-		await writePlanState(dir, plan);
-		assert.deepEqual(await readPlanState(dir), plan);
 	});
 
 	it("filters board reads by from/tail and queues helper spawn requests atomically", async (t) => {

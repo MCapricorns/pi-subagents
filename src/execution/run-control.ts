@@ -14,7 +14,7 @@ export interface RunResult {
 	stderr: string; usage: UsageStats;
 	model?: string; thinking?: string;
 	stopReason?: string; errorMessage?: string;
-	dispatchFailed?: boolean; activityObserved?: boolean;
+	dispatchFailed?: boolean; activityObserved?: boolean; idleTimedOut?: boolean;
 	failedTools?: Array<{ toolName: string; error: string }>;
 	sessionId?: string; sessionDir?: string;
 	resultFile?: string; projectCwd?: string; runId?: number;
@@ -54,7 +54,6 @@ export class RunControl {
 	private stopInFlight?: Promise<void>;
 	private stopRequested = false;
 	private stopMessage = "Subagent was aborted";
-	private childPids = new Set<number>();
 	private readonly onPhase?: (phase: RunControlPhase) => void;
 
 	constructor(objective: string, onPhase?: (phase: RunControlPhase) => void) { this.objective = objective; this.onPhase = onPhase; }
@@ -62,8 +61,6 @@ export class RunControl {
 	getPhase(): RunControlPhase { return this.phase; }
 	isStopRequested(): boolean { return this.stopRequested; }
 	getStopMessage(): string { return this.stopMessage; }
-	noteChildPid(pid: number): void { if (Number.isInteger(pid) && pid > 0) this.childPids.add(pid); }
-	getChildPids(): number[] { return [...this.childPids]; }
 	markStarting(): void { this.setPhase("starting"); }
 	beginAttempt(): number { return this.nextToken++; }
 	attach(token: number, control: AttemptControl): void { this.attempt = { token, control }; }
@@ -72,7 +69,6 @@ export class RunControl {
 
 	markSettled(): void {
 		this.attempt = undefined;
-		this.childPids.clear();
 		if (!this.stopRequested) this.setPhase("settled");
 	}
 	async steer(message: string): Promise<SteeringReceipt> {
@@ -85,7 +81,6 @@ export class RunControl {
 		if (this.stopInFlight) return this.stopInFlight;
 		const stopPromise = (async () => {
 			if (this.attempt?.control) await this.attempt.control.stop(this.stopMessage);
-			this.childPids.clear();
 			this.setPhase("stopped");
 		})().finally(() => { if (this.stopInFlight === stopPromise) this.stopInFlight = undefined; });
 		return (this.stopInFlight = stopPromise);

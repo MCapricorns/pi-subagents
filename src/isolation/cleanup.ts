@@ -3,13 +3,13 @@ import { lstatSync, rmSync, statSync } from "node:fs";
 import { lstat, opendir, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, removeSessionArtifact, resolveSessionArtifactPath, sweepProjectResultArtifacts } from "../execution/spawn.ts";
-import { isIdleSince, PROJECT_ROOT_MAX_AGE_MS, pruneStaleProjectRoots, readReferencedDurablePaths, removeLegacyThreadManifests } from "../lifecycle/durable.ts";
+import { isIdleSince, PROJECT_ROOT_MAX_AGE_MS, pruneStaleProjectRoots, removeLegacyThreadManifests } from "../lifecycle/durable.ts";
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
 import { isActiveThread } from "../lifecycle/thread-shared.ts";
 import { samePath } from "./managed-paths.ts";
-import { pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS } from "./recovery.ts";
+import { pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS, referencedRecoveryPaths } from "./recovery.ts";
 import {
-	hasForeignLiveActiveLock, hasLiveActiveLock, isMissingPathError, isTempOwnerAlive, listProjectDirs,
+	hasForeignLiveActiveLock, isMissingPathError, isOwnedTempDirLive, isTempOwnerAlive, listProjectDirs,
 	probeTrustedStorageRoot, pruneEmptyProjectDirs, readPlainDirEntries, readTempOwnerMarker,
 	SESSION_DIR_PREFIX, SWARM_DIR_PREFIX, sweepProjectDurableDirs, sweepProjectTempDirs, WORKTREE_DIR_PREFIX,
 } from "./temp-hygiene.ts";
@@ -107,14 +107,13 @@ async function pruneAndCollectReferences(configPath: string, now: number): Promi
 	removeLegacyThreadManifests(root);
 	let recoveryRecords = await readRecoveryRecords(configPath);
 	if (recoveryRecords.some((r) => now - r.createdAt > RECOVERY_RECORD_MAX_AGE_MS)) recoveryRecords = await pruneRecoveryRecords(configPath, now);
-	return readReferencedDurablePaths(configPath, recoveryRecords);
+	return referencedRecoveryPaths(configPath, recoveryRecords);
 }
 function hasLiveSwarmDir(projectDir: string): boolean {
 	const swarmRoot = join(projectDir, "swarm");
 	for (const entry of readPlainDirEntries(swarmRoot) ?? []) {
 		if (!entry.isDirectory() || entry.isSymbolicLink() || !entry.name.startsWith(SWARM_DIR_PREFIX)) continue;
-		const path = join(swarmRoot, entry.name), owner = readTempOwnerMarker(path);
-		if (hasLiveActiveLock(path) || (owner && isTempOwnerAlive(owner))) return true;
+		if (isOwnedTempDirLive(join(swarmRoot, entry.name))) return true;
 	}
 	return false;
 }
@@ -136,6 +135,7 @@ async function settledSessionsAsync(projectRoot: string): Promise<SettledSession
 		if (entry.isSymbolicLink()) return undefined;
 		const path = join(dir, entry.name);
 		if (entry.isDirectory() && entry.name.startsWith(SESSION_DIR_PREFIX)) {
+			// Unlike the shared live check, this-process sessions stay reclaimable (runtime `keep` protects active ones).
 			const owner = readTempOwnerMarker(path);
 			if (owner && owner.pid !== process.pid && isTempOwnerAlive(owner)) return undefined;
 			try {

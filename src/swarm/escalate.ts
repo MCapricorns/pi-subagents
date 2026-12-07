@@ -4,6 +4,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { errorMessage } from "../configuration/config.ts";
 import type { IsolationMode } from "../isolation/worktree.ts";
 import { formatTaskSummary, resolveRunLabels } from "../presentation/monitor.ts";
+import { createSerialQueue } from "./board.ts";
 import type { SwarmController } from "./controller.ts";
 
 export const SWARM_ESCALATION_MIN_LIVE_RUNS = 3;
@@ -26,32 +27,31 @@ const nextMemberName = (taken: Set<string>, role: string): string => {
 	return name;
 };
 
-export function createSwarmEscalator(controller: SwarmController): SwarmEscalation {
-	let queue: Promise<unknown> = Promise.resolve();
-	const serialize = <T>(fn: () => Promise<T>): Promise<T> => {
-		const next = queue.then(fn, fn);
-		queue = next.then(() => undefined, () => undefined);
-		return next;
-	};
+export function createSwarmEscalator(controller: SwarmController, options: { userGoal?: () => string | undefined } = {}): SwarmEscalation {
+	const serialize = createSerialQueue();
 	return {
 		escalate: (ctx, tasks) => serialize(async () => {
 			const started = !controller.isActive();
 			const labels = resolveRunLabels(tasks.map(({ task, cwd }) => ({ task, cwd })), { maxWidth: 40 });
+			// Name every member once so the plan threads and the added members always agree (a new swarm has no members yet).
+			const taken = new Set(started ? [] : controller.getSnapshot().members.map((m) => m.name));
+			const names = tasks.map((t) => nextMemberName(taken, roleFor(t.agent)));
 			if (started) {
-				const preview = new Set<string>(), planned = tasks.map((t) => nextMemberName(preview, roleFor(t.agent)));
+				// The goal is the user's latest request (the real intent behind the fan-out), not a
+				// description of the escalation; without one, the title falls back to thread titles.
+				// No thread status: live member dots in the Overview show progress.
+				const goal = options.userGoal?.()?.trim();
 				try {
 					await controller.start(ctx, {
-						title: formatTaskSummary(labels.filter(Boolean).slice(0, 2).join(" + ") || "Multi-stream work", 48, false),
-						goal: `Auto-escalated from a subagent fan-out of ${tasks.length} parallel run${tasks.length === 1 ? "" : "s"}.`,
-						threads: tasks.map((t, i) => ({ id: `T${i + 1}`, title: labels[i] || `Task ${i + 1}`, goal: formatTaskSummary(t.task, 96, false), members: [planned[i]!], status: "in_progress" })),
+						...(goal ? { goal: formatTaskSummary(goal, 240, false) } : {}),
+						threads: tasks.map((t, i) => ({ id: `T${i + 1}`, title: labels[i] || `Task ${i + 1}`, goal: formatTaskSummary(t.task, 96, false), members: [names[i]!] })),
 					});
 				} catch (error) { return { started: false, startError: errorMessage(error), members: [], failures: [] }; }
 			}
-			const taken = new Set(controller.getSnapshot().members.map((m) => m.name));
 			const members: EscalatedMember[] = [], failures: string[] = [];
 			let autoVerifier: EscalatedMember | undefined;
-			for (const task of tasks) {
-				const role = roleFor(task.agent), name = nextMemberName(taken, role);
+			for (const [i, task] of tasks.entries()) {
+				const role = roleFor(task.agent), name = names[i]!;
 				try {
 					const added = await controller.addMember({ name, role, brief: task.task, cwd: task.cwd, ...(role === "worker" && task.isolation ? { isolation: task.isolation } : {}) }, ctx);
 					members.push(...added.members);
@@ -75,7 +75,7 @@ export function formatEscalationReceipt(result: SwarmEscalationResult, notes: re
 		...result.members.map((m) => `- @${m.name} [${m.role}] · ${m.state}`),
 		...(result.autoVerifier ? [`Standing verifier @${result.autoVerifier.name} joined (read-only; idle until an author or you tag it).`] : []),
 		'Swarm tools swarm_post and swarm_board are active; subagent tools are paused until swarm({ action: "end" }).',
-		'Pi wakes you on @coordinator, @all, @#channel, or [stall] posts — never poll the board. Name the work with swarm({ action: "title", ... }); when the verifier approved it, post [done] <summary> and end the swarm.',
+		'Pi wakes you on @coordinator, @all, @#channel, or [stall] posts — never poll the board. Set the real title and goal with swarm({ action: "title", title, goal }); when the verifier approved the work, post [done] <summary> and end the swarm.',
 		...notes,
 		...(result.failures.length ? ['Startup failures (retry with swarm({ action: "add", ... })):', ...result.failures.map((f) => `- ${f}`)] : []),
 	].join("\n");

@@ -1,5 +1,18 @@
 # Changelog
 
+## 7.0.25
+
+- Fix the Swarm goal after auto-escalation. The goal used to read "Auto-escalated from a subagent fan-out of N parallel runs."; it is now the user's latest request. Escalated threads no longer get a hard-coded `in_progress` status that never changed. An auto title follows the goal (or the first two thread titles) until a title is set explicitly, so `/swarm <goal>` on a running swarm also renames it. The write-only `plan.json` and the duplicate `plan.goal` copy are gone; snapshots carry `threads` directly.
+- Fix garbled Swarm thread rows (`T4`, `T5`, ...) spilling past the `Alt+S` overlay. Task texts can carry invisible characters (variation selectors, tag characters, bidi controls, zero-width spaces) that measure 0 columns but render as boxes in many terminals; every panel, widget, and tool row now strips them. Long thread titles wrap with their owners visible, and the panel sizes its body to the overlay so short terminals no longer clip the bottom border.
+- Give sibling runs labels that name what differs: fallback labels skip the preamble and footer that all briefs share (for example "never commit or push"), instead of keeping the common ending.
+- Fix Swarm crashes and races: a failed board-lock append no longer surfaces as an unhandled rejection, a member settling while the swarm ends no longer writes into a removed board, concurrent wakes can no longer launch one member twice or leave it stuck `working`, a concurrent add can no longer silently replace a member, a stale board lock held by this process is reaped, and helper requests are watched directly so Linux sees them.
+- Fix `git_read` read-only bypasses: abbreviated dangerous options (`git grep --open=...`, `--textc`), `branch`/`tag` options with optional values (`--color evil` created branch `evil`), and `remote -v update|add|...`.
+- Fix branch navigation during an in-flight parent cancel: it now also stops settling workers and drops their pending results instead of joining the softer cancel.
+- Keep a finished answer when a stop arrives after the run settled, skip one malformed child record instead of the rest of its chunk, rewrite retained transcripts atomically, and keep retained result files during the startup sweep.
+- Show `apply failed` only when a kept worktree's changes did not land (`cleanup failed` otherwise), in the widget, panel, `/subagents-stop`, and Swarm end notices.
+- Stop re-reading the whole board on every member activity update, and coalesce automatic cleanup passes when several runs finish together.
+- Remove dead and duplicate code: the constant `generation` plumbing, write-only fields (`parentCwd`, child pid tracking, guard `members`), duplicated serial queues, tool-schema helpers, row layout, tick timers, run icon/priority rules, and command-failure messages.
+
 ## 7.0.24
 
 - Enforce Swarm coordinator discipline: while Swarm is active, main blocks non-Swarm workspace, shell, `codemode`, and MCP tools dynamically (allowing only `swarm`, `swarm_post`, `swarm_board`, and reading retained artifacts under the subagents temp root). Standing `@verifier` now registers before workers launch, and `swarm({ action: "end" })` guards against ending with unverified worker work unless `force: true` is passed.

@@ -1,7 +1,6 @@
 /** The `subagent` tool: dispatches built-in roles as isolated pi child processes, single or parallel. */
 
 import { resolve } from "node:path";
-import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -17,7 +16,7 @@ import { findBatchWriteOverlaps, formatMergedWorkerTask, pendingDispatchTaskCoun
 import type { SubagentRuntime } from "../lifecycle/runtime.ts";
 import { dispatchCapacity } from "../lifecycle/thread-shared.ts";
 import { formatExpandedBrief, formatUsage } from "../presentation/format.ts";
-import { formatTaskSummary, formatWorktreeStatus, resolveRunLabels, statusIcon } from "../presentation/monitor.ts";
+import { cleanDisplayText, formatTaskSummary, formatWorktreeStatus, resolveRunLabels, statusIcon } from "../presentation/monitor.ts";
 import { formatEscalationReceipt, shouldEscalateToSwarm, type SwarmEscalation } from "../swarm/escalate.ts";
 import { loadBuiltinAgents } from "./agents.ts";
 import { duplicateDispatchRemedy, findDuplicateDispatch, formatPhaseLeaseReceipt } from "./prompt.ts";
@@ -81,12 +80,11 @@ async function mergeOverlappingWorkers(tasks: PreparedDispatchTask[]): Promise<{
 	if (!overlaps.length) return { tasks, notes: [] };
 	const byIndex = new Map(tasks.map((item) => [item.index, item]));
 	const probes = new Map<string, Promise<boolean>>();
-	const runsInWorktree = (item: PreparedDispatchTask): Promise<boolean> => {
-		if (defaultIsolationMode(item.agent, item.isolation) !== "worktree") return Promise.resolve(false);
-		if (item.isolation === "worktree") return Promise.resolve(true);
-		const key = comparablePath(item.cwd);
+	/** Two auto-isolated workers in one repo get separate worktrees whenever Git allows them (probed once per cwd). */
+	const worktreesAvailable = (cwd: string): Promise<boolean> => {
+		const key = comparablePath(cwd);
 		let probe = probes.get(key);
-		if (!probe) probes.set(key, probe = isWorktreeAvailable(item.cwd));
+		if (!probe) probes.set(key, probe = isWorktreeAvailable(cwd));
 		return probe;
 	};
 	const parent = new Map<number, number>();
@@ -100,8 +98,9 @@ async function mergeOverlappingWorkers(tasks: PreparedDispatchTask[]): Promise<{
 	const merged: Array<{ left: number; path: string }> = [];
 	for (const { left, right, path } of overlaps) {
 		const a = byIndex.get(left)!, b = byIndex.get(right)!;
+		// Overlaps are worker pairs only; an explicit worktree on either side already isolates them.
 		if (comparablePath(a.cwd) !== comparablePath(b.cwd) || a.isolation === "worktree" || b.isolation === "worktree") continue;
-		if ((await Promise.all([runsInWorktree(a), runsInWorktree(b)])).every(Boolean)) continue;
+		if (a.isolation === undefined && b.isolation === undefined && await worktreesAvailable(a.cwd)) continue;
 		const rootA = find(left), rootB = find(right);
 		if (rootA !== rootB) parent.set(Math.max(rootA, rootB), Math.min(rootA, rootB));
 		merged.push({ left, path });
@@ -257,7 +256,7 @@ export function registerSubagentTool(
 				cwd: itemCwd(item),
 			})), { maxWidth: batch ? 48 : 60, preview: true });
 			items.forEach((item, index) => {
-				const role = typeof item?.agent === "string" ? stripVTControlCharacters(item.agent) : "…";
+				const role = typeof item?.agent === "string" ? cleanDisplayText(item.agent) : "…";
 				const task = typeof item?.task === "string" ? item.task : "";
 				const isolation = item?.isolation ?? args.isolation;
 				const mode = defaultIsolationMode(role, isolation);
@@ -265,7 +264,7 @@ export function registerSubagentTool(
 					: (isolation === "shared" || (expanded && role === "researcher")) ? "shared" : "";
 				const heading = (batch ? "  " : title) + theme.fg("accent", role) + (badge ? theme.fg("dim", ` [${badge}]`) : "");
 				if (expanded) {
-					lines.push(heading + theme.fg("dim", ` · ${stripVTControlCharacters(itemCwd(item))}`));
+					lines.push(heading + theme.fg("dim", ` · ${cleanDisplayText(itemCwd(item))}`));
 					if (task) lines.push(formatExpandedBrief(task));
 				} else {
 					lines.push(heading + (previews[index] ? " " + theme.fg("dim", previews[index]!) : ""));
@@ -281,7 +280,7 @@ export function registerSubagentTool(
 		renderResult(result, options, theme) {
 			const details = result.details as SubagentDetails | undefined;
 			if (options.isPartial || options.expanded || !details?.results?.length) {
-				const text = stripVTControlCharacters(result.content.flatMap((p) => p.type === "text" ? [p.text] : []).join("\n"));
+				const text = cleanDisplayText(result.content.flatMap((p) => p.type === "text" ? [p.text] : []).join("\n"));
 				return new Text(options.isPartial ? theme.fg("muted", text) : text, 0, 0);
 			}
 			const backgroundIds = details.backgroundIds?.length ? new Set(details.backgroundIds) : undefined;

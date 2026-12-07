@@ -3,7 +3,7 @@ import { existsSync, symlinkSync } from "node:fs";
 import { copyFile, mkdir, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { errorMessage } from "../configuration/config.ts";
-import { commandOutputExcerpt, GIT_COMMAND_TIMEOUT_MS, GIT_OUTPUT_MAX_BYTES, PLATFORM_GIT_CONFIG, runCommand, SANITIZED_GIT_ENV, type CommandResult, type CommandRunner } from "./git-command.ts";
+import { commandFailure, GIT_COMMAND_TIMEOUT_MS, GIT_OUTPUT_MAX_BYTES, PLATFORM_GIT_CONFIG, runCommand, SANITIZED_GIT_ENV, type CommandResult, type CommandRunner } from "./git-command.ts";
 import { comparablePath } from "./managed-paths.ts";
 import { replaceManifestFile } from "./manifest-mutation.ts";
 import { acquireDirectoryOccupancyLock, createOwnedTempDir, WORKTREE_DIR_PREFIX, type DirectoryOccupancyLock } from "./temp-hygiene.ts";
@@ -59,9 +59,10 @@ function runInRepositoryWorktreeLock<T>(repositoryRoot: string, operation: () =>
 	const previous = repositoryOperationTails.get(key) ?? Promise.resolve();
 	let release!: () => void;
 	const gate = new Promise<void>((r) => { release = r; });
-	const tail = previous.catch(() => undefined).then(() => gate);
+	// Tails only ever wait on never-rejecting gates, so `previous` cannot reject.
+	const tail = previous.then(() => gate);
 	repositoryOperationTails.set(key, tail);
-	return previous.catch(() => undefined).then(operation).finally(() => {
+	return previous.then(operation).finally(() => {
 		release();
 		void tail.then(() => { if (repositoryOperationTails.get(key) === tail) repositoryOperationTails.delete(key); });
 	});
@@ -71,11 +72,6 @@ export function worktreeGroupId(worktree: Pick<WorktreeIsolation, "tempDir">): s
 	const base = worktree.tempDir.split(/[\\/]/).filter(Boolean).pop() ?? worktree.tempDir;
 	return base.startsWith(WORKTREE_DIR_PREFIX) ? base.slice(WORKTREE_DIR_PREFIX.length) : base;
 }
-
-const commandFailure = (action: string, result: CommandResult): Error => {
-	const detail = commandOutputExcerpt(result);
-	return new Error(`${action} failed (exit ${result.code})${detail ? `: ${detail}` : "."}`);
-};
 
 const invokeGit = (runner: CommandRunner, cwd: string, args: readonly string[], env?: Record<string, string>): Promise<CommandResult> =>
 	runner("git", PLATFORM_GIT_CONFIG.length ? [...PLATFORM_GIT_CONFIG, ...args] : args, {

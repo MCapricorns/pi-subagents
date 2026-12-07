@@ -56,7 +56,7 @@ function seedRun(view: { id: number; agent: string; task: string; status: RunVie
 function makeThread(id: number, state: ThreadState = "running"): SubagentThread {
 	return {
 		id,
-		generation: 1,
+		durableId: `fixture-${id}`,
 		agentName: "worker",
 		task: "Implement the original objective",
 		cwd: process.cwd(),
@@ -197,7 +197,6 @@ describe("subagent_status", () => {
 			assert.match(run.activity, /read src\/index.ts/);
 			assert.ok(run.elapsedMs >= 1200);
 			assert.equal(thread.state, "running");
-			assert.equal(thread.generation, 1);
 			assert.equal(thread.lifecycleVersion, 0);
 			assert.equal(thread.control.getPhase(), "running");
 			assert.equal(thread.task, "Implement the original objective");

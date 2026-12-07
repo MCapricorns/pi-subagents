@@ -1,20 +1,16 @@
 /** Parent-side Swarm coordinator tools (`swarm`, `swarm_post`, `swarm_board`). */
 
-import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { errorMessage } from "../configuration/config.ts";
-import { stringEnum } from "../configuration/schema.ts";
+import { boardReadParams, optBool, optStr, reqStr, stringEnum } from "../configuration/schema.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
-import { formatTaskSummary } from "../presentation/monitor.ts";
+import { formatRetainedWorktreeNote } from "../presentation/format.ts";
+import { cleanDisplayText, formatTaskSummary } from "../presentation/monitor.ts";
 import { formatBoardPage, normalizeChannelName, normalizeMemberName } from "./board.ts";
 import { SWARM_INACTIVE_HINT, type SwarmController } from "./controller.ts";
 
-const reqStr = (description: string) => Type.String({ minLength: 1, pattern: "\\S", description });
-const optStr = (description: string) => Type.Optional(Type.String({ description }));
-const optBool = (description: string) => Type.Optional(Type.Boolean({ description }));
-const optInt = (minimum: number, description: string, maximum?: number) => Type.Optional(Type.Integer({ minimum, ...(maximum ? { maximum } : {}), description }));
 const optEnum = <T extends readonly string[]>(values: T, description: string) => Type.Optional(stringEnum(values, { description }));
 
 const PlanThreadSchema = Type.Object({
@@ -56,7 +52,7 @@ const extractText = (result: { content?: unknown }, expanded: boolean): string =
 
 const renderResultFor = (label: string) => (result: { content?: unknown }, options: { expanded?: boolean }, theme: Theme): Text =>
 	options.expanded
-		? new Text(stripVTControlCharacters(extractText(result, true)), 0, 0)
+		? new Text(cleanDisplayText(extractText(result, true)), 0, 0)
 		: new Text(theme.fg("toolTitle", theme.bold(label)) + theme.fg("dim", formatTaskSummary(extractText(result, false).trim().split("\n").find((l) => l.trim()) ?? "(no output)", 72, false)), 0, 0);
 
 const fail = (text: string) => ({ content: [{ type: "text" as const, text }], details: {}, isError: true as const });
@@ -86,16 +82,17 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 						const rawSummary = params.summary?.trim();
 						if (rawSummary) await controller.postAsCoordinator(/\[done\]/iu.test(rawSummary) ? rawSummary : `[done] ${rawSummary}`, undefined, ctx, { noWake: true });
 						const snap = controller.getSnapshot(), memberCount = snap.members.length, summary = await controller.end("Ended by swarm tool.");
+						const retainedNote = formatRetainedWorktreeNote(summary.retainedIntegration, summary.recoveryPaths);
 						const notes = [
 							...(rawSummary ? [`Summary: ${rawSummary}`] : []),
 							...(summary.stoppedMembers.length ? [`Stopped active members: ${summary.stoppedMembers.join(", ")}.`] : []),
-							...(summary.retainedIntegration.length ? [`Worktree integration failed for ${summary.retainedIntegration.join(", ")}; recovery artifacts kept${summary.recoveryPaths.length ? ` (${summary.recoveryPaths.join(", ")})` : ""}.`] : []),
+							...(retainedNote ? [retainedNote] : []),
 							...(summary.pendingIntegration.length ? [`Worktree integration still finalizing for ${summary.pendingIntegration.join(", ")}.`] : []),
 						];
 						return ok([`Swarm mode ended (${snap.title}, #${snap.head} post${snap.head === 1 ? "" : "s"}, ${memberCount} member${memberCount === 1 ? "" : "s"}); normal subagent tools restored.`, ...notes].join("\n"), { endedTitle: snap.title, head: snap.head, memberCount, ...summary });
 					}
 					case "title": {
-						const snap = await controller.setTitleAndPlan({ title: params.title, goal: params.goal, threads: params.threads }), n = snap.plan?.threads.length ?? 0;
+						const snap = await controller.setTitleAndPlan({ title: params.title, goal: params.goal, threads: params.threads }), n = snap.threads.length;
 						return ok(`Updated swarm plan: ${snap.title}${snap.goal ? ` — ${snap.goal}` : ""}${n ? ` (${n} thread${n === 1 ? "" : "s"})` : ""}`, { snapshot: snap });
 					}
 					case "add": {
@@ -159,14 +156,7 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 		description: "Read paginated posts from the Swarm board. Do not poll — Pi wakes you automatically on @coordinator, @all, @#channel, or [stall].",
 		promptSnippet: "Read paginated Swarm board posts",
 		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-		parameters: Type.Object({
-			since: optInt(0, "Read posts strictly after this sequence number."),
-			seqs: Type.Optional(Type.Array(Type.Integer({ minimum: 1 }), { maxItems: 50, description: "Fetch specific sequence numbers." })),
-			channel: optStr('Filter by channel name, or "*" for all channels.'),
-			from: optStr("Filter by author (member name or coordinator)."),
-			limit: optInt(1, "Maximum number of posts to return.", 100),
-			tail: optInt(1, "Return only the newest N matching posts.", 100),
-		}),
+		parameters: boardReadParams({ channel: 'Filter by channel name, or "*" for all channels.', from: "Filter by author (member name or coordinator)." }),
 		async execute(_id, params, _sig, _upd, ctx) {
 			if (!controller.isActive()) return fail(SWARM_INACTIVE_HINT);
 			controller.setContext(ctx);

@@ -274,7 +274,7 @@ process.stdin.on("data", (chunk) => {
 			const syntheticId = 900;
 			runtime.threads.set(syntheticId, {
 				id: syntheticId,
-				generation: 1,
+				durableId: "fixture-900",
 				agentName: "worker",
 				task: "Edit src/retained.ts",
 				cwd: root,

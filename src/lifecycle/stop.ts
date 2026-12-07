@@ -30,7 +30,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		let releaseQuiescence!: () => void;
 		const stopCompletion = new Promise<void>((resolve) => { releaseQuiescence = resolve; });
 		thread.generationCompletion = Promise.allSettled([completion, stopCompletion]).then(() => undefined);
-		return [{ runId, thread, run: monitor.findRun(runId), previousState, wasQueued, wasActive, wasSettling, generation: thread.generation, controller: thread.queueController, completion, releaseQuiescence, stopVersion }];
+		return [{ runId, thread, run: monitor.findRun(runId), previousState, wasQueued, wasActive, wasSettling, controller: thread.queueController, completion, releaseQuiescence, stopVersion }];
 	});
 
 	// Interrupt every claimed run before awaiting any, avoiding worktree-lock deadlocks across siblings.
@@ -45,7 +45,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 	});
 
 	const outcomes = await Promise.all(claimed.map(async (c, i) => {
-		const { runId, thread, run, previousState, wasQueued, wasActive, wasSettling, generation, controller, completion, releaseQuiescence, stopVersion } = c;
+		const { runId, thread, run, previousState, wasQueued, wasActive, wasSettling, controller, completion, releaseQuiescence, stopVersion } = c;
 		const intr = interruptions[i]!;
 		await intr.captureElapsed;
 		const ready = await intr.ready;
@@ -62,7 +62,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 			const worktree = thread.worktree;
 			let finalization: WorktreeFinalization | undefined;
 			try {
-				const finalize = () => thread.finalizeIsolation(generation, stoppedResult);
+				const finalize = () => thread.finalizeIsolation(stoppedResult);
 				finalizationCompletion = ready ? finalize() : intr.childFinished.then(finalize);
 				if (ready && await quiesced(finalizationCompletion)) finalization = await finalizationCompletion;
 			} catch { /* unexpected finalize rejection must not block stop */ }
@@ -73,10 +73,11 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 					status: "retained", integrated: false, hadChanges: false, error: PENDING_STOP_RECOVERY_ERROR,
 					...(existsSync(worktree.worktreePath) ? { worktreePath: worktree.worktreePath } : {}),
 					...(existsSync(worktree.patchPath) ? { patchPath: worktree.patchPath } : {}),
-				}, thread.durableId!, Date.now(), worktree.originalRoot)]).catch(() => undefined);
+				}, thread.durableId, Date.now(), worktree.originalRoot)]).catch(() => undefined);
 				wrotePendingRecovery = true;
 				pendingId = `#${runId}`;
-			} else if (finalization?.status === "retained") retainedId = `#${runId}`;
+			// Only runs whose changes did not land count as failed integrations; cleanup-only leftovers stay in completionResults.
+			} else if (finalization?.status === "retained" && !finalization.integrated) retainedId = `#${runId}`;
 			runtime.registerRunResult(runId, stoppedResult);
 			thread.lastResult = stoppedResult;
 		}
@@ -85,7 +86,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		if (ready) runtime.retireThreadSession(thread);
 		// Keep locks and lifecycleOperation owned until the child and Git tail actually quiesce.
 		void Promise.allSettled([intr.stopping, completion, finalizationCompletion]).then(async ([, , fin]) => {
-			if (wrotePendingRecovery && thread.durableId && fin.status === "fulfilled" && fin.value !== undefined) {
+			if (wrotePendingRecovery && fin.status === "fulfilled" && fin.value !== undefined) {
 				await removeRecoveryRecord(runtime.configPath, thread.durableId, PENDING_STOP_RECOVERY_ERROR).catch(() => undefined);
 			}
 			if (!ready) runtime.retireThreadSession(thread);

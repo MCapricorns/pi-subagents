@@ -1,7 +1,6 @@
 /** Unified keyboard-driven interactive panel for subagent runs and Swarm mode (Alt+S / /subagents / /swarm board). */
 
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { stripVTControlCharacters } from "node:util";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
 	Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi,
@@ -14,12 +13,16 @@ import { statusDisplayState } from "../lifecycle/thread-shared.ts";
 import { countSwarmMemberStates, readAllBoardPostsSince, type BoardPost } from "../swarm/board.ts";
 import type { SwarmController, SwarmSnapshot } from "../swarm/controller.ts";
 import {
-	formatDuration, formatElapsed, formatTaskSummary, formatWorktreeStatus, hasTickingRuns,
-	isRunActiveStatus, monitor, resolveRunLabels, statusIcon, statusLabel,
-	type MonitorStore, type RunIconStatus, type RunView,
+	cleanDisplayText, createTickTimer, formatDuration, formatElapsed, formatTaskSummary, formatWorktreeStatus,
+	isRunActiveStatus, monitor, oneLine, resolveRunLabels, retainedBadge, RUN_STATE_ORDER, runIconStatus, runPriority,
+	splitRow, statusIcon, statusLabel, type MonitorStore, type RunIconStatus, type RunView,
 } from "./monitor.ts";
 
-const VIEWPORT_ROWS = 16;
+const MAX_VIEWPORT_ROWS = 16;
+const MIN_VIEWPORT_ROWS = 4;
+const OVERLAY_MAX_HEIGHT_PERCENT = 85;
+/** Card chrome around the scrolling body: top border, air row, tab row, bottom border. */
+const CARD_CHROME_ROWS = 4;
 const SEP = " · ";
 const TAB_LABELS = ["1 Overview", "2 Board", "3 Members"] as const;
 const HINTS = {
@@ -39,7 +42,7 @@ type PanelDetailModel = { title: string; summary: string; body: string[]; hints:
 interface PanelRunEntry {
 	id: number; agent: string; task: string; label: string; explicitLabel?: boolean;
 	stateLabel: string; iconStatus: RunIconStatus; priority: number; order: number;
-	model?: string; thinking?: string; isolation?: IsolationMode; integrationStatus?: RunView["integrationStatus"];
+	model?: string; thinking?: string; isolation?: IsolationMode; integrationStatus?: RunView["integrationStatus"]; integrationApplied?: boolean;
 	cwd?: string; executionCwd?: string; elapsed: string; activity?: string; recentActivity: string[];
 	errorMessage?: string; result?: SingleResult;
 }
@@ -47,7 +50,7 @@ interface PanelRunEntry {
 /** Read a saved result file safely up to 64 KiB (ANSI-stripped, UTF-8 boundary safe). */
 export function readResultPreview(path: string): string {
 	try {
-		const raw = stripVTControlCharacters(readFileSync(path, "utf8")).trimEnd();
+		const raw = cleanDisplayText(readFileSync(path, "utf8")).trimEnd();
 		if (!raw) return "(empty result file)";
 		const buf = Buffer.from(raw, "utf8");
 		if (buf.length <= 64 * 1024) return raw;
@@ -58,7 +61,6 @@ export function readResultPreview(path: string): string {
 }
 
 const shortPostTime = (t?: string): string | undefined => (t ? /T(\d{2}:\d{2}:\d{2})/u.exec(t)?.[1] ?? t : undefined);
-const sanitizeInline = (t: string): string => stripVTControlCharacters(t).replace(/\s+/gu, " ").trim();
 const STATUS_COLORS: Record<RunIconStatus, "error" | "warning" | "accent" | "success" | "dim"> = {
 	failed: "error", interrupting: "warning", queued: "warning", running: "accent", done: "success", inactive: "dim",
 };
@@ -70,7 +72,7 @@ function wrapPlainText(text: string, width: number, indent = ""): string[] {
 	const effective = visibleWidth(indent) < width ? indent : "";
 	const contentWidth = Math.max(1, width - visibleWidth(effective));
 	const out: string[] = [];
-	for (const raw of stripVTControlCharacters(text).replace(/\r\n?/gu, "\n").replace(/\t/gu, "  ").split("\n")) {
+	for (const raw of cleanDisplayText(text).replace(/\r\n?/gu, "\n").replace(/\t/gu, "  ").split("\n")) {
 		if (!raw) { out.push(""); continue; }
 		for (const part of wrapTextWithAnsi(raw, contentWidth)) out.push(effective + part);
 	}
@@ -79,12 +81,6 @@ function wrapPlainText(text: string, width: number, indent = ""): string[] {
 const wrapFg = (theme: Theme, color: "dim" | "error" | "warning", text: string, width: number, indent = "  "): string[] =>
 	wrapPlainText(text, width, indent).map((l) => theme.fg(color, l));
 
-function splitRow(left: string, right: string, width: number): string {
-	const rw = visibleWidth(right), budget = width - rw - 2;
-	if (!right || budget < Math.min(24, Math.ceil(width / 2))) return truncateToWidth(left, width, "…");
-	const clipped = truncateToWidth(left, budget, "…");
-	return clipped + " ".repeat(Math.max(2, width - visibleWidth(clipped) - rw)) + right;
-}
 function cardGeometry(width: number): { width: number; inset: number; content: number } {
 	const total = Math.max(8, width), inner = Math.max(1, total - 2), inset = inner >= 5 ? 1 : 0;
 	return { width: total, inset, content: Math.max(1, inner - inset * 2) };
@@ -106,11 +102,17 @@ function sectionHeading(theme: Theme, label: string, width: number, color: "acce
 	const text = label + " ";
 	return theme.fg(color, theme.bold(text)) + theme.fg("borderMuted", "─".repeat(Math.max(0, width - visibleWidth(text))));
 }
-const clampScroll = (scroll: number, total: number): number => Math.max(0, Math.min(scroll, Math.max(0, total - VIEWPORT_ROWS)));
-function ensureBlockVisible(scroll: number, block: SelectableBlock | undefined, total: number): number {
+/** Body rows that fit inside the overlay's max height, so short terminals never clip the bottom border. */
+function viewportRowsFor(terminalRows: number | undefined): number {
+	if (!terminalRows || terminalRows <= 0) return MAX_VIEWPORT_ROWS;
+	const overlayRows = Math.floor((terminalRows * OVERLAY_MAX_HEIGHT_PERCENT) / 100);
+	return Math.max(MIN_VIEWPORT_ROWS, Math.min(MAX_VIEWPORT_ROWS, overlayRows - CARD_CHROME_ROWS));
+}
+const clampScroll = (scroll: number, total: number, rows: number): number => Math.max(0, Math.min(scroll, Math.max(0, total - rows)));
+function ensureBlockVisible(scroll: number, block: SelectableBlock | undefined, total: number, rows: number): number {
 	const next = !block ? scroll : block.startLine < scroll ? block.startLine
-		: block.endLine >= scroll + VIEWPORT_ROWS ? block.endLine - VIEWPORT_ROWS + 1 : scroll;
-	return clampScroll(next, total);
+		: block.endLine >= scroll + rows ? block.endLine - rows + 1 : scroll;
+	return clampScroll(next, total, rows);
 }
 function syncSelection<T, K>(items: readonly T[], current: number, key: K | undefined, keyOf: (item: T) => K): { index: number; key: K | undefined } {
 	if (!items.length) return { index: 0, key: undefined };
@@ -151,8 +153,7 @@ function resolveRunPresentation(thread: SubagentThread | undefined, runView: Run
 		if (thread.retired) return { stateLabel: "stopped", iconStatus: "inactive", priority: 4 };
 		if (thread.lifecycleOperation === "stop" || runView.status === "interrupting") return { stateLabel: "stopping", iconStatus: "interrupting", priority: 1 };
 		if (isRunActiveStatus(runView.status)) {
-			const stateLabel = statusLabel(runView);
-			return { stateLabel, iconStatus: stateLabel === "applying" ? "running" : runView.status, priority: runView.status === "running" ? 2 : 3 };
+			return { stateLabel: statusLabel(runView), iconStatus: runIconStatus(runView), priority: runPriority(runView.status) };
 		}
 		if (runView.status === "failed" || thread.state === "failed") return { stateLabel: "failed", iconStatus: "failed", priority: 0 };
 		const label = statusDisplayState(thread);
@@ -163,9 +164,8 @@ function resolveRunPresentation(thread: SubagentThread | undefined, runView: Run
 		const stateLabel = statusDisplayState(thread);
 		return { stateLabel, ...(DISPLAY_META[stateLabel] ?? { iconStatus: "inactive", priority: 4 }) };
 	}
-	const view = runView!, label = statusLabel(view), iconStatus: RunIconStatus = label === "applying" ? "running" : view.status;
-	const priority = view.status === "failed" ? 0 : view.status === "interrupting" ? 1 : view.status === "running" ? 2 : view.status === "queued" ? 3 : 4;
-	return { stateLabel: label === "done" ? "completed" : label, iconStatus, priority };
+	const view = runView!, label = statusLabel(view);
+	return { stateLabel: label === "done" ? "completed" : label, iconStatus: runIconStatus(view), priority: runPriority(view.status) };
 }
 
 function collectPanelRuns(runtime: SubagentsPanelRuntime, monitorStore: MonitorStore, now = Date.now()): PanelRunEntry[] {
@@ -186,6 +186,7 @@ function collectPanelRuns(runtime: SubagentsPanelRuntime, monitorStore: MonitorS
 			model: runView?.model ?? lastResult?.model, thinking: runView?.thinking ?? lastResult?.thinking ?? thread?.thinkingLevel,
 			isolation: runView?.isolation ?? thread?.isolation ?? lastResult?.isolation,
 			integrationStatus: runView?.integrationStatus ?? lastResult?.integrationStatus,
+			integrationApplied: runView?.integrationApplied ?? lastResult?.integrationApplied,
 			cwd: thread?.cwd ?? runView?.cwd, executionCwd: thread?.executionCwd,
 			elapsed: runView ? formatElapsed(runView, now) : (thread && thread.elapsedMs > 0 ? formatDuration(thread.elapsedMs) : ""),
 			activity: runView?.activity ?? (thread?.waitingFor ? "waiting for " + thread.waitingFor : undefined),
@@ -232,8 +233,10 @@ export class SubagentsPanelComponent implements Component {
 	private channelFilter: string | undefined;
 	private openedInSwarm = false;
 	private loadVersion = 0;
+	/** Board head of the last post load, so member-activity updates do not re-read the whole board. */
+	private loadedHead = -1;
 	private disposed = false;
-	private timer: ReturnType<typeof setInterval> | undefined;
+	private readonly ticker: ReturnType<typeof createTickTimer>;
 	private readonly resultCache = new Map<string, { mtimeMs: number; size: number; text: string }>();
 	private readonly runtime: SubagentsPanelRuntime;
 	private readonly swarmController: PanelSwarmController | undefined;
@@ -251,37 +254,31 @@ export class SubagentsPanelComponent implements Component {
 	) {
 		this.runtime = runtime; this.swarmController = swarmController; this.monitorStore = monitorStore;
 		this.tui = tui; this.theme = theme; this.keys = keys; this.done = done;
-		const syncTimer = (): void => {
-			if (this.disposed) return;
-			const ticking = hasTickingRuns(this.monitorStore.getRuns());
-			if (ticking && !this.timer) {
-				this.timer = setInterval(() => { if (!this.disposed) this.tui.requestRender(); }, 1_000);
-				this.timer.unref?.();
-			} else if (!ticking && this.timer) { clearInterval(this.timer); this.timer = undefined; }
-		};
-		this.unsubMonitor = this.monitorStore.subscribe(() => { if (!this.disposed) { syncTimer(); this.tui.requestRender(); } });
+		this.ticker = createTickTimer(this.monitorStore, () => { if (!this.disposed) this.tui.requestRender(); });
+		this.unsubMonitor = this.monitorStore.subscribe(() => { if (!this.disposed) { this.ticker.sync(); this.tui.requestRender(); } });
 		this.openedInSwarm = Boolean(this.swarmController?.isActive());
 		this.unsubSwarm = this.swarmController?.subscribe(() => {
 			if (this.disposed) return;
 			const nowActive = Boolean(this.swarmController?.isActive());
-			if (this.openedInSwarm && !nowActive) { this.openedInSwarm = false; this.posts = []; this.channelFilter = undefined; this.done(undefined); return; }
+			if (this.openedInSwarm && !nowActive) { this.openedInSwarm = false; this.posts = []; this.loadedHead = -1; this.channelFilter = undefined; this.done(undefined); return; }
 			if (nowActive) this.openedInSwarm = true;
-			void this.refreshPosts();
+			if ((this.swarmController?.getSnapshot().head ?? 0) !== this.loadedHead) void this.refreshPosts();
 			this.tui.requestRender();
 		});
 		if (this.openedInSwarm) void this.refreshPosts();
-		syncTimer();
+		this.ticker.sync();
 	}
 
 	async refreshPosts(): Promise<void> {
 		const dir = this.swarmController?.getSwarmDir(), version = ++this.loadVersion;
-		if (!dir) { if (!this.disposed && version === this.loadVersion) this.posts = []; return; }
+		if (!dir) { if (!this.disposed && version === this.loadVersion) { this.posts = []; this.loadedHead = -1; } return; }
+		this.loadedHead = this.swarmController?.getSnapshot().head ?? 0;
 		try {
 			const { posts } = await readAllBoardPostsSince(dir, 0);
 			if (this.disposed || version !== this.loadVersion) return;
 			this.posts = posts.slice(-400);
 			this.tui.requestRender();
-		} catch { /* board may have been cleaned up on end */ }
+		} catch { if (version === this.loadVersion) this.loadedHead = -1; /* board may have been cleaned up on end; retry on the next update */ }
 	}
 
 	private renderRunOutputLines(entry: PanelRunEntry, width: number): string[] {
@@ -305,6 +302,8 @@ export class SubagentsPanelComponent implements Component {
 	}
 
 	private marker(selected: boolean): string { return selected ? this.theme.fg("accent", this.theme.bold("▸ ")) : "  "; }
+	/** Visible body rows for the current terminal height (falls back to the full viewport without a terminal). */
+	private get rows(): number { return viewportRowsFor(this.tui.terminal?.rows); }
 	private memberPrefix(m: SwarmMemberView, selected: boolean, tintName: boolean): string {
 		const color = memberStateColor(m.state);
 		const name = selected ? this.theme.fg("accent", this.theme.bold("@" + m.name)) : tintName ? this.theme.fg(color, "@" + m.name) : "@" + m.name;
@@ -322,7 +321,7 @@ export class SubagentsPanelComponent implements Component {
 
 	private renderNormalList(entries: readonly PanelRunEntry[], panelWidth: number): PanelListModel {
 		const theme = this.theme, width = cardGeometry(panelWidth).content;
-		const parts = ["failed", "stopping", "running", "applying", "settling", "starting", "queued", "completed", "stopped"]
+		const parts = RUN_STATE_ORDER
 			.map((s) => [s, entries.filter((e) => e.stateLabel === s).length] as const).filter(([, n]) => n > 0).map(([s, n]) => `${n} ${s}`);
 		const summary = !entries.length ? "0 runs" : parts.join(SEP) + (parts.length > 1 ? `${SEP}${entries.length} total` : "");
 		const title = theme.fg("accent", theme.bold("Subagents"));
@@ -338,7 +337,7 @@ export class SubagentsPanelComponent implements Component {
 			const agentText = selected ? theme.fg("accent", theme.bold(agentName)) : agentName;
 			const label = entry.label || formatTaskSummary(entry.task, Math.max(1, width - 22));
 			const row = splitRow(`${this.marker(selected)}${statusIcon(entry.iconStatus, theme)} ${theme.fg("dim", "#" + entry.id)} ${agentText}${SEP}${label}`, rightTelemetry(entry, width, theme), width);
-			const badge = entry.isolation === "worktree" && entry.integrationStatus === "retained" ? "apply failed" : undefined;
+			const badge = retainedBadge(entry);
 			const detail = entry.errorMessage && entry.iconStatus === "failed"
 				? "✗ " + formatTaskSummary(entry.errorMessage, Math.max(1, width - 8), false)
 				: entry.activity ? "↳ " + formatTaskSummary(entry.activity, Math.max(1, width - 8), false) : badge;
@@ -392,14 +391,15 @@ export class SubagentsPanelComponent implements Component {
 	private renderSwarmOverview(snapshot: SwarmSnapshot, panelWidth: number): PanelListModel {
 		const theme = this.theme, width = cardGeometry(panelWidth).content, header = this.swarmHeader(snapshot), lines: string[] = [];
 		if (snapshot.goal) lines.push(sectionHeading(theme, "Goal", width), ...wrapPlainText(snapshot.goal, width, "  "), "");
-		if (snapshot.plan?.threads.length) {
+		if (snapshot.threads.length) {
 			lines.push(sectionHeading(theme, "Threads", width));
 			const byName = new Map(snapshot.members.map((m) => [m.name, m]));
-			for (const t of snapshot.plan.threads) {
+			for (const t of snapshot.threads) {
 				const tag = t.status ? " " + theme.fg(t.status === "done" ? "success" : t.status === "blocked" ? "error" : t.status === "verifying" ? "warning" : "dim", `[${t.status}]`) : "";
-				const roster = t.members.length
-					? "  " + t.members.map((n) => { const m = byName.get(n); return (m ? theme.fg(memberStateColor(m.state), "●") : "") + theme.fg("dim", "@" + n); }).join(" ") : "";
-				lines.push(`  ${theme.fg("accent", theme.bold(t.id))}${tag} ${sanitizeInline(t.title)}${roster}`);
+				const roster = t.members.map((n) => { const m = byName.get(n); return (m ? theme.fg(memberStateColor(m.state), "●") : "") + theme.fg("dim", "@" + n); }).join(" ");
+				// Wrap (never clip) so long titles keep their owners visible inside the card.
+				const head = `${theme.fg("accent", theme.bold(t.id))}${tag} ${oneLine(t.title)}${roster ? "  " + roster : ""}`;
+				lines.push(...wrapTextWithAnsi(head, Math.max(1, width - 4)).map((part, i) => (i === 0 ? "  " : "    ") + part));
 				if (t.goal) lines.push(...wrapFg(theme, "dim", t.goal, width, "    "));
 			}
 			lines.push("");
@@ -407,7 +407,7 @@ export class SubagentsPanelComponent implements Component {
 		lines.push(sectionHeading(theme, "Channels", width));
 		for (const [name, meta] of Object.entries(snapshot.channels)) {
 			const subs = snapshot.members.filter((m) => m.state !== "retired" && m.channels.includes(name)).map((m) => "@" + m.name);
-			const flags = [meta.archived && "archived", meta.topic && sanitizeInline(meta.topic)].filter(Boolean).join(SEP);
+			const flags = [meta.archived && "archived", meta.topic && oneLine(meta.topic)].filter(Boolean).join(SEP);
 			lines.push(`  ${theme.fg("accent", "#" + name)}${flags ? theme.fg("dim", ` (${flags})`) : ""}${theme.fg("dim", "  " + (subs.length ? subs.join(" ") : "coordinator only"))}`);
 		}
 		lines.push("", sectionHeading(theme, "Roster", width));
@@ -419,7 +419,7 @@ export class SubagentsPanelComponent implements Component {
 		const synced = syncSelection(members, this.sel.overview, this.selectedMemberName, (m) => m.name);
 		this.sel.overview = synced.index; this.selectedMemberName = synced.key;
 		const blocks = buildBlocks(lines, members, this.sel.overview, (m, selected) => {
-			const detail = [m.role, m.model, m.activity && sanitizeInline(m.activity)].filter(Boolean).join(SEP);
+			const detail = [m.role, m.model, m.activity && oneLine(m.activity)].filter(Boolean).join(SEP);
 			return [`${this.memberPrefix(m, selected, false)}${detail ? theme.fg("dim", SEP) + theme.fg("dim", detail) : ""}`];
 		});
 		return { ...header, lines, blocks, selection: this.sel.overview, count: members.length, hints: HINTS.swarm };
@@ -548,15 +548,15 @@ export class SubagentsPanelComponent implements Component {
 	}
 
 	private renderDetailCard(model: PanelDetailModel, width: number): string[] {
-		const maxScroll = Math.max(0, model.body.length - VIEWPORT_ROWS);
+		const rows = this.rows, maxScroll = Math.max(0, model.body.length - rows);
 		this.lastDetailMaxScroll = maxScroll;
 		this.detailScroll = this.detailPinToBottom ? maxScroll : Math.max(0, Math.min(this.detailScroll, maxScroll));
-		const visible = model.body.slice(this.detailScroll, this.detailScroll + VIEWPORT_ROWS);
-		const note = model.body.length > VIEWPORT_ROWS ? `${this.detailScroll + 1}-${Math.min(model.body.length, this.detailScroll + VIEWPORT_ROWS)}/${model.body.length}` : undefined;
+		const visible = model.body.slice(this.detailScroll, this.detailScroll + rows);
+		const note = model.body.length > rows ? `${this.detailScroll + 1}-${Math.min(model.body.length, this.detailScroll + rows)}/${model.body.length}` : undefined;
 		return this.renderCard({ width, title: model.title, summary: model.summary, body: visible, hints: model.hints, note });
 	}
 	private renderListCard(list: PanelListModel, scroll: number, prefix: readonly string[], width: number): string[] {
-		const visible = list.lines.slice(scroll, scroll + VIEWPORT_ROWS), block = list.blocks[list.selection];
+		const visible = list.lines.slice(scroll, scroll + this.rows), block = list.blocks[list.selection];
 		const start = block ? Math.max(0, block.startLine - scroll) : 0, end = block ? Math.min(visible.length - 1, block.endLine - scroll) : -1;
 		const highlight = block && start <= end && start < visible.length ? { startLine: start + prefix.length, endLine: end + prefix.length } : undefined;
 		return this.renderCard({
@@ -572,7 +572,7 @@ export class SubagentsPanelComponent implements Component {
 			const entries = collectPanelRuns(this.runtime, this.monitorStore);
 			if (this.detail?.kind === "run") return this.renderDetailCard(this.renderRunDetail(entries, this.detail.runId, width), width);
 			const list = this.renderNormalList(entries, width);
-			this.scroll.normal = ensureBlockVisible(this.scroll.normal, list.blocks[list.selection], list.lines.length);
+			this.scroll.normal = ensureBlockVisible(this.scroll.normal, list.blocks[list.selection], list.lines.length, this.rows);
 			return this.renderListCard(list, this.scroll.normal, [], width);
 		}
 		const snapshot = this.swarmController.getSnapshot();
@@ -585,7 +585,7 @@ export class SubagentsPanelComponent implements Component {
 			: this.swarmTab === 1 ? this.renderSwarmBoard(snapshot, width) : this.renderSwarmMembers(snapshot, width);
 		const key = this.swarmTab === 0 ? "overview" : this.swarmTab === 1 ? "board" : "members";
 		this.scroll[key] = this.swarmTab === 0 && !(list.count > 0 && this.overviewTouched)
-			? clampScroll(this.scroll.overview, list.lines.length) : ensureBlockVisible(this.scroll[key], list.blocks[list.selection], list.lines.length);
+			? clampScroll(this.scroll.overview, list.lines.length, this.rows) : ensureBlockVisible(this.scroll[key], list.blocks[list.selection], list.lines.length, this.rows);
 		return this.renderListCard(list, this.scroll[key], [tabs], width);
 	}
 
@@ -639,7 +639,7 @@ export class SubagentsPanelComponent implements Component {
 		if (this.swarmTab === 0) {
 			const members = snapshot.members;
 			if (!members.length) {
-				this.scroll.overview = this.stepIndex(this.scroll.overview, data, VIEWPORT_ROWS, Number.MAX_SAFE_INTEGER) ?? this.scroll.overview;
+				this.scroll.overview = this.stepIndex(this.scroll.overview, data, this.rows, Number.MAX_SAFE_INTEGER) ?? this.scroll.overview;
 				this.tui.requestRender(); return;
 			}
 			const synced = syncSelection(members, this.sel.overview, this.selectedMemberName, (m) => m.name);
@@ -680,7 +680,7 @@ export class SubagentsPanelComponent implements Component {
 			if (this.isKey(data, "esc") || this.isKey(data, "back") || data === "q") { this.closeDetail(); this.tui.requestRender(); return; }
 			if (data === "G") this.detailPinToBottom = true;
 			else {
-				const next = this.stepIndex(this.detailPinToBottom ? this.lastDetailMaxScroll : this.detailScroll, data, VIEWPORT_ROWS, Number.MAX_SAFE_INTEGER);
+				const next = this.stepIndex(this.detailPinToBottom ? this.lastDetailMaxScroll : this.detailScroll, data, this.rows, Number.MAX_SAFE_INTEGER);
 				if (next !== undefined) { this.detailPinToBottom = false; this.detailScroll = next; }
 			}
 			this.tui.requestRender(); return;
@@ -693,8 +693,7 @@ export class SubagentsPanelComponent implements Component {
 	invalidate(): void { /* render computes directly from live state */ }
 	dispose(): void {
 		if (this.disposed) return;
-		this.disposed = true; this.unsubMonitor(); this.unsubSwarm?.(); this.resultCache.clear();
-		if (this.timer) { clearInterval(this.timer); this.timer = undefined; }
+		this.disposed = true; this.unsubMonitor(); this.unsubSwarm?.(); this.resultCache.clear(); this.ticker.stop();
 	}
 }
 

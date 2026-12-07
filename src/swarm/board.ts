@@ -14,8 +14,9 @@ export const SWARM_ALL_TOOL_NAMES = ["swarm", "swarm_post", "swarm_board"] as co
 export const DEFAULT_CHANNEL = "main";
 export const BOARD_FILE_NAME = "board.jsonl";
 export const DEFAULT_READ_MAX_BYTES = 16_384;
+export const SPAWN_REQUESTS_DIR = "requests";
 
-const [REQUESTS_DIR, LOCK_FILE, MEMBERS_FILE, PLAN_FILE] = ["requests", "board.lock", "members.json", "plan.json"] as const;
+const [LOCK_FILE, MEMBERS_FILE] = ["board.lock", "members.json"] as const;
 const [LOCK_TIMEOUT_MS, LOCK_STALE_MS, LOCK_PID_GRACE_MS] = [4_000, 15_000, 250] as const;
 const WIN_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const IDENTIFIER_PATTERN = "^[a-z][a-z0-9-]{0,31}$";
@@ -24,7 +25,7 @@ const RESERVED_NAMES = new Set(["coordinator", "all"]);
 // Allow whitespace, punctuation, Markdown emphasis, and CJK before `@`, while
 // rejecting email local-parts (`alice@example.com`) and scoped packages (`@scope/pkg`).
 const MENTION_RE = /(?<![a-zA-Z0-9.%+\-/\\])(?<![a-zA-Z0-9]_)@(#?[a-zA-Z][a-zA-Z0-9-]{0,31})(?![a-zA-Z0-9_/-]|\.[a-zA-Z0-9])/gu;
-const inProcessBoardQueues = new Map<string, Promise<unknown>>();
+const inProcessBoardQueues = new Map<string, Promise<void>>();
 
 export interface SwarmSpawnRequest { id: string; from: string; name: string; role: "worker" | "researcher"; brief: string; isolation?: "shared" | "worktree"; createdAt: string }
 export interface BoardPost { seq: number; time: string; from: string; channel: string; text: string; mentions: string[]; all: boolean; channelMentions: string[] }
@@ -38,7 +39,6 @@ export interface SwarmMemberRecord {
 }
 export interface SwarmMembersState { title: string; goal?: string; done?: boolean; channels: Record<string, SwarmChannelRecord>; members: Record<string, SwarmMemberRecord> }
 export interface SwarmPlanThread { id: string; title: string; goal: string; members: string[]; status?: "pending" | "in_progress" | "verifying" | "done" | "blocked" }
-export interface SwarmPlanState { goal?: { title: string; line: string }; threads: SwarmPlanThread[] }
 export interface ReadBoardOptions { since?: number; seqs?: readonly number[]; channel?: string; from?: string; memberName?: string; memberChannels?: readonly string[]; limit?: number; tail?: number; maxBytes?: number }
 export interface ReadBoardResult { posts: BoardPost[]; head: number; lastReturnedSeq: number; truncated: boolean; remaining: number }
 
@@ -56,10 +56,10 @@ export const validateMemberName = (name: string): string | undefined =>
 	!IDENTIFIER_RE.test(name) ? `Invalid member name "${name}": must match ${IDENTIFIER_PATTERN}.` : RESERVED_NAMES.has(name) ? `Member name "${name}" is reserved.` : undefined;
 
 export function countSwarmMemberStates(members: ReadonlyArray<{ state: SwarmMemberStatus | string }>) {
-	const counts = { working: 0, waiting: 0, failed: 0, retired: 0 };
+	const counts = { working: 0, waiting: 0, failed: 0 };
 	for (const { state } of members) {
 		if (state === "working" || state === "queued") counts.working++;
-		else if (state === "waiting" || state === "failed" || state === "retired") counts[state]++;
+		else if (state === "waiting" || state === "failed") counts[state]++;
 	}
 	return counts;
 }
@@ -100,7 +100,7 @@ export function parseMentions(text: string): { mentions: string[]; all: boolean;
 }
 
 export async function writeSpawnRequest(swarmDir: string, input: Omit<SwarmSpawnRequest, "id" | "createdAt">): Promise<SwarmSpawnRequest> {
-	const dir = join(swarmDir, REQUESTS_DIR);
+	const dir = join(swarmDir, SPAWN_REQUESTS_DIR);
 	await mkdir(dir, { recursive: true, mode: 0o700 });
 	const id = `${Date.now()}-${randomUUID().slice(0, 8)}`;
 	const request: SwarmSpawnRequest = { ...input, id, createdAt: new Date().toISOString() };
@@ -109,7 +109,7 @@ export async function writeSpawnRequest(swarmDir: string, input: Omit<SwarmSpawn
 }
 
 export async function readSpawnRequests(swarmDir: string): Promise<Array<{ filePath: string; request: SwarmSpawnRequest }>> {
-	const dir = join(swarmDir, REQUESTS_DIR);
+	const dir = join(swarmDir, SPAWN_REQUESTS_DIR);
 	let entries: string[];
 	try { entries = (await readdir(dir)).filter((n) => n.endsWith(".json")).sort(); } catch { return []; }
 	const out: Array<{ filePath: string; request: SwarmSpawnRequest }> = [];
@@ -153,14 +153,15 @@ async function readAllBoardPosts(swarmDir: string): Promise<{ posts: BoardPost[]
 	return { posts, head, endsWithNewline: raw.length === 0 || raw.endsWith("\n") };
 }
 
-/** Reap a crashed writer's lock after verifying (ino, size, mtimeMs) unchanged. */
+/** Reap a crashed writer's lock after verifying (ino, size, mtimeMs) unchanged. Our own pid counts as
+ * crashed: the in-process queue serializes every lock holder here, so such a lock is a failed unlink. */
 async function tryReapStaleBoardLock(lockPath: string): Promise<void> {
 	try {
 		const st = await stat(lockPath);
 		const ageMs = Date.now() - st.mtimeMs;
 		if (ageMs < LOCK_PID_GRACE_MS) return;
 		const pid = Number.parseInt((await readFile(lockPath, "utf8").catch(() => "")).split(/\s+/u)[0] ?? "", 10);
-		if (ageMs <= LOCK_STALE_MS && !(Number.isInteger(pid) && pid > 0 && !isProcessAlive(pid))) return;
+		if (ageMs <= LOCK_STALE_MS && !(Number.isInteger(pid) && pid > 0 && (pid === process.pid || !isProcessAlive(pid)))) return;
 		const cur = await stat(lockPath).catch(() => undefined);
 		if (cur && cur.ino === st.ino && cur.size === st.size && cur.mtimeMs === st.mtimeMs) await unlink(lockPath).catch(() => undefined);
 	} catch { /* lock already released or unreadable */ }
@@ -195,11 +196,21 @@ async function withCrossProcessBoardLock<T>(swarmDir: string, fn: () => Promise<
 	try { return await fn(); } finally { await unlinkBoardLock(lockPath); }
 }
 
+/** Run tasks one at a time in call order. The stored tail never rejects, so a failed task surfaces only to its caller. */
+export function createSerialQueue(): <T>(fn: () => Promise<T>) => Promise<T> {
+	let tail: Promise<unknown> = Promise.resolve();
+	return (fn) => {
+		const next = tail.then(fn);
+		tail = next.then(() => undefined, () => undefined);
+		return next;
+	};
+}
+
 function withBoardLock<T>(swarmDir: string, fn: () => Promise<T>): Promise<T> {
 	const prior = inProcessBoardQueues.get(swarmDir) ?? Promise.resolve();
-	const run = () => withCrossProcessBoardLock(swarmDir, fn);
-	const next = prior.then(run, run);
-	const settled = next.finally(() => { if (inProcessBoardQueues.get(swarmDir) === settled) inProcessBoardQueues.delete(swarmDir); });
+	const next = prior.then(() => withCrossProcessBoardLock(swarmDir, fn));
+	// The queued tail swallows failures (callers get them via `next`), so it never becomes an unhandled rejection.
+	const settled: Promise<void> = next.then(() => undefined, () => undefined).then(() => { if (inProcessBoardQueues.get(swarmDir) === settled) inProcessBoardQueues.delete(swarmDir); });
 	inProcessBoardQueues.set(swarmDir, settled);
 	return next;
 }
@@ -295,5 +306,3 @@ const readJson = async <T>(filePath: string): Promise<T | undefined> => {
 };
 export const readMembersState = (swarmDir: string) => readJson<SwarmMembersState>(join(swarmDir, MEMBERS_FILE));
 export const writeMembersState = (swarmDir: string, state: SwarmMembersState) => writeJsonAtomically(join(swarmDir, MEMBERS_FILE), state);
-export const readPlanState = (swarmDir: string) => readJson<SwarmPlanState>(join(swarmDir, PLAN_FILE));
-export const writePlanState = (swarmDir: string, plan: SwarmPlanState) => writeJsonAtomically(join(swarmDir, PLAN_FILE), plan);

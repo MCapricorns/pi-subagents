@@ -2,7 +2,7 @@
 
 import { stripVTControlCharacters } from "node:util";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { emptyUsage, type UsageStats } from "../execution/run-control.ts";
 import type { IsolationMode, WorktreeFinalizationStatus } from "../isolation/worktree.ts";
 
@@ -14,9 +14,42 @@ export const isRunActiveStatus = (status: RunStatus): boolean =>
 	status === "queued" || status === "running" || status === "interrupting";
 
 /** True while any run has an advancing elapsed clock (queued runs never tick). */
-export const hasTickingRuns = (runs: readonly RunView[]): boolean =>
+const hasTickingRuns = (runs: readonly RunView[]): boolean =>
 	runs.some((r) => isRunActiveStatus(r.status) && r.status !== "queued"
 		&& (r.activeSince !== undefined || (r.startedAt !== undefined && r.endedAt === undefined)));
+
+/** A 1-second repaint timer that runs only while some run's elapsed clock is ticking. */
+export function createTickTimer(store: Pick<MonitorStore, "getRuns">, onTick: () => void): { sync(): void; stop(): void } {
+	let timer: ReturnType<typeof setInterval> | undefined;
+	const stop = (): void => { if (timer) clearInterval(timer); timer = undefined; };
+	return {
+		sync() {
+			const ticking = hasTickingRuns(store.getRuns());
+			if (ticking && !timer) { timer = setInterval(onTick, 1_000); timer.unref?.(); }
+			else if (!ticking) stop();
+		},
+		stop,
+	};
+}
+
+/** Display order for run-state counts in headers. */
+export const RUN_STATE_ORDER = ["failed", "stopping", "running", "applying", "settling", "starting", "queued", "completed", "stopped"] as const;
+/** Sort rank: failures first, then stopping, running, queued, finished. */
+export const runPriority = (status: RunIconStatus): number =>
+	status === "failed" ? 0 : status === "interrupting" ? 1 : status === "running" ? 2 : status === "queued" ? 3 : 4;
+/** Icon for a live run; a queued run that is applying worktree changes shows as running. */
+export const runIconStatus = (run: RunView): RunIconStatus => (statusLabel(run) === "applying" ? "running" : run.status);
+/** Short badge for a kept worktree: "apply failed" only when its changes did not land. */
+export const retainedBadge = (r: { isolation?: IsolationMode; integrationStatus?: RunIntegrationStatus; integrationApplied?: boolean }): string | undefined =>
+	r.isolation === "worktree" && r.integrationStatus === "retained" ? (r.integrationApplied ? "cleanup failed" : "apply failed") : undefined;
+
+/** `left … right` in exactly `width` columns; drops `right` when `left` would get fewer than `minLeft` columns. */
+export function splitRow(left: string, right: string, width: number, minLeft = Math.min(24, Math.ceil(width / 2))): string {
+	const budget = width - visibleWidth(right) - 2;
+	if (!right || budget < minLeft) return truncateToWidth(left, width, ELLIPSIS);
+	const clipped = truncateToWidth(left, budget, ELLIPSIS);
+	return clipped + " ".repeat(Math.max(2, width - visibleWidth(clipped) - visibleWidth(right))) + right;
+}
 
 const WORKTREE_LABELS: Partial<Record<RunIntegrationStatus, string>> = {
 	finalizing: "applying changes", integrated: "changes applied", no_changes: "no changes",
@@ -28,7 +61,7 @@ export function formatWorktreeStatus(status: RunIntegrationStatus | undefined, a
 
 export interface RunView {
 	id: number; agent: string; task: string; label?: string; explicitLabel?: boolean; cwd?: string;
-	model?: string; thinking?: string; isolation?: IsolationMode; integrationStatus?: RunIntegrationStatus; worktreeId?: string;
+	model?: string; thinking?: string; isolation?: IsolationMode; integrationStatus?: RunIntegrationStatus; integrationApplied?: boolean; worktreeId?: string;
 	status: RunStatus; usage: UsageStats; activity?: string; recentActivity?: string[];
 	startedAt?: number; activeSince?: number; elapsedMs: number; endedAt?: number;
 }
@@ -70,9 +103,15 @@ const LEADING_SEP = /^[\s:：,，;；·\-—–|、/]+/u;
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const graphemes = (text: string): string[] => [...segmenter.segment(text)].map((s) => s.segment);
-const oneLine = (text: string): string => stripVTControlCharacters(text).replace(/\s+/g, " ").trim();
+// Invisible format characters (zero-width spaces, bidi controls, variation selectors, tag characters).
+// pi-tui measures them as width 0, but many terminals draw them as boxes, which garbles rows and pushes
+// them past card borders. ZWJ (U+200D) and the emoji selector (U+FE0F) stay so emoji sequences survive.
+const INVISIBLE_FORMAT_RE = /[\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFE00-\uFE0E\uFEFF\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
+/** Text safe to draw in the TUI: no ANSI/control sequences and no invisible format characters. */
+export const cleanDisplayText = (text: string): string => stripVTControlCharacters(text).replace(INVISIBLE_FORMAT_RE, "");
+export const oneLine = (text: string): string => cleanDisplayText(text).replace(/\s+/g, " ").trim();
 function firstMeaningfulLine(text: string): string {
-	for (const raw of stripVTControlCharacters(text).split(/\r\n?|\n/u)) {
+	for (const raw of cleanDisplayText(text).split(/\r\n?|\n/u)) {
 		const line = raw.replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)/u, "").replace(/\s+/gu, " ").trim();
 		if (line) return line;
 	}
@@ -183,11 +222,12 @@ export function formatTaskSummary(task: string, maxWidth: number, keysOnly = tru
 }
 
 /** Short content label derived from a task's highest-ranked fragment, falling back to head…tail. */
-export function runLabel(task: string, options: { maxWidth?: number; cwd?: string } = {}): string {
+export function runLabel(task: string, options: { maxWidth?: number; cwd?: string; edges?: SharedEdges } = {}): string {
 	const maxWidth = Math.max(1, options.maxWidth ?? 32);
 	const source = firstMeaningfulLine(task) || oneLine(task);
 	if (!source) return "";
 	const fragment = pickFragment(extractKeyFragments(source, options.cwd), 2);
+	if (!fragment && options.edges) return truncateTail(distinctMiddle(source, options.edges), maxWidth);
 	const text = fragment?.text ?? source;
 	if (visibleWidth(text) <= maxWidth) return text;
 	return fragment ? shrinkRunLabel(text, maxWidth) : truncateHeadTail(text, maxWidth);
@@ -200,13 +240,28 @@ export function shrinkRunLabel(text: string, maxWidth: number): string {
 	return truncateHeadTail(text, maxWidth);
 }
 
-function commonPrefix(texts: readonly string[]): string {
-	const first = graphemes(texts[0] ?? ""), others = texts.slice(1).map(graphemes);
+/** Longest shared grapheme prefix (or suffix), backed off so it never splits a word. */
+function commonEdge(texts: readonly string[], fromEnd = false): string {
+	const seq = (t: string): string[] => (fromEnd ? graphemes(t).reverse() : graphemes(t));
+	const first = seq(texts[0] ?? ""), others = texts.slice(1).map(seq);
 	let len = first.length;
 	for (const other of others) { let i = 0; while (i < len && i < other.length && first[i] === other[i]) i++; len = i; }
 	const isWord = (v: string): boolean => /[A-Za-z0-9_.\-/\\]/u.test(v);
-	while (len > 0 && isWord(first[len - 1]!) && others.some((o) => isWord(o[len] ?? ""))) len--;
-	return first.slice(0, len).join("");
+	while (len > 0 && isWord(first[len - 1]!) && (isWord(first[len] ?? "") || others.some((o) => isWord(o[len] ?? "")))) len--;
+	const edge = first.slice(0, len);
+	return (fromEnd ? edge.reverse() : edge).join("");
+}
+/** Head-only truncation: the opening words of the distinguishing middle are the best label. */
+const truncateTail = (text: string, maxWidth: number): string =>
+	visibleWidth(text) <= maxWidth ? text : `${sliceGraphemes(graphemes(text), Math.max(0, maxWidth - ELLIPSIS_W)).trimEnd()}${ELLIPSIS}`;
+/** Prefix and suffix shared by every task shown together (e.g. a common preamble and "never commit" footer). */
+interface SharedEdges { prefix: string; suffix: string }
+const sharedEdges = (texts: readonly string[]): SharedEdges => ({ prefix: commonEdge(texts), suffix: commonEdge(texts, true) });
+/** The part of `text` that differs from its siblings, or `text` itself when nothing distinct remains. */
+function distinctMiddle(text: string, edges: SharedEdges): string {
+	const start = edges.prefix && text.startsWith(edges.prefix) ? edges.prefix.length : 0;
+	const end = edges.suffix && text.endsWith(edges.suffix) ? text.length - edges.suffix.length : text.length;
+	return (end > start ? text.slice(start, end) : "").replace(LEADING_SEP, "").trim() || text;
 }
 
 function resolveCollision(
@@ -231,8 +286,8 @@ function resolveCollision(
 		else unresolved.push(index);
 	});
 	if (unresolved.length > 1) {
-		const texts = unresolved.map((i) => oneLine(items[i]!.task)), prefix = commonPrefix(texts);
-		unresolved.forEach((index, pos) => resolved.set(index, truncateHeadTail(texts[pos]!.slice(prefix.length).replace(LEADING_SEP, "") || texts[pos]!, maxWidth)));
+		const texts = unresolved.map((i) => oneLine(items[i]!.task)), edges = sharedEdges(texts);
+		unresolved.forEach((index, pos) => resolved.set(index, truncateTail(distinctMiddle(texts[pos]!, edges), maxWidth)));
 	}
 	return resolved;
 }
@@ -243,8 +298,10 @@ export function resolveRunLabels(
 	options: { maxWidth?: number; preview?: boolean } = {},
 ): string[] {
 	const maxWidth = Math.max(1, options.maxWidth ?? 32), preview = options.preview === true;
+	// Fallback labels for sibling runs skip the text they all share, so they name what differs.
+	const edges = !preview && items.length > 1 ? sharedEdges(items.map((item) => firstMeaningfulLine(item.task) || oneLine(item.task))) : undefined;
 	const labels = items.map((item) => item.explicitLabel?.trim()
-		|| (preview ? formatTaskSummary(item.task, maxWidth, true, item.cwd) : runLabel(item.task, { maxWidth, cwd: item.cwd })));
+		|| (preview ? formatTaskSummary(item.task, maxWidth, true, item.cwd) : runLabel(item.task, { maxWidth, cwd: item.cwd, edges })));
 	for (let pass = 0; pass < 4; pass++) {
 		const groups = new Map<string, number[]>();
 		labels.forEach((label, i) => {
@@ -303,7 +360,7 @@ const REDACT_RULES: ReadonlyArray<readonly [RegExp, string]> = [
 	[/\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|AKIA[A-Z0-9]{16})\b/gu, REDACTED],
 ];
 function sanitizeActivityText(value: string): string {
-	let text = stripVTControlCharacters(value);
+	let text = cleanDisplayText(value);
 	for (const [re, repl] of REDACT_RULES) text = text.replace(re, repl);
 	return text.replace(/\s+/g, " ").trim();
 }
@@ -343,14 +400,13 @@ export class MonitorStore {
 		const next = this.runs.filter((r) => isRunActiveStatus(r.status));
 		if (next.length !== this.runs.length) { this.runs = next; this.notify(); }
 	}
-	reserveRunId(): number { return this.nextId++; }
 	addRun(
 		agent: string, task: string, model?: string, thinking?: string,
 		isolation?: IsolationMode, options?: { label?: string; cwd?: string },
 	): number {
-		const id = this.reserveRunId(), explicitLabel = options?.label?.trim();
+		const id = this.nextId++, explicitLabel = options?.label?.trim();
 		this.runs.push({
-			id, agent, task, label: explicitLabel || runLabel(task, { cwd: options?.cwd }),
+			id, agent, task, label: explicitLabel ?? "",
 			...(explicitLabel ? { explicitLabel: true } : {}), ...(options?.cwd ? { cwd: options.cwd } : {}),
 			model, thinking, status: "queued", usage: emptyUsage(), elapsedMs: 0,
 			...(isolation ? { isolation, integrationStatus: isolation === "worktree" ? "pending" : undefined } : {}),
@@ -395,11 +451,12 @@ export class MonitorStore {
 	recordToolEnd(id: number, toolName: string, isError: boolean): void {
 		if (isError) this.recordAct(id, `✗ ${sanitizeActivityText(toolName) || "tool"} failed`);
 	}
-	setIsolation(id: number, isolation: IsolationMode, integrationStatus?: RunIntegrationStatus, worktreeId?: string): void {
+	/** `applied` marks a retained worktree whose changes did land (only its cleanup failed). */
+	setIsolation(id: number, isolation: IsolationMode, integrationStatus?: RunIntegrationStatus, worktreeId?: string, applied?: boolean): void {
 		this.mutate(id, (r) => {
-			const nextId = worktreeId ?? r.worktreeId;
-			if (r.isolation === isolation && r.integrationStatus === integrationStatus && r.worktreeId === nextId) return false;
-			r.isolation = isolation; r.integrationStatus = integrationStatus; r.worktreeId = nextId;
+			const nextId = worktreeId ?? r.worktreeId, nextApplied = applied || undefined;
+			if (r.isolation === isolation && r.integrationStatus === integrationStatus && r.worktreeId === nextId && r.integrationApplied === nextApplied) return false;
+			r.isolation = isolation; r.integrationStatus = integrationStatus; r.worktreeId = nextId; r.integrationApplied = nextApplied;
 		});
 	}
 	getElapsedMs(id: number): number | undefined { const r = this.findRun(id); return r ? elapsedMsOf(r) : undefined; }
@@ -417,7 +474,7 @@ export class MonitorStore {
 	summarize(run: RunView): string {
 		return [
 			run.agent, run.label, run.model, run.thinking && `thinking ${run.thinking}`,
-			run.isolation === "worktree" && formatWorktreeStatus(run.integrationStatus),
+			run.isolation === "worktree" && formatWorktreeStatus(run.integrationStatus, run.integrationApplied),
 			formatUsageCompact(run.usage), formatElapsed(run),
 		].filter(Boolean).join(" · ");
 	}

@@ -38,7 +38,7 @@ const mockKeys = {
 
 function makeThread(partial: Partial<SubagentThread> & Pick<SubagentThread, "id" | "agentName" | "task" | "state">): SubagentThread {
 	return {
-		generation: 1,
+		durableId: "fixture",
 		cwd: process.cwd(),
 		executionCwd: process.cwd(),
 		isolation: "shared",
@@ -177,10 +177,7 @@ describe("SubagentsPanelComponent — Swarm mode", () => {
 			coordinatorLastReadSeq: 2,
 			unreadByCoordinator: 0,
 			channels: { main: { creator: "coordinator", createdAt: "2026-01-01T00:00:00.000Z" } },
-			plan: {
-				goal: { title: "Parser rewrite", line: "Split parser & verifier" },
-				threads: [{ id: "t-parser", title: "Core parser", goal: "Fix grammar rules", members: ["parser", "verifier"] }],
-			},
+			threads: [{ id: "t-parser", title: "Core parser", goal: "Fix grammar rules", members: ["parser", "verifier"] }],
 			members: [
 				{
 					name: "parser",
@@ -316,6 +313,34 @@ describe("SubagentsPanelComponent — run titles", () => {
 			assert.match(list, /ANSI width clipping/u);
 			panel.handleInput("\r");
 			assert.match(panel.render(100).join("\n"), /#1 researcher · /u);
+		} finally {
+			panel.dispose();
+		}
+	});
+});
+describe("SubagentsPanelComponent — Swarm overview layout", () => {
+	it("wraps long thread rows, strips invisible characters, and fits short terminals", () => {
+		// Variation selectors and tag characters measure 0 columns but render as boxes in many terminals.
+		const hidden = "\u{E0134}\u{E0161}\uFE09\uFE0E\u{E0041}\u200B\u202E";
+		const longTitle = "只读审计 lenovohwkit Git submodule、根目录构建脚本与驱动安装流程，并给出重写可行性方案" + hidden;
+		const snapshot: SwarmSnapshot = {
+			active: true, title: "Audit", done: false, head: 0, coordinatorLastReadSeq: 0, unreadByCoordinator: 0,
+			channels: { main: { creator: "coordinator", createdAt: "2026-01-01T00:00:00.000Z" } },
+			threads: [{ id: "T4", title: longTitle, goal: `审计细节${hidden}严禁修改`, members: ["researcher-4"] }],
+			members: [{ name: "researcher-4", role: "researcher", state: "working", cwd: process.cwd(), isolation: "shared", channels: ["main"], brief: "b", lastReadSeq: 0, lastPostSeq: 0, unread: 0 }],
+		};
+		const controller = {
+			isActive: () => true, getSwarmDir: () => undefined, getSnapshot: () => snapshot,
+			subscribe: () => () => undefined, formatCompactStatus: () => "",
+		} as unknown as SwarmController;
+		const tui = { requestRender: () => undefined, terminal: { rows: 14 } } as unknown as TUI;
+		const panel = new SubagentsPanelComponent({ threads: new Map() }, controller, tui, plainTheme, mockKeys, () => undefined, new MonitorStore());
+		try {
+			const lines = panel.render(60);
+			assert.ok(lines.every((l) => visibleWidth(l) === 60), "every row is exactly the card width");
+			assert.ok(lines.every((l) => !/[\u{E0000}-\u{E01EF}\uFE00-\uFE0E\u200B\u202E]/u.test(l)), "invisible characters are stripped");
+			assert.ok(lines.length <= Math.floor(14 * 0.85), "card fits the overlay's 85% max height");
+			assert.match(lines.join("\n"), /@researcher-4/u, "the owner stays visible after the long title wraps");
 		} finally {
 			panel.dispose();
 		}

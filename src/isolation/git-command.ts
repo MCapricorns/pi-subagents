@@ -19,9 +19,15 @@ export const SANITIZED_GIT_ENV: Readonly<Record<string, string | undefined>> = {
 /** core.longpaths is Git-for-Windows-only; keep it platform-gated. */
 export const PLATFORM_GIT_CONFIG: readonly string[] = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
 
-export function commandOutputExcerpt(result: CommandResult, maxChars = 8_000): string {
+function commandOutputExcerpt(result: CommandResult, maxChars = 8_000): string {
 	const text = (result.stderr.length > 0 ? result.stderr : result.stdout).toString("utf8").trim();
 	return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
+}
+
+/** Error for a command that ran but exited non-zero, with a bounded output excerpt. */
+export function commandFailure(action: string, result: CommandResult): Error {
+	const detail = commandOutputExcerpt(result);
+	return new Error(`${action} failed (exit ${result.code})${detail ? `: ${detail}` : "."}`);
 }
 
 /** Argument-safe runner with bounded output capture and full process-tree timeout termination. */

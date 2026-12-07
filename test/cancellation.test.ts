@@ -38,9 +38,9 @@ async function harness() {
 	let finalized = false;
 	const id = monitor.addRun("worker", "Apply change");
 	const thread: SubagentThread = {
-		id, generation: 1, agentName: "worker", task: "Apply change", cwd: root, executionCwd: root, isolation: "shared", state: "running",
+		id, durableId: `fixture-${id}`, agentName: "worker", task: "Apply change", cwd: root, executionCwd: root, isolation: "shared", state: "running",
 		control: new RunControl("Apply change"), lifecycleVersion: 0, elapsedMs: 0, generationCompletion: Promise.resolve(),
-		finalizeIsolation: async (_generation, result) => {
+		finalizeIsolation: async (result) => {
 			cleanupEntered.resolve();
 			await cleanupRelease.promise;
 			finalized = true;
@@ -149,6 +149,29 @@ describe("parent cancellation", () => {
 		} finally { await h.cleanup(); }
 	});
 
+	it("branch navigation during an in-flight parent cancel also stops settling work and drops its receipt", async () => {
+		const h = await harness();
+		try {
+			const settlingId = monitor.addRun("worker", "Finished work");
+			const settling: SubagentThread = {
+				...h.thread, id: settlingId, durableId: `fixture-${settlingId}`, task: "Finished work", lifecycleOperation: "settle",
+				control: new RunControl("Finished work"), finalizeIsolation: async () => undefined,
+			};
+			h.runtime.threads.set(settlingId, settling);
+			const parentCancel = h.events.get("agent_settled")!({ aborted: true }, h.tui);
+			await h.cleanupEntered.promise;
+			assert.equal(settling.retired, undefined, "parent cancellation keeps settling work");
+			const branchCancel = h.events.get("session_before_tree")!({}, h.tui);
+			assert.equal(settling.retired, true, "branch navigation must not be swallowed by the in-flight parent cancel");
+			h.cleanupRelease.resolve();
+			await Promise.all([parentCancel, branchCancel]);
+			assert.equal(h.thread.state, "stopped");
+			assert.equal(h.sent.some(({ message }) => message.customType === "subagent-cancelled"), false, "abandoned branch gets no cancellation receipt");
+			assert.equal(h.notices.at(-1), `Switching branches stopped 1 subagent run (#${settlingId}); its result was discarded.`);
+			assert.equal(h.runtime.suppressCompletions, false);
+		} finally { await h.cleanup(); }
+	});
+
 	it("stop-all interrupts active writers and finalizes isolation", { timeout: 5_000 }, async () => {
 		const h = await harness();
 		try {
@@ -157,7 +180,7 @@ describe("parent cancellation", () => {
 			const control = new RunControl("Unrelated shared writer");
 			const token = control.beginAttempt();
 			control.attach(token, { stop: async () => { stoppedWriter = true; h.cleanupRelease.resolve(); } });
-			h.runtime.threads.set(id, { id, generation: 1, agentName: "worker", task: "Unrelated shared writer", cwd: h.root, executionCwd: h.root, isolation: "shared", state: "running", control, lifecycleVersion: 0, elapsedMs: 0, generationCompletion: Promise.resolve(), finalizeIsolation: async () => undefined });
+			h.runtime.threads.set(id, { id, durableId: `fixture-${id}`, agentName: "worker", task: "Unrelated shared writer", cwd: h.root, executionCwd: h.root, isolation: "shared", state: "running", control, lifecycleVersion: 0, elapsedMs: 0, generationCompletion: Promise.resolve(), finalizeIsolation: async () => undefined });
 			await stopThreads(h.runtime, [...h.runtime.threads.keys()], "Stopped by /subagents-stop.");
 			assert.equal(stoppedWriter, true);
 			assert.equal(h.finalized(), true);

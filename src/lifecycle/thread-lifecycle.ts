@@ -1,7 +1,8 @@
-/** Stable logical-thread generation lifecycle for background sub-agents. */
+/** Background sub-agent thread lifecycle: dispatch, settlement, and worktree finalization. */
 
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_IDLE_TIMEOUT_SEC, errorMessage, loadConfig } from "../configuration/config.ts";
 import { resolveAgentTools } from "../delegation/agents.ts";
 import { duplicatePhaseConflict } from "../delegation/prompt.ts";
@@ -12,18 +13,18 @@ import { acquireDirectoryOccupancyLock } from "../isolation/temp-hygiene.ts";
 import { createWorktreeIsolation, worktreeGroupId, WorktreeUnavailableError, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../isolation/worktree.ts";
 import { dispatchFailedResult, failedStartResult, queuedResult } from "../presentation/format.ts";
 import { formatTaskSummary, monitor } from "../presentation/monitor.ts";
-import { clearThreadLease, findUnresolvedWriteOwner, findWriteScopeOwners, waitForWriteOwners, writeOwnersToWait } from "./lease-guard.ts";
+import { clearThreadLease, findUnresolvedWriteOwner, findWriteScopeOwners, waitForWriteOwners, writeOwnersToWait, type WriteOwner } from "./lease-guard.ts";
 import type { SubagentRuntime, SubagentThread, ThreadState } from "./runtime.ts";
-import { formatRuntimeCompletionBlock, markSessionSettled, resolveDispatchModelRoute, safeNotify, withWorktreeSystemPrompt, type DispatchEnvironment, type StartBackgroundInternal, type StartBackgroundOptions, type ThreadLifecycleDeps } from "./thread-shared.ts";
+import { formatRuntimeCompletionBlock, markSessionSettled, resolveDispatchModelRoute, safeNotify, withWorktreeSystemPrompt, type DispatchEnvironment, type StartBackgroundInternal, type StartBackgroundOptions } from "./thread-shared.ts";
 
 const notifyDetail = (msg: string | undefined, fallback: string) => formatTaskSummary(msg?.trim() || fallback, 300, false);
-const formatWriteWait = (owners: ReadonlyArray<{ id: number; path: string }>) => owners.map((o) => `#${o.id} (${o.path})`).join(", ");
+const formatWriteWait = (owners: readonly WriteOwner[]) => owners.map((o) => `#${o.id} (${o.path})`).join(", ");
 
 interface BackgroundDispatcherOptions {
 	runtime: SubagentRuntime;
 	getEnvironment: () => DispatchEnvironment;
 	finishRun: (runId: number, status: "done" | "failed", opts?: { silent?: boolean }) => void;
-	makeLiveHandler: (runId: number, generation: number) => (event: SubagentLiveEvent) => void;
+	makeLiveHandler: (runId: number) => (event: SubagentLiveEvent) => void;
 }
 
 export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun, makeLiveHandler }: BackgroundDispatcherOptions): StartBackgroundInternal {
@@ -53,44 +54,43 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 		const thinkingLevel = route.thinkingLevel;
 		const runId = monitor.addRun(agent.name, task, route.agent.model, thinkingLevel, isolation, { ...(startOptions.label ? { label: startOptions.label } : {}), cwd: originalCwd });
 		runtime.claimRunDelivery(runId, startOptions.deliveryRoute ?? "background");
-		const generation = 1;
-		const isCurrentGen = (): boolean => runtime.threads.get(runId)?.generation === generation;
+		const isCurrent = (): boolean => runtime.threads.get(runId) === thread;
 		const pending: SingleResult = { ...queuedResult(route.agent, task, thinkingLevel), runId, projectCwd: originalCwd, isolation, ...(isolation === "worktree" ? { integrationStatus: "pending" as const } : {}) };
 
 		let thread!: SubagentThread;
 		const control = new RunControl(task, (phase) => {
-			if (!isCurrentGen() || phase === "settled") return;
+			if (!isCurrent() || phase === "settled") return;
 			const state: ThreadState = phase === "starting" ? "queued" : phase === "interrupting" || phase === "stopped" ? phase : "running";
 			thread.state = state;
 			if (state !== "stopped") monitor.setStatus(runId, state);
 		});
 		thread = {
-			id: runId, durableId: randomUUID(), generation, agentName: agent.name, task, cwd: originalCwd, parentCwd: resolve(runCtx.cwd),
+			id: runId, durableId: randomUUID(), agentName: agent.name, task, cwd: originalCwd,
 			executionCwd, thinkingLevel, isolation, state: "queued", control, generationCompletion: Promise.resolve(), lifecycleVersion: 0, elapsedMs: 0,
 			...(startOptions.resumeSession ?? {}), finalizeIsolation: async () => undefined,
 		};
 		runtime.threads.set(runId, thread);
-		const setWaiting = (owners: ReadonlyArray<{ id: number; path: string }>): void => {
+		const setWaiting = (owners: readonly WriteOwner[]): void => {
 			thread.waitingFor = formatWriteWait(owners);
 			monitor.setActivity(runId, `waiting for ${thread.waitingFor}`);
 		};
-		const initialOwners = writeOwnersToWait(runtime, writeOwners.waitFor, isolation === "worktree");
+		const initialOwners = writeOwnersToWait(runtime, writeOwners, isolation === "worktree");
 		if (initialOwners.length > 0) setWaiting(initialOwners);
 		runtime.registerRunLock(runId, acquireDirectoryOccupancyLock(sessionsRoot, `.active-${process.pid}-run-${runId}.lock`));
 		if (thread.sessionDir) runtime.retainSession({ sessionDir: thread.sessionDir, sessionId: thread.sessionId });
-		const installCurrentLifecycle = (): void => installThreadLifecycle(thread, { runtime, runCtx });
+		const installCurrentLifecycle = (): void => installThreadLifecycle(thread, runtime, runCtx);
 		if (isolation === "shared") installCurrentLifecycle();
 
-		const onLive = makeLiveHandler(runId, generation);
+		const onLive = makeLiveHandler(runId);
 		const settleTerminalResult = async (result: SingleResult, crashed: boolean): Promise<void> => {
 			// Claim terminal settlement synchronously before the first slow await.
 			const settlementVersion = ++thread.lifecycleVersion;
 			thread.lifecycleOperation = "settle";
 			const ownsSettlement = (): boolean =>
-				isCurrentGen() && runtime.threads.get(runId) === thread && thread.lifecycleVersion === settlementVersion && thread.lifecycleOperation === "settle" && !thread.retired;
+				runtime.threads.get(runId) === thread && thread.lifecycleVersion === settlementVersion && thread.lifecycleOperation === "settle" && !thread.retired;
 			let settledForCallback: SingleResult | undefined;
 			try {
-				await thread.finalizeIsolation(generation, result);
+				await thread.finalizeIsolation(result);
 				if (!ownsSettlement()) return;
 				const failed = crashed || isFailedResult(result);
 				thread.state = failed ? "failed" : "completed";
@@ -125,15 +125,15 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 			if (settledForCallback && startOptions.onSettled) { try { startOptions.onSettled(settledForCallback); } catch { /* ignore caller hook errors */ } }
 		};
 
-		const waitOwners = async (owners: ReadonlyArray<{ id: number; path: string }>, backgroundSignal: AbortSignal): Promise<void> => {
+		const waitOwners = async (owners: readonly WriteOwner[], backgroundSignal: AbortSignal): Promise<void> => {
 			try {
 				await waitForWriteOwners(runtime, owners.map((o) => o.id), backgroundSignal);
-				if (backgroundSignal.aborted || !isCurrentGen()) return;
+				if (backgroundSignal.aborted || !isCurrent()) return;
 				const unresolved = findUnresolvedWriteOwner(runtime, owners);
 				if (unresolved) throw new Error(unresolved);
 			} finally {
 				thread.waitingFor = undefined;
-				if (!backgroundSignal.aborted && isCurrentGen()) monitor.setActivity(runId, "");
+				if (!backgroundSignal.aborted && isCurrent()) monitor.setActivity(runId, "");
 			}
 		};
 
@@ -145,17 +145,17 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 			const startedImmediately = !enqueueReturned && !waitedForOwners;
 			let enteredSettlement = false;
 			const awaitWriteOwners = async (ownWorktree: boolean): Promise<boolean> => {
-				const merged = new Map(writeOwners.waitFor.map((o) => [o.id, o]));
-				for (const o of findWriteScopeOwners(runtime, agent.name, task, originalCwd, runId).waitFor) if (!merged.has(o.id)) merged.set(o.id, o);
+				const merged = new Map(writeOwners.map((o) => [o.id, o]));
+				for (const o of findWriteScopeOwners(runtime, agent.name, task, originalCwd, runId)) if (!merged.has(o.id)) merged.set(o.id, o);
 				const owners = writeOwnersToWait(runtime, [...merged.values()], ownWorktree);
-				if (owners.length === 0) { thread.waitingFor = undefined; return isCurrentGen() && !backgroundSignal.aborted; }
+				if (owners.length === 0) { thread.waitingFor = undefined; return isCurrent() && !backgroundSignal.aborted; }
 				waitedForOwners = true;
 				setWaiting(owners);
 				await waitOwners(owners, backgroundSignal);
-				return isCurrentGen() && !backgroundSignal.aborted;
+				return isCurrent() && !backgroundSignal.aborted;
 			};
 			try {
-				if (!isCurrentGen()) return;
+				if (!isCurrent()) return;
 				if (monitor.findRun(runId)?.activity?.startsWith("waiting for a free slot")) monitor.setActivity(runId, "");
 				if (!(await awaitWriteOwners(isolation === "worktree"))) return;
 				if (isolation === "worktree" && !worktree) {
@@ -164,7 +164,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 						prepared = await createWorktreeIsolation(originalCwd, { tempBaseDir: join(projectRoot, "worktrees"), baselineCache: startedImmediately && !waitedForOwners ? startOptions.baselineCache : undefined });
 					} catch (error) {
 						if (!startOptions.automaticIsolation || !(error instanceof WorktreeUnavailableError)) throw error;
-						if (!isCurrentGen() || backgroundSignal.aborted) return;
+						if (!isCurrent() || backgroundSignal.aborted) return;
 						isolation = thread.isolation = pending.isolation = "shared";
 						delete pending.integrationStatus;
 						pending.isolationNote = `edits your files directly (no Git worktree: ${error.reason})`;
@@ -175,7 +175,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 						if (!(await awaitWriteOwners(false))) return;
 					}
 					if (prepared) {
-						if (!isCurrentGen() || backgroundSignal.aborted) { await prepared.discard().catch(() => undefined); return; }
+						if (!isCurrent() || backgroundSignal.aborted) { await prepared.discard().catch(() => undefined); return; }
 						worktree = thread.worktree = prepared;
 						executionCwd = thread.executionCwd = prepared.cwd;
 						monitor.setIsolation(runId, "worktree", "pending", worktreeGroupId(prepared));
@@ -203,7 +203,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 					result = { ...pending, task: control.getObjective(), exitCode: 1, stderr: msg, stopReason: backgroundSignal.aborted ? "aborted" : "error", errorMessage: msg, dispatchFailed: true };
 				} finally { releaseSlot(); }
 
-				if (!isCurrentGen()) return;
+				if (!isCurrent()) return;
 				Object.assign(result, { runId, projectCwd: originalCwd, isolation, ...(pending.isolationNote ? { isolationNote: pending.isolationNote } : {}) });
 				Object.assign(thread, { task: result.task, sessionId: result.sessionId, sessionDir: result.sessionDir, lastResult: result });
 				runtime.retainSession(result);
@@ -218,7 +218,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 		const queueController = runtime.backgroundQueue.enqueue(
 			runGeneration,
 			async (error) => {
-				if (!isCurrentGen() || thread.lifecycleOperation === "stop") return;
+				if (!isCurrent() || thread.lifecycleOperation === "stop") return;
 				const crashed: SingleResult = thread.lastResult
 					? { ...thread.lastResult, runId, projectCwd: originalCwd, isolation, exitCode: 1, stopReason: "error", errorMessage: errorMessage(error), dispatchFailed: true }
 					: { ...dispatchFailedResult(route.agent, control.getObjective(), error, thinkingLevel), runId, projectCwd: originalCwd, isolation };
@@ -226,7 +226,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 				runtime.retainSession(crashed);
 				try { await settleTerminalResult(crashed, true); } catch { /* never throw through queue */ }
 			},
-			{ ...(waitBeforeSlot ? { waitBeforeSlot } : {}), onSlotWait: (n) => { if (isCurrentGen() && !thread.retired) monitor.setActivity(runId, `waiting for a free slot (${n} running)`); } },
+			{ ...(waitBeforeSlot ? { waitBeforeSlot } : {}), onSlotWait: (n) => { if (isCurrent() && !thread.retired) monitor.setActivity(runId, `waiting for a free slot (${n} running)`); } },
 		);
 		enqueueReturned = true;
 		thread.queueController = queueController;
@@ -235,24 +235,22 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 	};
 }
 
-function installThreadLifecycle(thread: SubagentThread, deps: ThreadLifecycleDeps): void {
-	const { runtime } = deps;
-	thread.durableId ??= randomUUID();
+function installThreadLifecycle(thread: SubagentThread, runtime: SubagentRuntime, runCtx: ExtensionContext): void {
 	const runId = thread.id, generationWorktree = thread.worktree;
 	let generationFinalization: Promise<WorktreeFinalization> | undefined;
 
-	thread.finalizeIsolation = async (expectedGeneration, result): Promise<WorktreeFinalization | undefined> => {
-		if (thread.isolation !== "worktree" || !generationWorktree || thread.generation !== expectedGeneration || thread.worktree !== generationWorktree) return undefined;
+	thread.finalizeIsolation = async (result): Promise<WorktreeFinalization | undefined> => {
+		if (thread.isolation !== "worktree" || !generationWorktree || thread.worktree !== generationWorktree) return undefined;
 		// Cache the lane-protected apply so superseding stop/shutdown paths share one finalization.
 		if (!generationFinalization) {
 			const groupId = worktreeGroupId(generationWorktree);
 			monitor.setIsolation(runId, "worktree", "finalizing", groupId);
 			generationFinalization = generationWorktree.finalize().then(async (fin) => {
-				monitor.setIsolation(runId, "worktree", fin.status, groupId);
+				monitor.setIsolation(runId, "worktree", fin.status, groupId, fin.integrated);
 				if (fin.status === "retained") {
 					const paths = [fin.worktreePath, fin.patchPath].filter(Boolean).join(" · ");
-					safeNotify(deps.runCtx?.ui, `✗ ${thread.agentName} worktree ${fin.integrated ? "cleanup" : "integration"} failed${paths ? ` · retained ${paths}` : ""}: ${notifyDetail(fin.error, "unknown Git integration error")}`, "error");
-					await persistRecoveryRecords(runtime.configPath, [recoveryRecordFromFinalization(runId, fin, thread.durableId!, Date.now(), generationWorktree.originalRoot)]).catch(() => undefined);
+					safeNotify(runCtx.ui, `✗ ${thread.agentName} worktree ${fin.integrated ? "cleanup" : "integration"} failed${paths ? ` · retained ${paths}` : ""}: ${notifyDetail(fin.error, "unknown Git integration error")}`, "error");
+					await persistRecoveryRecords(runtime.configPath, [recoveryRecordFromFinalization(runId, fin, thread.durableId, Date.now(), generationWorktree.originalRoot)]).catch(() => undefined);
 				}
 				return fin;
 			});

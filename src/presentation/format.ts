@@ -1,7 +1,6 @@
-/** Pure formatting/result helpers shared by the subagent tool and completion delivery. */
+/** Result helpers shared by the subagent tool and completion delivery; `formatCompletionBlock` also saves the result file. */
 
 import { readFileSync } from "node:fs";
-import { stripVTControlCharacters } from "node:util";
 import { DEFAULT_MAX_RESULT_LINES, errorMessage } from "../configuration/config.ts";
 import type { AgentConfig } from "../delegation/agents.ts";
 import { emptyUsage } from "../execution/run-control.ts";
@@ -9,7 +8,7 @@ import {
 	getResultError, getResultOutput, isFailedResult, isModelLevelFailure, writeResultArtifact,
 	type SingleResult, type UsageStats,
 } from "../execution/spawn.ts";
-import { formatTaskSummary, formatUsageCompact, formatWorktreeStatus, runLabel, shrinkRunLabel } from "./monitor.ts";
+import { cleanDisplayText, formatTaskSummary, formatUsageCompact, formatWorktreeStatus, runLabel, shrinkRunLabel } from "./monitor.ts";
 
 const COMPLETION_LABEL_MAX = 24;
 export const RESULT_LINE_CHARS = 100;
@@ -27,8 +26,8 @@ export function queuedResult(agent: AgentConfig, task: string, thinking?: string
 	return { agent: agent.name, task, exitCode: -1, messages: [], stderr: "", usage: emptyUsage(), model: agent.model, ...(thinking ? { thinking } : {}) };
 }
 
-export function failedStartResult(agentName: string, task: string, errorMessage: string): SingleResult {
-	return { agent: agentName, task, exitCode: 1, messages: [], stderr: errorMessage, usage: emptyUsage(), errorMessage, dispatchFailed: true };
+export function failedStartResult(agentName: string, task: string, message: string): SingleResult {
+	return { agent: agentName, task, exitCode: 1, messages: [], stderr: message, usage: emptyUsage(), errorMessage: message, dispatchFailed: true };
 }
 
 export function dispatchFailedResult(agent: AgentConfig, task: string, error: unknown, thinking?: string): SingleResult {
@@ -40,8 +39,15 @@ export function formatUsage(usage: UsageStats): string {
 	return [usage.turns ? `${usage.turns} turn${usage.turns > 1 ? "s" : ""}` : undefined, formatUsageCompact(usage)].filter(Boolean).join(" ");
 }
 
+/** Stop/end notice for kept worktrees: failed integrations by run id, else applied changes whose cleanup failed. */
+export function formatRetainedWorktreeNote(failedIds: readonly string[], recoveryPaths: readonly string[]): string | undefined {
+	const kept = recoveryPaths.length ? ` (${recoveryPaths.join(", ")})` : "";
+	if (failedIds.length) return `Worktree integration failed for ${failedIds.join(", ")}; recovery artifacts kept${kept}.`;
+	return recoveryPaths.length ? `Worktree changes were applied, but cleanup failed; temporary files kept${kept}.` : undefined;
+}
+
 export function formatExpandedBrief(task: string): string {
-	return stripVTControlCharacters(task).replace(/\r\n?/gu, "\n").split("\n").map((l) => l && "    " + l).join("\n");
+	return cleanDisplayText(task).replace(/\r\n?/gu, "\n").split("\n").map((l) => l && "    " + l).join("\n");
 }
 
 function reusableArtifact(result: SingleResult, output: string): string | undefined {

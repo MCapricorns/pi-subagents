@@ -8,9 +8,10 @@ import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import type { Message, Usage } from "@earendil-works/pi-ai";
 import type { JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import type { ThinkingLevel } from "../configuration/config.ts";
+import { errorMessage, type ThinkingLevel } from "../configuration/config.ts";
 import { BUILTIN_READ_ONLY_TOOL_NAMES, SUBAGENT_TOOL_NAMES, type AgentConfig } from "../delegation/agents.ts";
 import { isFlatSessionsContainer } from "../isolation/managed-paths.ts";
+import { replaceManifestFile } from "../isolation/manifest-mutation.ts";
 import { acquireDirectoryOccupancyLock, type DirectoryOccupancyLock } from "../isolation/temp-hygiene.ts";
 import { RESEARCHER_GIT_TOOL_NAME } from "./git-read.ts";
 import { terminateProcessTree } from "./process-tree.ts";
@@ -50,12 +51,16 @@ export function removeSessionArtifact(sessionDir: string | undefined, sessionId?
 	const target = resolveSessionArtifactPath(sessionDir, sessionId);
 	if (target) rmSync(target, isFlatSessionsContainer(sessionDir!) ? { force: true } : { recursive: true, force: true });
 }
+/** Point a retained transcript at the current cwd via temp file + atomic rename, since it is the only copy. */
 async function prepareSessionCwd(file: string, sessionId: string, cwd: string): Promise<void> {
 	const transcript = await readFile(file, "utf8"), newline = transcript.indexOf("\n");
 	const header = JSON.parse(newline < 0 ? transcript : transcript.slice(0, newline));
 	if (header?.type !== "session" || header.id !== sessionId) throw new Error(`Invalid retained session header: ${file}`);
 	const currentCwd = resolve(cwd);
-	if (header.cwd !== currentCwd) await writeFile(file, JSON.stringify({ ...header, cwd: currentCwd }) + (newline < 0 ? "\n" : transcript.slice(newline)), "utf8");
+	if (header.cwd === currentCwd) return;
+	const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+	try { await writeFile(tmp, JSON.stringify({ ...header, cwd: currentCwd }) + (newline < 0 ? "\n" : transcript.slice(newline)), "utf8"); await replaceManifestFile(tmp, file); }
+	finally { await rm(tmp, { force: true }).catch(() => undefined); }
 }
 function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	const script = process.argv[1];
@@ -161,7 +166,7 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 		const pendingSteers = new Map<string, { resolve: (r: SteeringReceipt) => void; reject: (e: Error) => void }>();
 		const timers: Partial<Record<"forceKill" | "shutdown" | "exitDrain" | "startup" | "idle", ReturnType<typeof setTimeout>>> = {};
 		const clearTimers = (...keys: Array<keyof typeof timers>): void => { for (const k of keys) { clearTimeout(timers[k]); timers[k] = undefined; } };
-		let closed = false, settled = false, stopping = false, idleTimedOut = false, postSettlementKill = false;
+		let closed = false, settled = false, stopping = false, stoppedAfterSettlement = false, postSettlementKill = false;
 		let lastActivityAt = Date.now(), nextRequestId = 0, lastAnswer: Message | undefined, resolveClosed!: () => void;
 		const processClosed = new Promise<void>((r) => { resolveClosed = r; });
 		const emit = (event: SubagentLiveEvent): void => { try { onLive?.(event); } catch { /* observer error */ } };
@@ -195,7 +200,9 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 				});
 			},
 			async stop(reason = "Subagent was aborted") {
-				if (!closed && !stopping) {
+				// After settlement the answer is final: end the lingering process without rewriting the result.
+				if (!closed && settled && !stopping) { stoppedAfterSettlement = true; clearTimers("shutdown"); terminate(); }
+				else if (!closed && !stopping) {
 					stopping = true; clearTimers("startup", "idle"); result.exitCode = 1; result.stopReason = "aborted"; result.errorMessage = reason;
 					setPhase("interrupting"); terminate();
 				}
@@ -203,7 +210,6 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 			},
 		};
 		if (token !== undefined) control?.attach(token, attempt);
-		if (proc.pid !== undefined) control?.noteChildPid(proc.pid);
 		control?.markStarting();
 
 		const recordUsage = (usage: Partial<Usage> | undefined, updateContext: boolean, alwaysEmit = false): void => {
@@ -214,10 +220,15 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 			}
 			if (usage || alwaysEmit) emit({ kind: "usage", usage: { ...result.usage }, model: result.model });
 		};
+		/** Parse one stdout record; a malformed record is skipped without losing the rest of the stream. */
 		const processLine = (line: string): void => {
 			let record: any;
 			try { record = JSON.parse(line); } catch { return; }
 			if (!record || typeof record !== "object") return;
+			try { handleRecord(record); }
+			catch (error) { appendStderr(`Ignored malformed subagent ${String(record.type)} record: ${errorMessage(error)}\n`); }
+		};
+		const handleRecord = (record: any): void => {
 			if (record.type === "extension_ui_request") {
 				if (INTERACTIVE_UI_METHODS.has(record.method) && typeof record.id === "string") {
 					appendStderr(`Cancelled child extension ${record.method} dialog: subagents cannot answer interactive requests; approval was not granted.\n`);
@@ -257,7 +268,7 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 					result.messages = lastAnswer && lastAnswer !== latest ? [lastAnswer, latest] : [latest];
 					result.usage.turns++;
 					if (msg.provider && msg.model) result.model = msg.provider + "/" + msg.model;
-					if (!stopping && !idleTimedOut && !result.dispatchFailed) { result.stopReason = msg.stopReason; result.errorMessage = msg.errorMessage; }
+					if (!stopping && !result.idleTimedOut && !result.dispatchFailed) { result.stopReason = msg.stopReason; result.errorMessage = msg.errorMessage; }
 					recordUsage(msg.usage, true, true);
 				} else if (msg.role === "toolResult") recordUsage(msg.usage, false);
 			} else if (event.type === "compaction_end") recordUsage(event.result?.usage, false);
@@ -277,12 +288,12 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 			rejectSteers("Subagent exited before acknowledging the message."); signal?.removeEventListener("abort", onAbort);
 			if (!stdoutLineOverflow) { stdoutBuffer += stdoutDecoder.end(); if (stdoutBuffer.trim()) processLine(stdoutBuffer); }
 			stdoutBuffer = ""; appendStderr(stderrDecoder.end());
-			if (!stopping && settled && postSettlementKill) {
-				appendStderr("Subagent process was terminated after settlement because shutdown exceeded the grace period; its answer is complete.\n");
+			if (!stopping && settled && (postSettlementKill || stoppedAfterSettlement)) {
+				if (postSettlementKill) appendStderr("Subagent process was terminated after settlement because shutdown exceeded the grace period; its answer is complete.\n");
 			} else if (!stopping && (!settled || code !== 0)) {
 				const err = `Subagent JSON process exited ${settled ? "after settlement" : "before settling"} (${exitSignal ? "signal=" + exitSignal : "code=" + code}).`;
 				result.errorMessage = [result.errorMessage, err, result.stderr.trim()].filter(Boolean).join("\n");
-				result.stopReason = "error"; if (!idleTimedOut) result.dispatchFailed = true;
+				result.stopReason = "error"; if (!result.idleTimedOut) result.dispatchFailed = true;
 			}
 			if (!stopping && result.stopReason === "length") result.errorMessage = "Subagent answer was truncated at the model output limit.";
 			if (!stopping && settled && result.stopReason !== "aborted" && result.messages.length === 0) {
@@ -315,7 +326,7 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 		if (options.idleTimeoutMs > 0) {
 			timers.idle = setInterval(() => {
 				if (settled || stopping || closed || timers.forceKill || Date.now() - lastActivityAt < options.idleTimeoutMs) return;
-				idleTimedOut = true; result.errorMessage = "Subagent idle timeout: no activity for " + Math.ceil(options.idleTimeoutMs / 1000) + " seconds.";
+				result.idleTimedOut = true; result.errorMessage = "Subagent idle timeout: no activity for " + Math.ceil(options.idleTimeoutMs / 1000) + " seconds.";
 				result.stopReason = "error"; terminate();
 			}, Math.max(1, Math.min(10_000, Math.floor(options.idleTimeoutMs / 3))));
 		}

@@ -6,9 +6,11 @@ import { formatUsage } from "../presentation/format.ts";
 import { formatDuration, formatTaskSummary, formatWorktreeStatus, monitor, runLabel } from "../presentation/monitor.ts";
 import { CANCELLATION_STATS_ENTRY, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
 import { stopThreads } from "./stop.ts";
-import { isActiveThread, safeNotify } from "./thread-shared.ts";
+import { isLiveThread, safeNotify } from "./thread-shared.ts";
 
-const cancellations = new WeakMap<SubagentRuntime, Promise<void>>();
+/** In-flight cancellation; `notifyParent` false (branch navigation) is the stricter mode and wins. */
+interface Cancellation { done: Promise<void>; notifyParent: boolean; }
+const cancellations = new WeakMap<SubagentRuntime, Cancellation>();
 interface CancellationOptions { context?: Pick<ExtensionContext, "mode" | "ui">; notifyParent?: boolean; }
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
@@ -21,21 +23,30 @@ function formatStoppedRun(runtime: SubagentRuntime, t: SubagentThread): string {
 
 export function cancelActiveWork(runtime: SubagentRuntime, reason: string, { context, notifyParent = true }: CancellationOptions = {}): Promise<void> {
 	const existing = cancellations.get(runtime);
-	if (existing) return existing;
+	// Join an equal or stricter cancellation; branch navigation upgrades an in-flight parent cancel.
+	if (existing && (notifyParent || !existing.notifyParent)) return existing.done;
 	runtime.suppressCompletions = true;
 	const deferredCount = notifyParent ? runtime.deferPendingCompletions() : 0;
 	runtime.discardCompletions(notifyParent);
 	const threads = [...runtime.threads.values()];
 	// Parent cancellation keeps finished settling work; branch navigation stops everything.
 	const newlyDeferred = notifyParent ? threads.filter(isSettlingThread).filter((t) => runtime.deferRunDelivery(t.id)) : [];
-	const active = threads.filter((t) => !t.retired && !(notifyParent && isSettlingThread(t)) && isActiveThread(t));
+	const active = threads.filter((t) => isLiveThread(t) && !(notifyParent && isSettlingThread(t)));
 	const ids = active.map((t) => t.id), runCount = plural(ids.length, "subagent run"), idList = ids.map((id) => `#${id}`).join(", ");
-	const done = stopThreads(runtime, ids, reason).then(() => {
-		if (notifyParent && runtime.sessionActive && ids.length > 0) {
+	const entry: Cancellation = existing ?? { done: Promise.resolve(), notifyParent };
+	entry.notifyParent = notifyParent;
+	const stopping = stopThreads(runtime, ids, reason).then(() => {
+		if (entry.notifyParent && runtime.sessionActive && ids.length > 0) {
 			runtime.recordCancellation(ids, context?.mode === "tui" ? [`Stopped ${runCount}`, ...active.map((t) => formatStoppedRun(runtime, t))] : undefined);
 		}
-	}).finally(() => { runtime.discardCompletions(notifyParent); runtime.suppressCompletions = false; cancellations.delete(runtime); });
-	cancellations.set(runtime, done);
+	});
+	// The latest (possibly upgraded) cancellation owns teardown and reads the final mode.
+	const done: Promise<void> = (existing ? Promise.all([existing.done.catch(() => undefined), stopping]) : stopping).then(() => undefined).finally(() => {
+		if (entry.done !== done) return;
+		runtime.discardCompletions(entry.notifyParent); runtime.suppressCompletions = false; cancellations.delete(runtime);
+	});
+	entry.done = done;
+	cancellations.set(runtime, entry);
 	if (runtime.sessionActive && context?.mode === "tui") {
 		const notice = notifyParent
 			? [ids.length && `Stopping ${runCount} · ${idList}`, ...newlyDeferred.map((t) => `#${t.id} ${t.agentName} finished and is ${t.isolation === "worktree" ? "applying worktree changes" : "finalizing its result"}.`), deferredCount && `${plural(deferredCount, "completed subagent result")} ready for your next message.`].filter(Boolean).join("\n")

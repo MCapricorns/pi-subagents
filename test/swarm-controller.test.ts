@@ -650,7 +650,8 @@ describe("swarm controller lifecycle and tool swapping", () => {
 		// Once builder settles cleanly, controller spawns the depth-capped helper.
 		await appendBoardPost(swarmDir, { from: "builder", text: "Edits ready, waiting on @edge-audit" });
 		h.launched[0]!.options.onSettled?.({ ...settledOk(h.launched[0]!), integrationStatus: "integrated", integrationApplied: true });
-		await new Promise((r) => setTimeout(r, 35));
+		// Settle -> board sync -> reconcile -> helper launch is async; poll instead of a fixed sleep so parallel test load cannot flake it.
+		for (let i = 0; i < 100 && !h.launched.some((l) => l.options.label === "@edge-audit"); i++) await new Promise((r) => setTimeout(r, 20));
 
 		const helperLaunch = h.launched.find((l) => l.options.label === "@edge-audit");
 		assert.ok(helperLaunch, "controller spawned the requested helper");

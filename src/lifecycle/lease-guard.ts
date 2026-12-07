@@ -10,7 +10,7 @@ import { isPathInside } from "../isolation/worktree.ts";
 import { SWARM_ALL_TOOL_NAMES } from "../swarm/board.ts";
 import type { SwarmCoordinatorGuardInfo } from "../swarm/controller.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
-import { isActiveThread, statusDisplayState } from "./thread-shared.ts";
+import { isLiveThread, statusDisplayState } from "./thread-shared.ts";
 
 const SWARM_COORDINATOR_ALLOWED_TOOLS: ReadonlySet<string> = new Set(SWARM_ALL_TOOL_NAMES);
 const WRITE_OWNER_RECHECK_MS = 2_000;
@@ -20,15 +20,15 @@ interface ExtractedTargets { files: Set<string>; dirs: Set<string>; }
 interface LiveThreadLease { inspectedFiles: Set<string>; writtenFiles: Set<string>; searchSignatures: Set<string>; }
 interface PendingDispatchTask { agent: string; task: string; cwd: string; readTargets: ExtractedTargets; writeTargets: ExtractedTargets; }
 interface LeaseGuardState { threadLeases: Map<number, LiveThreadLease>; pendingDispatches: Map<string, PendingDispatchTask[]>; mainActivity: Record<MainActionKind, Set<string>>; inFlightMainActions: Map<string, { kind: MainActionKind; key: string }>; }
-interface WriteScopeOwners { waitFor: Array<{ id: number; path: string }>; }
+/** A live worker whose write scope overlaps a candidate brief, with the first overlapping path. */
+export interface WriteOwner { id: number; path: string; }
 
 const guardStates = new WeakMap<SubagentRuntime, LeaseGuardState>();
 const emptyTargets = (): ExtractedTargets => ({ files: new Set(), dirs: new Set() });
 const splitTrim = (s: string, re: RegExp): string[] => s.split(re).map((p) => p.trim()).filter(Boolean);
 const splitSegments = (p: string): string[] => p.split(/[\\/]/u).filter(Boolean);
 const isSameOrInside = (parent: string, child: string): boolean => isPathInside(comparablePath(parent), comparablePath(child));
-const isLiveLeaseThread = (t: Pick<SubagentThread, "state" | "lifecycleOperation" | "retired">): boolean => !t.retired && isActiveThread(t);
-const isOwnerBusy = (t: Pick<SubagentThread, "state" | "lifecycleOperation" | "retired">): boolean => t.lifecycleOperation !== undefined || isLiveLeaseThread(t);
+const isOwnerBusy = (t: Pick<SubagentThread, "state" | "lifecycleOperation" | "retired">): boolean => t.lifecycleOperation !== undefined || isLiveThread(t);
 const runOwnerLabel = (t: Pick<SubagentThread, "id" | "agentName" | "state" | "lifecycleOperation" | "retired">): string => `Run #${t.id} (${t.agentName}, ${statusDisplayState(t)})`;
 const block = (reason: string): ToolCallEventResult => ({ block: true, reason });
 const isInsideSubagentsRoot = (runtime: Pick<SubagentRuntime, "configPath">, candidate: string): boolean => { try { return isSameOrInside(getSubagentsRoot(runtime.configPath), candidate); } catch { return false; } };
@@ -60,7 +60,10 @@ const BARE_FILE_RE = new RegExp(`(?<![A-Za-z0-9_.\\\\/-])[A-Za-z0-9_-]+\\.(?:${B
 const BARE_FILE_EXACT_RE = new RegExp(`^[A-Za-z0-9_-]+\\.(?:${BARE_FILE_EXTENSIONS})$`, "u");
 const BROAD_TOP_DIRS = new Set(["src", "test", "tests", "lib", "dist", "docs", "scripts", "packages"]);
 const HEADER_RULES = [[EXPLICIT_WRITE_HEADER_RE, "explicit-write"], [NEGATIVE_HEADER_RE, "negative"], [NON_WRITE_HEADER_RE, "non-write"]] as const;
-const MERGED_WORKER_HEADER_RE = /^One worker owns these (\d+) related parts because they write the same files \([^\n]+\)\. Complete every part as one coherent change\.\r?\n\r?\n(?=## Part 1\r?\n)/u;
+const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+// One sentence template drives both formatMergedWorkerTask and its parser, so they cannot drift apart.
+const mergedWorkerHeader = (count: string, paths: string): string => `One worker owns these ${count} related parts because they write the same files (${paths}). Complete every part as one coherent change.`;
+const MERGED_WORKER_HEADER_RE = new RegExp(`^${escapeRegExp(mergedWorkerHeader("\0", "\u0001")).replace("\0", "(\\d+)").replace("\u0001", "[^\\n]+")}\\r?\\n\\r?\\n(?=## Part 1\\r?\\n)`, "u");
 
 const cleanCandidateToken = (raw: string): string => raw.trim().replace(/^[`"'(\[{<]+/u, "").replace(/[`"'),.;:!?>\]}]+$/u, "").replace(/:\d+(?::\d+)?$/u, "");
 
@@ -146,12 +149,12 @@ function pruneBroadParentDirs(targets: ExtractedTargets): void {
 
 export function formatMergedWorkerTask(parts: readonly string[], overlapPaths: readonly string[]): string {
 	return [
-		`One worker owns these ${parts.length} related parts because they write the same files (${overlapPaths.join(", ")}). Complete every part as one coherent change.`,
+		mergedWorkerHeader(String(parts.length), overlapPaths.join(", ")),
 		...parts.map((part, i) => `## Part ${i + 1}\n${part}`),
 	].join("\n\n");
 }
 
-function splitMergedWorkerParts(task: string): string[] | undefined {
+export function splitMergedWorkerParts(task: string): string[] | undefined {
 	const header = MERGED_WORKER_HEADER_RE.exec(task), expectedCount = header ? Number(header[1]) : 0;
 	if (!header || !Number.isInteger(expectedCount) || expectedCount < 2) return undefined;
 	let cursor = header[0].length;
@@ -302,26 +305,26 @@ export function findBatchWriteOverlaps(tasks: ReadonlyArray<{ index: number; age
 	return overlaps;
 }
 
-export function findWriteScopeOwners(runtime: SubagentRuntime, agentName: string, task: string, cwd: string, beforeRunId?: number): WriteScopeOwners {
-	const owners: WriteScopeOwners = { waitFor: [] };
+export function findWriteScopeOwners(runtime: SubagentRuntime, agentName: string, task: string, cwd: string, beforeRunId?: number): WriteOwner[] {
+	const owners: WriteOwner[] = [];
 	if (agentName !== "worker") return owners;
 	const candidate = extractBriefTargets(task, cwd, "write");
 	if (candidate.files.size === 0 && candidate.dirs.size === 0) return owners;
 	const state = guardStates.get(runtime);
 	for (const thread of runtime.threads.values()) {
-		if ((beforeRunId !== undefined && thread.id >= beforeRunId) || thread.agentName !== "worker" || !isLiveLeaseThread(thread)) continue;
+		if ((beforeRunId !== undefined && thread.id >= beforeRunId) || thread.agentName !== "worker" || !isLiveThread(thread)) continue;
 		const ownerTargets = extractBriefTargets(thread.task, thread.cwd, "write");
 		for (const file of state?.threadLeases.get(thread.id)?.writtenFiles ?? []) ownerTargets.files.add(file);
 		const overlap = targetSetOverlaps(candidate, ownerTargets);
-		if (overlap) owners.waitFor.push({ id: thread.id, path: displayRelativePath(overlap, cwd) });
+		if (overlap) owners.push({ id: thread.id, path: displayRelativePath(overlap, cwd) });
 	}
 	return owners;
 }
 
-export const writeOwnersToWait = (runtime: SubagentRuntime, owners: WriteScopeOwners["waitFor"], ownWorktree: boolean): WriteScopeOwners["waitFor"] =>
+export const writeOwnersToWait = (runtime: SubagentRuntime, owners: readonly WriteOwner[], ownWorktree: boolean): WriteOwner[] =>
 	owners.filter(({ id }) => { const o = runtime.threads.get(id); return Boolean(o && isOwnerBusy(o) && !(ownWorktree && o.isolation === "worktree")); });
 
-export function findUnresolvedWriteOwner(runtime: SubagentRuntime, owners: ReadonlyArray<{ id: number; path: string }>): string | undefined {
+export function findUnresolvedWriteOwner(runtime: SubagentRuntime, owners: readonly WriteOwner[]): string | undefined {
 	for (const { id, path } of owners) {
 		const o = runtime.threads.get(id);
 		if (o?.lastResult?.integrationStatus === "retained") return `Run #${o.id} (worker) failed to integrate its worktree changes for ${path} (retained for recovery). Inspect it with subagent_status before another worker edits that path.`;
@@ -370,7 +373,7 @@ function findPendingOwner(state: LeaseGuardState, targetPath: string, workersOnl
 
 function findPathOwner(runtime: SubagentRuntime, state: LeaseGuardState, targetPath: string, workersOnly: boolean): string | undefined {
 	for (const t of runtime.threads.values()) {
-		if (!isLiveLeaseThread(t) || (workersOnly && t.agentName !== "worker")) continue;
+		if (!isLiveThread(t) || (workersOnly && t.agentName !== "worker")) continue;
 		const isWorker = t.agentName === "worker", live = state.threadLeases.get(t.id);
 		if ((isWorker ? live?.writtenFiles : live?.inspectedFiles)?.has(targetPath) || targetCoversPath(extractBriefTargets(t.task, t.cwd, isWorker ? "write" : "read"), targetPath)) return runOwnerLabel(t);
 	}
@@ -378,11 +381,11 @@ function findPathOwner(runtime: SubagentRuntime, state: LeaseGuardState, targetP
 }
 
 const patternMatchesTask = (task: string, pattern: string): boolean =>
-	pattern.length >= 6 && /^[A-Za-z0-9_.-]+$/u.test(pattern) && new RegExp(`(?<![A-Za-z0-9_.-])${pattern.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?![A-Za-z0-9_.-])`, "u").test(task);
+	pattern.length >= 6 && /^[A-Za-z0-9_.-]+$/u.test(pattern) && new RegExp(`(?<![A-Za-z0-9_.-])${escapeRegExp(pattern)}(?![A-Za-z0-9_.-])`, "u").test(task);
 
 function findThreadSearchOwner(runtime: SubagentRuntime, state: LeaseGuardState, resolvedPath: string, signature: string | undefined, pattern: string, explicitSubPath: boolean): string | undefined {
 	for (const t of runtime.threads.values()) {
-		if (!isLiveLeaseThread(t)) continue;
+		if (!isLiveThread(t)) continue;
 		if (signature && state.threadLeases.get(t.id)?.searchSignatures.has(signature)) return runOwnerLabel(t);
 		if (t.agentName !== "worker" && pattern && isSameOrInside(t.cwd, resolvedPath) && patternMatchesTask(t.task, pattern)) return runOwnerLabel(t);
 		if (explicitSubPath && targetCoversPath(extractBriefTargets(t.task, t.cwd, t.agentName === "worker" ? "write" : "read"), resolvedPath)) return runOwnerLabel(t);

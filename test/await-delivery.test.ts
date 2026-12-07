@@ -47,7 +47,7 @@ async function harness(unavailableTask?: string) {
 		});
 	let stops = 0;
 	const thread = (id: number, task: string, state: "running" | "completed", cwd = root): SubagentThread => ({
-		id, generation: 1, agentName: "researcher", task, cwd, executionCwd: cwd,
+		id, durableId: `fixture-${id}`, agentName: "researcher", task, cwd, executionCwd: cwd,
 		isolation: "shared", state, control: new RunControl(task),
 		generationCompletion: Promise.resolve(), lifecycleVersion: 0, elapsedMs: 0,
 		finalizeIsolation: async () => undefined,

@@ -122,7 +122,7 @@ export const isFailedResult = (result: SingleResult): boolean =>
 
 export function isModelLevelFailure(result: SingleResult): boolean {
 	if (!isFailedResult(result) || result.stopReason === "aborted" || result.dispatchFailed || result.integrationStatus === "retained") return false;
-	if (result.errorMessage?.includes("idle timeout")) return true;
+	if (result.idleTimedOut) return true;
 	const finalAssistant = lastAssistantMessage(result.messages);
 	if (finalAssistant) return finalAssistant.stopReason === "error";
 	return (result.failedTools?.length ?? 0) === 0 && result.activityObserved === true;
@@ -204,7 +204,8 @@ export async function runWorker(options: RunSingleOptions): Promise<SingleResult
 		const message = formatErrorMessage(error);
 		result = makeFailedResult(options, { task: options.task, stderr: message, sessionId: undefined, sessionDir: undefined, stopReason: "error", errorMessage: message, dispatchFailed: true });
 	} finally { sessionLock.release(); }
-	result = applyControlledStop(baseOptions, result) ?? result;
+	// A stop that lands after the child already settled with a usable answer keeps that answer.
+	if (isFailedResult(result) || result.dispatchFailed) result = applyControlledStop(baseOptions, result) ?? result;
 	if (Boolean(options.sessionDir) || sessionExists(sessionDir, sessionId) || (!result.dispatchFailed && result.stopReason !== "aborted")) {
 		result.sessionId ??= sessionId; result.sessionDir ??= sessionDir;
 	} else dropSession(result);

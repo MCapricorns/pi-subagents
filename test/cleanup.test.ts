@@ -165,7 +165,7 @@ describe("storage cleanup", () => {
 describe("automatic cleanup", () => {
 	function thread(id: number, state: SubagentThread["state"], sessionDir: string): SubagentThread {
 		return {
-			id, generation: 1, agentName: "researcher", task: "research",
+			id, durableId: `fixture-${id}`, agentName: "researcher", task: "research",
 			cwd: process.cwd(), executionCwd: process.cwd(), isolation: "shared",
 			state, control: new RunControl("research"),
 			generationCompletion: Promise.resolve(), lifecycleVersion: 0, elapsedMs: 0,
@@ -471,14 +471,14 @@ describe("automatic cleanup", () => {
 			} as unknown as ExtensionAPI;
 			const runtime = createRuntime(pi, configPath);
 			runtime.threads.set(1, {
-				id: 1, durableId: "flat-running-1", generation: 1, agentName: "researcher", task: "running flat",
+				id: 1, durableId: "flat-running-1", agentName: "researcher", task: "running flat",
 				cwd, executionCwd: cwd, isolation: "shared", state: "running",
 				control: new RunControl("running flat"), generationCompletion: Promise.resolve(),
 				lifecycleVersion: 0, elapsedMs: 1, sessionDir: sessionsDir, sessionId: "flat-running",
 				finalizeIsolation: async () => undefined,
 			});
 			runtime.threads.set(2, {
-				id: 2, durableId: "flat-done-2", generation: 1, agentName: "researcher", task: "done flat",
+				id: 2, durableId: "flat-done-2", agentName: "researcher", task: "done flat",
 				cwd, executionCwd: cwd, isolation: "shared", state: "completed",
 				control: new RunControl("done flat"), generationCompletion: Promise.resolve(),
 				lifecycleVersion: 0, elapsedMs: 1, sessionDir: sessionsDir, sessionId: "flat-settled",

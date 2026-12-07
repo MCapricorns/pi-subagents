@@ -3,7 +3,6 @@
 import { existsSync } from "node:fs";
 import { copyFile, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -15,7 +14,7 @@ import { emptyUsage } from "../execution/run-control.ts";
 import { ensureSafeSubagentsRoot, findSessionFile, getProjectRoot, getResultError, getResultOutput, isFailedResult, sessionExists } from "../execution/spawn.ts";
 import { createOwnedTempDir, isMissingPathError, SESSION_DIR_PREFIX } from "../isolation/temp-hygiene.ts";
 import { formatExpandedBrief } from "../presentation/format.ts";
-import { formatDuration, formatTaskSummary, monitor } from "../presentation/monitor.ts";
+import { cleanDisplayText, formatDuration, formatTaskSummary, monitor } from "../presentation/monitor.ts";
 import { awaitRunResultsAndFinalize, FollowUpWaitSchema } from "./await-results.ts";
 import type { DispatchCore } from "./dispatch-core.ts";
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
@@ -25,7 +24,7 @@ const toolReply = <T>(text: string, details: T, isError = false) => ({ content: 
 const renderTitle = (theme: Theme, label: string, accent: string) => theme.fg("toolTitle", theme.bold(label)) + theme.fg("accent", accent);
 function renderResultText(result: { content?: unknown }, expanded: boolean, label: string, theme: Theme): Text {
 	const parts = (result.content ?? []) as Array<{ type: string; text?: string }>;
-	if (expanded) return new Text(stripVTControlCharacters(parts.map((p) => (p.type === "text" && typeof p.text === "string" ? p.text : "")).join("\n")), 0, 0);
+	if (expanded) return new Text(cleanDisplayText(parts.map((p) => (p.type === "text" && typeof p.text === "string" ? p.text : "")).join("\n")), 0, 0);
 	const first = parts.map((p) => (typeof p.text === "string" ? p.text : "")).join(" ").trim().split("\n").find((l) => l.trim()) ?? "(no output)";
 	return new Text(`${theme.fg("toolTitle", theme.bold(label))}${theme.fg("dim", formatTaskSummary(first, 60, false))}`, 0, 0);
 }

@@ -21,6 +21,10 @@ function clipText(value: string, maxChars: number): string {
 	return chars.length <= maxChars ? chars.join("") : `${chars.slice(0, maxChars - 1).join("")}…`;
 }
 
+/** Who a member's `[done]` handoff goes to: its requesting member, else (workers) the verifier, else the coordinator. */
+export const handoffTarget = (m: { role: string; requestedBy?: string }, verifierName?: string): string =>
+	m.requestedBy ? `@${m.requestedBy}` : m.role === "worker" && verifierName ? `@${verifierName}` : "@coordinator";
+
 /** Stable coordinator contract (< 2,200 chars; prefix-cache friendly) plus live status header. */
 export function buildSwarmCoordinatorSection(
 	snapshot: SwarmPromptSnapshot,
@@ -68,9 +72,8 @@ export function installSwarmSections(
 
 /** `<swarm_worker>` contract appended to every Swarm member child. */
 export function buildSwarmWorkerPrompt(input: SwarmWorkerPromptInput): string {
-	const verifierTarget = input.verifierName ? `@${input.verifierName}` : "@verifier";
 	const parentTarget = input.requestedBy ? `@${input.requestedBy}` : "@coordinator";
-	const workerTarget = input.requestedBy ? parentTarget : verifierTarget;
+	const workerTarget = handoffTarget({ role: "worker", requestedBy: input.requestedBy }, input.verifierName);
 	const roleNote = input.role === "verifier"
 		? "You are the swarm's verifier: strictly read-only (no edits or shell execution). Read sibling posts on the board and inspect real files/diffs; actively hunt for defects, unverified claims, missing checks, and edge cases. Critique with concrete evidence (paths, `#seq`, diff/check proof) and tag `@<author>` with exact fixes required; tag `@coordinator [done]` only when every claim holds."
 		: input.role === "researcher"
@@ -80,7 +83,7 @@ export function buildSwarmWorkerPrompt(input: SwarmWorkerPromptInput): string {
 		"<swarm_worker>",
 		`Identity: @${input.memberName} (${input.role}) in swarm "${clipText(input.title || "Swarm", 80)}".`,
 		`Channels: ${input.channels.map((ch) => `#${ch}`).join(", ")} (default post channel: #${input.primaryChannel}).`,
-		...(input.role === "worker" && !input.requestedBy ? [`Verifier: ${verifierTarget} (tag this verifier when your edits and checks are ready).`] : []),
+		...(input.role === "worker" && !input.requestedBy && input.verifierName ? [`Verifier: @${input.verifierName} (tag this verifier when your edits and checks are ready).`] : []),
 		...(input.requestedBy ? [`Parent member: @${input.requestedBy} (helper — report results back to @${input.requestedBy}).`] : []),
 		"Board tools: call `swarm_post` and `swarm_board` directly or through your script tool, whichever your tool list provides.",
 		...(input.allowHelpers ? ["Helper delegation: if a subtask genuinely benefits from a parallel researcher or disjoint worker, call `swarm_spawn` (helpers cannot spawn further helpers and post back to you on the board)."] : []),
