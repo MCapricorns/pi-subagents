@@ -6,12 +6,13 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { promisify } from "node:util";
-import { runCommand, type CommandRunner } from "../src/isolation/git-command.ts";
 import {
 	createWorktreeIsolation,
 	isPathInside,
+	runCommand,
+	type CommandRunner,
 	type WorktreeIsolation,
-} from "../src/isolation/worktree.ts";
+} from "../src/storage/git.ts";
 
 const execFileAsync = promisify(execFile);
 

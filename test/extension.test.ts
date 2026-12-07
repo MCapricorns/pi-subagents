@@ -4,10 +4,12 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { it } from "node:test";
-import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { KeybindingsManager, TUI_KEYBINDINGS, type EditorTheme, type TUI } from "@earendil-works/pi-tui";
 import registerExtension from "../index.ts";
-import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
-import { monitor } from "../src/presentation/monitor.ts";
+import { monitor } from "../src/core/monitor.ts";
+import { getProjectRoot, getSubagentsRoot } from "../src/storage/fs.ts";
+import { formatSubagentWidgetLines } from "../src/ui/widget.ts";
 
 type CommandHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 
@@ -111,4 +113,94 @@ it("deletes storage only for /subagents-cleanup without an unknown argument", as
 	const expanded = renderer(msg, { expanded: true }, plainTheme).render(120).join("\n");
 	assert.match(expanded, /full saved file content/u);
 	assert.doesNotMatch(expanded, /Ctrl\+O for full output/u);
+});
+
+it("ends active Swarm, clears widget, handles idle Esc, and restarts cleanly after Esc", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "pi-subagents-ext-esc-"));
+	const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, depth: process.env.PI_SUBAGENT_DEPTH };
+	process.env.PI_CODING_AGENT_DIR = root;
+	delete process.env.PI_SUBAGENT_DEPTH;
+	const handlers = new Map<string, Array<(event: any, ctx: any) => Promise<any>>>();
+	const commands = new Map<string, CommandHandler>();
+	const sent: Array<{ message: any; options: any }> = [];
+	const notices: Array<{ message: string; level: string }> = [];
+	const plainTheme = { fg: (_c: string, v: string) => v, bold: (v: string) => v } as unknown as Theme;
+	type EditorFactory = NonNullable<Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0]>;
+	let editorFactory: EditorFactory | undefined;
+	let widgetComp: { render(w: number): readonly string[]; dispose(): void } | undefined;
+	let idle = true;
+	const ctx = {
+		cwd: root, mode: "tui", hasUI: true, isIdle: () => idle,
+		scopedModels: [], modelRegistry: { getAvailable: () => [] },
+		ui: {
+			notify: (message: string, level: string) => notices.push({ message, level }),
+			setWidget: (_id: string, factory?: (tui: TUI, theme: Theme) => any) => {
+				widgetComp?.dispose();
+				widgetComp = factory ? factory({ requestRender() {} } as unknown as TUI, plainTheme) : undefined;
+			},
+			getEditorComponent: () => editorFactory,
+			setEditorComponent: (next?: EditorFactory) => { editorFactory = next; },
+		},
+	} as unknown as ExtensionCommandContext;
+	const pi = {
+		on: (event: string, handler: (event: any, ctx: any) => Promise<any>) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
+		registerCommand: (name: string, cmd: { handler: CommandHandler }) => commands.set(name, cmd.handler),
+		registerShortcut: () => undefined,
+		registerMessageRenderer: () => undefined,
+		registerEntryRenderer: () => undefined,
+		registerTool: () => undefined,
+		getActiveTools: () => ["read", "edit", "subagent", "swarm", "swarm_post", "swarm_board"],
+		getAllTools: () => [],
+		sendMessage: (message: unknown, options: unknown) => sent.push({ message, options }),
+		sendUserMessage: () => undefined,
+	} as unknown as ExtensionAPI;
+	t.after(async () => {
+		for (const h of handlers.get("session_shutdown") ?? []) await h({}, ctx);
+		widgetComp?.dispose();
+		monitor.clear();
+		for (const [k, v] of [["PI_CODING_AGENT_DIR", previous.agentDir], ["PI_SUBAGENT_DEPTH", previous.depth]] as const) {
+			if (v === undefined) delete process.env[k]; else process.env[k] = v;
+		}
+		await rm(getSubagentsRoot(join(root, "pi-subagents.json")), { recursive: true, force: true });
+		await rm(root, { recursive: true, force: true });
+	});
+	registerExtension(pi);
+	for (const h of handlers.get("session_start") ?? []) await h({}, ctx);
+	const swarmCmd = commands.get("swarm")!;
+
+	// 1. Streaming Esc (`agent_settled({ aborted: true })`) ends Swarm, clears stale/failed monitor rows, and emits one swarm-cancelled.
+	await swarmCmd("Auth overhaul", ctx);
+	const staleId = monitor.addRun("worker", "Previous failed task");
+	monitor.setStatus(staleId, "failed");
+	assert.ok(widgetComp && widgetComp.render(100).length > 0, "widget shows active Swarm + failed run");
+	for (const h of handlers.get("agent_settled") ?? []) await h({ aborted: true }, ctx);
+	assert.deepEqual(monitor.getRuns(), [], "stale failed rows pruned on Esc");
+	assert.deepEqual(widgetComp!.render(100), [], "widget disappears cleanly after streaming Esc");
+	assert.deepEqual(formatSubagentWidgetLines(monitor.getRuns(), plainTheme, 100), []);
+	await swarmCmd("status", ctx);
+	assert.match(notices.at(-1)!.message, /not active/u);
+	assert.equal(sent.filter((s) => s.message.customType === "swarm-cancelled").length, 1);
+	assert.equal(sent.find((s) => s.message.customType === "swarm-cancelled")?.options.triggerTurn, false);
+	assert.equal(sent.filter((s) => s.message.customType === "swarm-wake" || s.message.customType === "swarm-stall").length, 0);
+	// Repeated Esc is idempotent with no duplicate receipt.
+	for (const h of handlers.get("agent_settled") ?? []) await h({ aborted: true }, ctx);
+	assert.equal(sent.filter((s) => s.message.customType === "swarm-cancelled").length, 1);
+
+	// 2. Restart cleanly after Esc, then interrupt via idle Esc editor hook (no origEscape / /tree).
+	await swarmCmd("Second swarm after Esc", ctx);
+	assert.ok(widgetComp!.render(100).some((l) => /Second swarm after Esc/u.test(l)));
+	assert.ok(editorFactory, "session_start installs idle-Esc editor hook");
+	const editorTheme = { borderColor: (s: string) => s, selectList: { selectedPrefix: (s: string) => s, selectedText: (s: string) => s, description: (s: string) => s, scrollInfo: (s: string) => s, noMatch: (s: string) => s } } as unknown as EditorTheme;
+	const appKeys = new KeybindingsManager({ ...TUI_KEYBINDINGS, "app.interrupt": { defaultKeys: "escape", description: "Cancel" } }) as unknown as Parameters<EditorFactory>[2];
+	const editor = editorFactory({ requestRender() {} } as unknown as TUI, editorTheme, appKeys) as CustomEditor;
+	let origEsc = 0;
+	editor.onEscape = () => { origEsc++; };
+	idle = true;
+	editor.handleInput("\x1b");
+	await new Promise((r) => setTimeout(r, 25));
+	assert.equal(origEsc, 0, "idle Esc consumes key instead of invoking /tree");
+	assert.deepEqual(widgetComp!.render(100), [], "widget clears immediately on idle Esc");
+	assert.equal(sent.filter((s) => s.message.customType === "swarm-cancelled").length, 2);
+	await swarmCmd("status", ctx);
+	assert.match(notices.at(-1)!.message, /not active/u);
 });

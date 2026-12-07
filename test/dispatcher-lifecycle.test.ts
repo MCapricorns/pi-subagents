@@ -6,16 +6,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { loadBuiltinAgents } from "../src/delegation/agents.ts";
-import { formatPhaseLeaseReceipt } from "../src/delegation/prompt.ts";
-import { DEFAULT_CONFIG } from "../src/configuration/config.ts";
-import { createDispatchCore } from "../src/lifecycle/dispatch-core.ts";
-import { createRuntime } from "../src/lifecycle/runtime.ts";
-import { emptyUsage, RunControl } from "../src/execution/run-control.ts";
-import { getResultOutput, getSubagentsRoot } from "../src/execution/spawn.ts";
-import { noteAutomaticCleanupRun } from "../src/isolation/cleanup.ts";
-import { getRecoveryManifestPath } from "../src/isolation/recovery.ts";
-import { monitor, statusLabel } from "../src/presentation/monitor.ts";
+import { getSubagentsRoot } from "../src/storage/fs.ts";
+import { getRecoveryManifestPath, noteAutomaticCleanupRun } from "../src/storage/cleanup.ts";
+import { DEFAULT_CONFIG } from "../src/core/config.ts";
+import { emptyUsage, getResultOutput, monitor, statusLabel } from "../src/core/monitor.ts";
+import { formatPhaseLeaseReceipt, loadBuiltinAgents } from "../src/agents/roles.ts";
+import { RunControl } from "../src/agents/runner.ts";
+import { createRuntime } from "../src/agents/runtime.ts";
+import { createDispatchCore } from "../src/agents/dispatcher.ts";
 
 describe("dispatcher completion delivery", () => {
 	it("waits for settlement cleanup before shutdown completes", { timeout: 15_000 }, async (t) => {

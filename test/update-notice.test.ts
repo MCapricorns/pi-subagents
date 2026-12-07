@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_CONFIG } from "../src/configuration/config.ts";
-import { getSubagentsRoot } from "../src/execution/spawn.ts";
-import { announceVersionOnce } from "../src/presentation/update-notice.ts";
+import { DEFAULT_CONFIG } from "../src/core/config.ts";
+import { getSubagentsRoot } from "../src/storage/fs.ts";
+import { announceVersionOnce } from "../src/ui/widget.ts";
 
 it("announces a new version once and stays silent afterwards", async () => {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-update-notice-"));

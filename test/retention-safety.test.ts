@@ -5,15 +5,16 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
-import { runAutomaticCleanup, runStorageCleanup } from "../src/isolation/cleanup.ts";
+import { getProjectRoot, getSubagentsRoot } from "../src/storage/fs.ts";
 import {
 	getRecoveryManifestPath,
 	persistRecoveryRecords,
 	readRecoveryRecords,
 	RECOVERY_RECORD_MAX_AGE_MS,
-} from "../src/isolation/recovery.ts";
-import { runStartupCleanup } from "../src/isolation/startup.ts";
+	runAutomaticCleanup,
+	runStartupCleanup,
+	runStorageCleanup,
+} from "../src/storage/cleanup.ts";
 
 async function fixture(run: (configPath: string, cwd: string) => Promise<void>): Promise<void> {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-retention-safety-"));

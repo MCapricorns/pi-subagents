@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { getResultOutput, isFailedResult, runWorker } from "../src/execution/spawn.ts";
-import { RunControl, type SteeringReceipt } from "../src/execution/run-control.ts";
-import { loadBuiltinAgents, resolveAgentTools } from "../src/delegation/agents.ts";
+import { getResultOutput, isFailedResult } from "../src/core/monitor.ts";
+import { loadBuiltinAgents, resolveAgentTools } from "../src/agents/roles.ts";
+import { RunControl, runWorker, type SteeringReceipt } from "../src/agents/runner.ts";
 
 // Exercise the actual installed Pi CLI with a local provider that never makes
 // network requests. The temporary agent directory contains no user credentials.
@@ -148,8 +148,8 @@ export default async (pi) => {
 
 
 describe("native child tool inheritance", () => {
-	for (const [role, registration] of [["worker", "during-turn"], ["researcher", "during-turn"], ["researcher", "startup"]] as const) {
-		it(`inherits ${role} tools across asynchronous ${registration} registration`, { timeout: 30_000 }, async () => {
+	for (const [role, registration] of [["worker", "during-turn"], ["worker", "sync-startup"], ["researcher", "during-turn"], ["researcher", "startup"]] as const) {
+		it(`inherits ${role} tools across ${registration} registration`, { timeout: 30_000 }, async () => {
 			const root = await mkdtemp(join(tmpdir(), "pi-subagents-native-tools-"));
 			const agentDir = join(root, "agent");
 			const previousScript = process.argv[1];
@@ -170,6 +170,7 @@ export default function (pi) {
  const researcher = ${role === "researcher"};
  const indirect = ${JSON.stringify(indirect)};
  const startup = ${registration === "startup"};
+ const syncStartup = ${registration === "sync-startup"};
  const register = (info) => pi.registerTool({ ...info, label: info.name, description: "fixture lookup " + info.name,
   parameters: Type.Object({}), async execute() { return { content: [{ type: "text", text: "executed " + info.name }], details: undefined }; } });
  register({ name: "mcp__visible__search", exposure: "direct", annotations: { readOnlyHint: true } });
@@ -177,7 +178,9 @@ export default function (pi) {
  register({ name: "inactive_direct", exposure: "direct" });
  register({ name: "mcp__inactive__direct", exposure: "direct" });
  register({ name: "subagent", exposure: "codemode" });
- if (startup) {
+ if (syncStartup) {
+  for (const info of indirect) register(info);
+ } else if (startup) {
   let timer;
   pi.on("session_start", () => { timer = setTimeout(() => { for (const info of indirect) register(info); }, 150); });
   pi.on("session_shutdown", () => clearTimeout(timer));
@@ -208,7 +211,15 @@ export default function (pi) {
      else assert.ok(!declared.has("git_read"), "Worker must not receive researcher-only git_read");
      if (researcher) assert.ok(!declared.has("fixture_changed"), "Child tool metadata must still prove read-only access");
      let content;
-     if (current === 1 && startup) {
+     if (current === 1 && syncStartup) {
+      assert.ok(declared.has("codemode"));
+      for (const info of indirect) assert.ok(!declared.has(info.name), "Startup-registered indirect tool must stay indirect, not leak top-level declaration: " + info.name);
+      content = [{ type: "toolCall", id: "discover-sync", name: "codemode", arguments: { code:
+       'const names = ALL_TOOLS.map(t => t.name); if (names.includes("subagent") || names.includes("inactive_direct") || names.includes("mcp__inactive__direct")) throw new Error("Child tool boundary widened"); ' +
+       'for (const name of ["mcp__late__search", "fixture_deferred", "fixture_writer", "mcp__visible__search"]) { if (!names.includes(name) || !(await describeTool(name))) throw new Error("Missing inherited tool: " + name); } ' +
+       'text(await tools.mcp__late__search({})); text(await tools.fixture_deferred({})); text(await tools.fixture_writer({})); text(await tools.mcp__visible__search({}));'
+      } }];
+     } else if (current === 1 && startup) {
       assert.ok(!declared.has("codemode") && !declared.has("fixture_writer"));
       assert.ok(declared.has("mcp__late__search") && declared.has("fixture_deferred"), "Researcher must await and activate late registration before its first request");
       content = ["mcp__late__search", "fixture_deferred", "mcp__visible__search"].map((name, i) => ({ type: "toolCall", id: "lookup-" + i, name, arguments: {} }));
@@ -223,7 +234,7 @@ export default function (pi) {
       assert.ok(!declared.has("codemode") && !declared.has("fixture_writer"));
       assert.ok(declared.has("mcp__late__search") && declared.has("fixture_deferred"), "Late approved indirect tools must be declared for researcher");
       content = ["mcp__late__search", "fixture_deferred", "mcp__visible__search"].map((name, i) => ({ type: "toolCall", id: "lookup-" + i, name, arguments: {} }));
-     } else if (current === 2 && !researcher) {
+     } else if (current === 2 && !researcher && !syncStartup) {
       assert.ok(declared.has("codemode"));
       for (const info of indirect) assert.ok(!declared.has(info.name), "Indirect exposure must remain indirect");
       content = [{ type: "toolCall", id: "discover-fixture", name: "codemode", arguments: { code:
@@ -232,7 +243,7 @@ export default function (pi) {
        'text(await tools.mcp__late__search({})); text(await tools.fixture_deferred({})); text(await tools.fixture_writer({})); text(await tools.mcp__visible__search({}));'
       } }];
      } else {
-      assert.equal(current, startup ? 2 : 3, "No unexpected retry or extra turn");
+      assert.equal(current, (startup || syncStartup) ? 2 : 3, "No unexpected retry or extra turn");
       const results = context.messages.filter(m => m.role === "toolResult");
       assert.ok(results.every(m => !m.isError), JSON.stringify(results));
       const text = JSON.stringify(results);

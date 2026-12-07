@@ -67,9 +67,9 @@ Main keeps design decisions, direct answers, reading one or two files, and small
 | Role | Can do | Returns |
 | --- | --- | --- |
 | `researcher` | Read-only tools and read-only Git inspection | Answer, evidence, gaps |
-| `worker` | The main model's active tools (direct, `codemode` on/only, and any shell) | Status, changes, checks, notes |
+| `worker` | The main model's active tools — adapts automatically to normal mode, `codemode: "on"`, and `codemode: "only"` | Status, changes, checks, notes |
 
-Subagents never delegate, commit, push, or release.
+Subagents never delegate, commit, push, or release. In both normal mode and `codemode: "only"` mode, `subagent*` and `swarm*` stay directly callable at top level while workspace tools follow Pi's active mode.
 
 ## Tools
 
@@ -89,11 +89,11 @@ Subagents never delegate, commit, push, or release.
 Use it when one or two runs are not enough: three or more parallel streams, or work that needs authors and an independent nitpicking reviewer discussing findings on a shared board.
 
 - **Start:** by itself, as soon as a `subagent` call would leave three or more runs live; those tasks become named members and plan threads (`T1`, `T2`, ...), and the swarm's goal is your latest request. `/swarm <goal>` starts it by hand, and main can call `swarm({ action: "start", title, goal })` to set up the board first. Until a title is set explicitly, it follows the goal (or the first thread titles). A `subagent` call with `swarm: false` keeps plain runs.
-- **Coordinator discipline:** while Swarm is active, the main model stays a coordinator (non-Swarm workspace, shell, `codemode`, and MCP tools are blocked dynamically) so authors and verifiers do the legwork inside the Swarm.
-- **Shared board & multi-agent critique:** named `worker`, `researcher`, and `verifier` members post results and critique each other via `swarm_post` and `swarm_board` with `@mention` wakeups (including CJK-adjacent mentions) and channels. If a member finishes cleanly with output but forgot `swarm_post`, its result is auto-published to the board so peers and `@verifier` can read and review it. Worktree workers hold outbound wakeups until Git integration succeeds so reviewers never inspect unapplied edits.
+- **Full tool freedom with write-lease safety:** all workspace, shell, `codemode`, MCP, `subagent*`, and `swarm*` tools stay available in normal and Swarm mode without mutating active tool sets. Only colliding edits to files leased by an active worker are blocked (both direct edits and nested `codemode` `tools.edit`/`tools.write` calls).
+- **Shared board & reliable wakeups:** named `worker`, `researcher`, and `verifier` members post results and critique each other via `swarm_post` and `swarm_board` (top-level `model-only` tools so `codemode: "only"` never hides them) with `@mention` wakeups (including CJK-adjacent mentions) and channels. Coordinator `swarm-wake` delivery handles out-of-order worktree completions, holds safely across `/compact`, retries once if cleared before delivery, wakes immediately on worktree `[blocked]` posts, and backs `fs.watch` with a lightweight poll while members work. If a member finishes cleanly with output but forgot `swarm_post`, its result is auto-published to the board. Worktree workers hold peer/verifier wakeups until Git integration succeeds so reviewers never inspect unapplied edits.
 - **Bounded helper delegation:** top-level Swarm workers can spawn depth-capped `researcher` or `worker` helpers into the same Swarm via `swarm_spawn` (helpers cannot spawn further helpers).
-- **Strongest mandatory verifier:** the verifier is read-only and defaults to **Worker's model at its strongest thinking level**. A standing `@verifier` joins automatically when authors are added, the last verifier cannot be retired while other members remain, and `swarm({ action: "end" })` guards against ending with unverified worker changes (unless `force: true`).
-- **Clean exit:** call `swarm({ action: "end", summary })` (or `/swarm end`) — or post `[done]` and finish the turn — to stop members, clear the widget, auto-close the open panel, and restore normal tools.
+- **Strongest mandatory verifier:** the verifier is strictly read-only (`read`, `grep`, `find`, `ls`, `git_read`) and defaults to **Worker's model at its strongest thinking level**. A standing `@verifier` joins automatically when authors are added, the last verifier cannot be retired while other members remain, and `swarm({ action: "end" })` guards against ending with unverified worker changes (unless `force: true`).
+- **Clean exit:** call `swarm({ action: "end", summary })` (or `/swarm end`), post `[done]` and finish the turn, or press **Escape** (streaming or idle) to stop members, dismiss the widget, auto-close the open panel, and clean up ephemeral state.
 
 | Tool | What it does |
 | --- | --- |
@@ -112,7 +112,7 @@ Use it when one or two runs are not enough: three or more parallel streams, or w
 
 - Workers edit a temporary Git worktree by default; researchers stay read-only in your folder. Force a mode with `isolation: "worktree" | "shared"`.
 - Worktree changes apply one at a time per repository. If applying fails, the patch and worktree are kept and shown at startup.
-- **Escape** stops unfinished runs and keeps finished results for your next message. `/subagents-stop [id|all]` does the same from the background. `/tree` stops runs and drops their results; quitting stops unfinished runs and keeps nothing from them.
+- **Escape** immediately ends an active Swarm or stops unfinished background runs — both while streaming and when the parent turn is idle — clears the widget, and keeps finished results for your next message (autocomplete, `!` bash input, and double-Esc `/tree` when idle with nothing active stay untouched). `/subagents-stop [id|all]` stops plain runs from the command bar. `/tree` stops runs and drops their results; quitting stops unfinished runs and keeps nothing from them.
 - A run with no activity for 30 minutes is stopped.
 - Subagents never approve confirmation dialogs on their own.
 

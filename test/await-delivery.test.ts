@@ -5,14 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
-import { registerSubagentTool } from "../src/delegation/dispatch.ts";
-import { emptyUsage, RunControl, type RunResult } from "../src/execution/run-control.ts";
-import { getSubagentsRoot } from "../src/execution/spawn.ts";
-import type { DispatchCore } from "../src/lifecycle/dispatch-core.ts";
-import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
-import { registerLookupTools } from "../src/lifecycle/tools.ts";
-import { failedStartResult } from "../src/presentation/format.ts";
-import { monitor } from "../src/presentation/monitor.ts";
+import { getSubagentsRoot } from "../src/storage/fs.ts";
+import { emptyUsage, failedStartResult, monitor, type RunResult } from "../src/core/monitor.ts";
+import { RunControl } from "../src/agents/runner.ts";
+import { createRuntime, type SubagentThread } from "../src/agents/runtime.ts";
+import type { DispatchCore } from "../src/agents/dispatcher.ts";
+import { registerLookupTools, registerSubagentTool } from "../src/agents/tools.ts";
 
 function deferred() {
 	let resolve!: () => void;

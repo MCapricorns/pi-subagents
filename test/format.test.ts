@@ -3,10 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { formatCompletionBlock, RESULT_LINE_CHARS } from "../src/presentation/format.ts";
-import { emptyUsage } from "../src/execution/run-control.ts";
-import type { SingleResult } from "../src/execution/spawn.ts";
-import { formatTaskSummary, resolveRunLabels, runLabel } from "../src/presentation/monitor.ts";
+import { emptyUsage, formatCompletionBlock, formatTaskSummary, resolveRunLabels, RESULT_LINE_CHARS, runLabel, type SingleResult } from "../src/core/monitor.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
 
 function answer(text: string): SingleResult {

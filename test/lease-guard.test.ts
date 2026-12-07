@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { registerSubagentTool } from "../src/delegation/dispatch.ts";
-import { emptyUsage, RunControl } from "../src/execution/run-control.ts";
-import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
-import { type DispatchCore } from "../src/lifecycle/dispatch-core.ts";
+import { getProjectRoot, getSubagentsRoot } from "../src/storage/fs.ts";
+import { emptyUsage, monitor } from "../src/core/monitor.ts";
+import type { ThreadState } from "../src/agents/roles.ts";
+import { RunControl } from "../src/agents/runner.ts";
 import {
 	clearThreadLease,
+	detectCodemodeState,
 	evaluateMainToolCall,
 	extractBriefTargets,
 	findUnresolvedWriteOwner,
@@ -21,10 +22,10 @@ import {
 	splitMergedWorkerParts,
 	waitForWriteOwners,
 	writeOwnersToWait,
-} from "../src/lifecycle/lease-guard.ts";
-import { createRuntime, type SubagentThread, type ThreadState } from "../src/lifecycle/runtime.ts";
-import { registerLookupTools } from "../src/lifecycle/tools.ts";
-import { monitor } from "../src/presentation/monitor.ts";
+} from "../src/agents/guard.ts";
+import { createRuntime, type SubagentThread } from "../src/agents/runtime.ts";
+import { type DispatchCore } from "../src/agents/dispatcher.ts";
+import { registerLookupTools, registerSubagentTool } from "../src/agents/tools.ts";
 
 function makeThread(id: number, agentName: "researcher" | "worker", task: string, cwd: string, state: ThreadState = "running"): SubagentThread {
 	return {
@@ -322,7 +323,7 @@ describe("extractBriefTargets", () => {
 });
 
 describe("runtime lease guard", () => {
-	it("blocks main edits and reads on active or settling worker write targets, including worktree-remapped live writes", async () => {
+	it("blocks main edits and writes on active or settling worker write targets while allowing reads and disjoint edits", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-lease-worker-"));
 		const h = makeHarness(root);
 		try {
@@ -333,24 +334,21 @@ describe("runtime lease guard", () => {
 
 			// Worker actually edits an additional file in its worktree.
 			recordChildToolStart(h.runtime, 1, "edit", { path: join(worktreePath, "src", "helper.ts") });
-			// Worker merely reads a shared config file — must NOT block main from reading that shared file.
+			// Worker merely reads a shared config file — must NOT block main edits or reads.
 			recordChildToolStart(h.runtime, 1, "read", { path: join(worktreePath, "src", "config.ts") });
 
 			const editClaimed = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t1", toolName: "edit", input: { path: "src/cache.ts", oldText: "a", newText: "b" } }, root);
 			assert.equal(editClaimed?.block, true);
 			assert.match(editClaimed?.reason ?? "", /Run #1 \(worker, running\) already owns edits to src\/cache\.ts\. Leave leased work to its owner; wait for its automatic result or steer it with subagent_message\./u);
 
-			const writeObserved = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t2", toolName: "write", input: { path: "src/helper.ts", content: "x" } }, root);
-			assert.equal(writeObserved?.block, true);
+			// Nested edit/write arriving from codemode (parentToolCallId set) is blocked identically.
+			const nestedWrite = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t2", parentToolCallId: "codemode-1", toolName: "write", input: { path: "src/helper.ts", content: "x" } }, root);
+			assert.equal(nestedWrite?.block, true);
 
-			const readOwned = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t3", toolName: "read", input: { path: "src/helper.ts" } }, root);
-			assert.equal(readOwned?.block, true);
-
-			const readSharedConfig = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t4", toolName: "read", input: { path: "src/config.ts" } }, root);
-			assert.equal(readSharedConfig, undefined);
-
-			const editDisjoint = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t5", toolName: "edit", input: { path: "src/unrelated.ts", oldText: "a", newText: "b" } }, root);
-			assert.equal(editDisjoint, undefined);
+			// Side-effect-free reads are always allowed, even on a worker's leased file.
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t3", toolName: "read", input: { path: "src/helper.ts" } }, root), undefined);
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t4", toolName: "read", input: { path: "src/config.ts" } }, root), undefined);
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t5", toolName: "edit", input: { path: "src/unrelated.ts", oldText: "a", newText: "b" } }, root), undefined);
 
 			// Settling still blocks concurrent writes until integration finishes.
 			worker.state = "completed";
@@ -362,105 +360,98 @@ describe("runtime lease guard", () => {
 			// Once settled and cleared, main can review and edit normally.
 			worker.lifecycleOperation = undefined;
 			clearThreadLease(h.runtime, 1);
-			const editAfter = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t7", toolName: "edit", input: { path: "src/cache.ts", oldText: "a", newText: "b" } }, root);
-			assert.equal(editAfter, undefined);
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t7", toolName: "edit", input: { path: "src/cache.ts", oldText: "a", newText: "b" } }, root), undefined);
 		} finally { await h.cleanup(); }
 	});
 
-	it("blocks main from duplicating active researcher reads and searches while still allowing result files", async () => {
+	it("never locks out read-only tools, searches, shells, or MCP tools during active subagents", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-lease-researcher-"));
 		const h = makeHarness(root);
 		try {
-			const researcher = makeThread(2, "researcher", "Inspect src/delegation/prompt.ts and trace findDuplicateDispatch", root, "running");
+			const researcher = makeThread(2, "researcher", "Inspect src/agents/roles.ts and trace findDuplicateDispatch", root, "running");
 			h.runtime.threads.set(2, researcher);
-			recordChildToolStart(h.runtime, 2, "read", { path: "src/delegation/dispatch.ts" });
+			recordChildToolStart(h.runtime, 2, "read", { path: "src/agents/tools.ts" });
 			recordChildToolStart(h.runtime, 2, "grep", { path: "src", pattern: "dispatchCapacity" });
 
-			const dupRead = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r1", parentToolCallId: "codemode-1", toolName: "read", input: { path: "src/delegation/dispatch.ts" } }, root);
-			assert.equal(dupRead?.block, true);
-			assert.match(dupRead?.reason ?? "", /Run #2 \(researcher, running\) already owns src\/delegation\/dispatch\.ts\. Do not duplicate leased work in main; wait for its automatic result \(end your turn if no disjoint work remains\)\./u);
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r1", parentToolCallId: "codemode-1", toolName: "read", input: { path: "src/agents/tools.ts" } }, root), undefined);
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r2", toolName: "grep", input: { path: "src", pattern: "dispatchCapacity" } }, root), undefined);
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r3", toolName: "grep", input: { path: "src", pattern: "findDuplicateDispatch" } }, root), undefined);
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r4", toolName: "find", input: { path: "src", pattern: "*.ts" } }, root), undefined);
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r5", toolName: "ls", input: { path: "src" } }, root), undefined);
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r6", toolName: "bash", input: { command: "git status" } }, root), undefined);
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r7", toolName: "mcp__docs__search", input: { query: "test" } }, root), undefined);
 
-			const dupGrepObserved = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r2", toolName: "grep", input: { path: "src", pattern: "dispatchCapacity" } }, root);
-			assert.equal(dupGrepObserved?.block, true);
-
-			const dupGrepTask = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r3", toolName: "grep", input: { path: "src", pattern: "findDuplicateDispatch" } }, root);
-			assert.equal(dupGrepTask?.block, true);
-
-			const differentGrep = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r4", toolName: "grep", input: { path: "src", pattern: "otherSymbol" } }, root);
-			assert.equal(differentGrep, undefined);
-
-			// Reading retained result artifacts in os.tmpdir() is always allowed.
 			const resultDir = join(getProjectRoot(h.configPath, root), "results");
 			await mkdir(resultDir, { recursive: true });
 			const resultFile = join(resultDir, "full.md");
 			await writeFile(resultFile, "full output");
-			const readArtifact = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r5", toolName: "read", input: { path: resultFile } }, root);
-			assert.equal(readArtifact, undefined);
-
-			researcher.state = "completed";
-			clearThreadLease(h.runtime, 2);
-			const readSettled = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r6", toolName: "read", input: { path: "src/delegation/dispatch.ts" } }, root);
-			assert.equal(readSettled, undefined);
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "r8", toolName: "read", input: { path: resultFile } }, root), undefined);
 		} finally { await h.cleanup(); }
 	});
 
-	it("prevents same-turn overlap across main tools and subagent/subagent_message calls", async () => {
+	it("prevents same-turn duplicates, concurrent pending worker edits, and real script calls to model-only tools without false positives", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-lease-turn-"));
 		const h = makeHarness(root);
 		try {
-			// Dispatch first, then read same file in the same tool batch.
+			// Dispatch first, then read same file in the same turn (allowed) vs exact duplicate subagent (blocked).
 			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "sub-1", toolName: "subagent", input: { agent: "researcher", task: "Inspect src/a.ts" } }), undefined);
-			const blockedRead = await h.emit("tool_call", { type: "tool_call", toolCallId: "read-1", toolName: "read", input: { path: "src/a.ts" } });
-			assert.equal(blockedRead?.block, true);
+			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "read-1", toolName: "read", input: { path: "src/a.ts" } }), undefined);
 			const blockedDupSub = await h.emit("tool_call", { type: "tool_call", toolCallId: "sub-2", toolName: "subagent", input: { agent: "worker", task: "Inspect src/a.ts" } });
 			assert.equal(blockedDupSub?.block, true);
-			// Overlapping worker calls in one turn are admitted; dispatch queues the later one.
+			// Overlapping worker calls in one turn are admitted; concurrent main edit on a pending worker target is blocked.
 			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "sub-2a", toolName: "subagent", input: { agent: "worker", task: "Fix src/q.ts" } }), undefined);
 			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "sub-2b", toolName: "subagent", input: { agent: "worker", task: "Document src/q.ts" } }), undefined);
+			const blockedPendingEdit = await h.emit("tool_call", { type: "tool_call", toolCallId: "edit-q", toolName: "edit", input: { path: "src/q.ts", oldText: "a", newText: "b" } });
+			assert.equal(blockedPendingEdit?.block, true);
 
 			await h.emit("turn_end", {});
 
-			// Main reads full file first; dispatching researcher for only that file in the same turn is blocked.
+			// Main read/edit followed by subagent in the same turn is allowed (Claude-Code workflow).
 			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "read-2", toolName: "read", input: { path: "src/b.ts" } }), undefined);
-			const blockedRedundantResearch = await h.emit("tool_call", { type: "tool_call", toolCallId: "sub-3", toolName: "subagent", input: { agent: "researcher", task: "Read src/b.ts" } });
-			assert.equal(blockedRedundantResearch?.block, true);
-			// If read-2 failed, the same-turn read marker is cleared.
-			await h.emit("tool_execution_end", { type: "tool_execution_end", toolCallId: "read-2", toolName: "read", isError: true });
-			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "sub-4", toolName: "subagent", input: { agent: "researcher", task: "Read src/b.ts" } }), undefined);
-
-			await h.emit("turn_end", {});
-
-			// Main edits file first; dispatching worker on that same file in the same turn is blocked.
+			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "sub-3", toolName: "subagent", input: { agent: "researcher", task: "Read src/b.ts" } }), undefined);
 			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "edit-1", toolName: "edit", input: { path: "src/c.ts", oldText: "a", newText: "b" } }), undefined);
-			const blockedRedundantWorker = await h.emit("tool_call", { type: "tool_call", toolCallId: "sub-5", toolName: "subagent", input: { agent: "worker", task: "Fix src/c.ts" } });
-			assert.equal(blockedRedundantWorker?.block, true);
+			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "sub-5", toolName: "subagent", input: { agent: "worker", task: "Fix src/c.ts" } }), undefined);
 
-			// Duplicate steering in the same turn is blocked.
+			// Duplicate steering in the same turn is blocked; failed steer clears its dedup marker.
 			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "msg-1", toolName: "subagent_message", input: { id: 9, message: "Focus on tests" } }), undefined);
-			const dupSteer = await h.emit("tool_call", { type: "tool_call", toolCallId: "msg-2", toolName: "subagent_message", input: { id: 9, message: "  Focus   on tests " } });
-			assert.equal(dupSteer?.block, true);
+			assert.equal((await h.emit("tool_call", { type: "tool_call", toolCallId: "msg-2", toolName: "subagent_message", input: { id: 9, message: "  Focus   on tests " } }))?.block, true);
+			await h.emit("tool_execution_end", { type: "tool_execution_end", toolCallId: "msg-1", toolName: "subagent_message", isError: true });
+			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "msg-3", toolName: "subagent_message", input: { id: 9, message: "Focus on tests" } }), undefined);
 
-			// Calling model-only delegation tools via tools.* inside codemode is blocked with direct-call guidance.
-			const badCodemodeDispatch = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-1", toolName: "codemode", input: { code: 'await tools.subagent({ agent: "researcher", task: "Inspect" })' } });
-			assert.equal(badCodemodeDispatch?.block, true);
-			assert.match(badCodemodeDispatch?.reason ?? "", /subagent is a direct model-only tool.*Call subagent directly/u);
-			const badCodemodeBracket = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-2", toolName: "codemode", input: { code: 'await tools["subagent_status"]({})' } });
-			assert.equal(badCodemodeBracket?.block, true);
-			assert.match(badCodemodeBracket?.reason ?? "", /subagent_status is a direct model-only tool/u);
-			const badCodemodeOptional = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-2b", toolName: "codemode", input: { code: "await tools?.subagent_message({ id: 1, message: 'Continue' })" } });
-			assert.equal(badCodemodeOptional?.block, true);
-			assert.match(badCodemodeOptional?.reason ?? "", /subagent_message is a direct model-only tool/u);
-			const badCodemodeSwarm = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-sw1", toolName: "codemode", input: { code: 'await tools.swarm({ action: "status" })' } });
-			assert.equal(badCodemodeSwarm?.block, true);
-			assert.match(badCodemodeSwarm?.reason ?? "", /swarm is a direct model-only tool.*Call swarm directly/u);
-			const badCodemodeSwarmPost = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-sw2", toolName: "codemode", input: { code: 'await tools["swarm_post"]({ text: "hi" })' } });
-			assert.equal(badCodemodeSwarmPost?.block, true);
-			assert.match(badCodemodeSwarmPost?.reason ?? "", /swarm_post is a direct model-only tool/u);
-			const badCodemodeSwarmBoard = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-sw3", toolName: "codemode", input: { code: "await tools?.swarm_board({})" } });
-			assert.equal(badCodemodeSwarmBoard?.block, true);
-			assert.match(badCodemodeSwarmBoard?.reason ?? "", /swarm_board is a direct model-only tool/u);
-			const okCodemode = await h.emit("tool_call", { type: "tool_call", toolCallId: "cm-3", toolName: "codemode", input: { code: 'await tools.read({ path: "src/ok.ts" })' } });
-			assert.equal(okCodemode, undefined);
+			// Real calls to model-only tools via tools.* inside codemode are blocked with direct-call guidance.
+			for (const [id, code, expected] of [
+				["cm-1", 'await tools.subagent({ agent: "researcher", task: "Inspect" })', /subagent is a direct model-only tool.*Call subagent directly/u],
+				["cm-2", 'await tools["subagent_status"]({})', /subagent_status is a direct model-only tool/u],
+				["cm-2b", "await tools?.subagent_message({ id: 1, message: 'Continue' })", /subagent_message is a direct model-only tool/u],
+				["cm-2c", "await tools?.['subagent']({ agent: 'worker', task: 'x' })", /subagent is a direct model-only tool/u],
+				["cm-sw1", 'await tools.swarm({ action: "status" })', /swarm is a direct model-only tool.*Call swarm directly/u],
+				["cm-sw2", 'await tools["swarm_post"]({ text: "hi" })', /swarm_post is a direct model-only tool/u],
+				["cm-sw3", "await tools?.swarm_board({})", /swarm_board is a direct model-only tool/u],
+				["cm-sw4", "await tools[`swarm_spawn`]({})", /swarm_spawn is a direct model-only tool/u],
+				["cm-tpl", "await tools.read({ path: `${await tools.subagent({})}` })", /subagent is a direct model-only tool/u],
+				["cm-re-quote", 'const re = /"foo/; await tools.subagent({ agent: "worker", task: "x" })', /subagent is a direct model-only tool/u],
+				["cm-re-slash", 'const re = /https?:\\/\\//; await tools.subagent({ agent: "worker", task: "x" })', /subagent is a direct model-only tool/u],
+				["cm-re-class", 'const re = /[/"\']/g; await tools.swarm({ action: "status" })', /swarm is a direct model-only tool/u],
+				["cm-div-then-call", 'const ratio = a / b; await tools.subagent({ agent: "worker", task: "x" })', /subagent is a direct model-only tool/u],
+			] as const) {
+				const res = await h.emit("tool_call", { type: "tool_call", toolCallId: id, toolName: "codemode", input: { code } });
+				assert.equal(res?.block, true, `expected ${id} to block`);
+				assert.match(res?.reason ?? "", expected);
+			}
+
+			// CM-4: Comments, string literals, template text, and array literals mentioning tools.subagent* are NEVER blocked.
+			for (const [id, code] of [
+				["cm-ok-1", 'await tools.read({ path: "src/ok.ts" })'],
+				["cm-ok-2", 'await tools.edit({ path: "test/lease-guard.test.ts", oldText: "a", newText: \'await tools.subagent({ agent: "worker" })\' })'],
+				["cm-ok-3", 'await tools.write({ path: "a.ts", content: "await tools[\\"swarm_post\\"]({})" })'],
+				["cm-ok-4", "await tools.grep({ pattern: `tools.subagent_status` })"],
+				["cm-ok-5", '// await tools.subagent({})\n/* tools.swarm({ action: "end" }) */\nawait tools.read({ path: "a.ts" })'],
+				["cm-ok-6", 'const samples = ["tools.subagent", "tools.swarm_post"]; await tools.read({ path: "a.ts" })'],
+				["cm-ok-7", "const s = `prefix ${(() => ({ ok: 1 }))()} tools.subagent({})`; await tools.read({ path: 'a.ts' })"],
+				["cm-ok-8", 'const re = /tools\\.subagent\\(/iu; await tools.read({ path: "a.ts" })'],
+			] as const) {
+				assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: id, toolName: "codemode", input: { code } }), undefined, `${id} must not false-positive`);
+			}
 		} finally { await h.cleanup(); }
 	});
 
@@ -653,15 +644,14 @@ describe("runtime lease guard", () => {
 		} finally { await h.cleanup(); }
 	});
 
-	it("enforces Swarm Coordinator Hard Guard dynamically across any shell, codemode, workspace, and MCP tools", async () => {
+	it("keeps all tools usable in Swarm and Normal modes, guarding only worker write leases and real script tools", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-lease-swarm-guard-"));
 		const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
 		const pi = {
-			on: (event: string, cb: (event: any, ctx: any) => any) => {
-				handlers.set(event, [...(handlers.get(event) ?? []), cb]);
-			},
-			getActiveTools: () => ["read", "edit", "write", "bash", "powershell", "my_custom_shell", "codemode", "custom_script", "swarm", "swarm_post", "swarm_board"],
+			on: (event: string, cb: (event: any, ctx: any) => any) => { handlers.set(event, [...(handlers.get(event) ?? []), cb]); },
+			getActiveTools: () => ["read", "edit", "write", "bash", "powershell", "my_custom_shell", "codemode", "custom_script", "tool_search", "swarm", "swarm_post", "swarm_board"],
 			getAllTools: () => [
+				{ name: "tool_search", reachesTools: () => "all" },
 				{ name: "custom_script", reachesTools: true },
 				{ name: "codemode", reachesTools: true },
 			],
@@ -669,42 +659,50 @@ describe("runtime lease guard", () => {
 		} as unknown as ExtensionAPI;
 		const configPath = join(root, "pi-subagents.json");
 		const runtime = createRuntime(pi, configPath);
-		let swarmActive = true;
-		registerLeaseGuardHooks(pi, runtime, {
-			getSwarmGuard: () => ({
-				active: swarmActive,
-				verifiers: ["verifier"],
-				workers: ["builder"],
-			}),
-		});
-		const emitTool = async (toolName: string, input: Record<string, unknown> = {}) => {
+		registerLeaseGuardHooks(pi, runtime);
+		const emitTool = async (toolName: string, input: Record<string, unknown> = {}, parentToolCallId?: string) => {
 			for (const cb of handlers.get("tool_call") ?? []) {
-				const out = await cb({ type: "tool_call", toolCallId: "tc-" + toolName, toolName, input }, { cwd: root });
+				const out = await cb({ type: "tool_call", toolCallId: "tc-" + toolName, ...(parentToolCallId ? { parentToolCallId } : {}), toolName, input }, { cwd: root });
 				if (out !== undefined) return out;
 			}
 			return undefined;
 		};
 		try {
-			// Allowed coordination tools during active Swarm:
-			assert.equal(await emitTool("swarm", { action: "status" }), undefined);
-			assert.equal(await emitTool("swarm_post", { text: "@verifier check" }), undefined);
-			assert.equal(await emitTool("swarm_board", {}), undefined);
+			// Active Swarm with a live worker owning src/owned.ts.
+			runtime.swarmProjects.add(root);
+			runtime.threads.set(1, makeThread(1, "worker", "Owned paths: src/owned.ts", root, "running"));
 
-			// Reading retained subagent artifacts inside getSubagentsRoot is allowed; workspace reads are blocked.
-			const artifactFile = join(getProjectRoot(configPath, root), "results", "out.md");
-			assert.equal(await emitTool("read", { path: artifactFile }), undefined);
-			assert.equal((await emitTool("read", { path: "src/app.ts" }))?.block, true);
-
-			// All shells (bash, powershell, custom shell), workspace writes, codemode, and MCP tools are blocked dynamically.
-			for (const toolName of ["edit", "write", "grep", "bash", "powershell", "my_custom_shell", "codemode", "custom_script", "mcp__db__query"]) {
-				const res = await emitTool(toolName, { path: "src/app.ts", command: "echo hi", code: "tools.read()" });
-				assert.equal(res?.block, true, `${toolName} must be blocked while Swarm is active`);
-				assert.match(res?.reason ?? "", /Swarm mode is active/u);
+			// Every non-colliding tool stays 100% usable during active Swarm.
+			for (const [toolName, input] of [
+				["swarm", { action: "status" }],
+				["swarm_post", { text: "@verifier check" }],
+				["swarm_board", {}],
+				["read", { path: "src/owned.ts" }],
+				["grep", { path: "src", pattern: "owned" }],
+				["find", { path: "src", pattern: "*.ts" }],
+				["ls", { path: "src" }],
+				["bash", { command: "git status" }],
+				["powershell", { command: "git status" }],
+				["my_custom_shell", { command: "echo hi" }],
+				["mcp__db__query", { sql: "select 1" }],
+				["edit", { path: "src/unowned.ts", oldText: "a", newText: "b" }],
+				["write", { path: "src/unowned2.ts", content: "ok" }],
+				["codemode", { code: 'await tools.read({ path: "src/owned.ts" })' }],
+				["codemode", { code: 'await tools.edit({ path: "src/unowned.ts", newText: "ok" })' }],
+				// tool_search must NEVER be treated as a script tool even if query mentions tools.subagent.
+				["tool_search", { query: "tools.subagent" }],
+			] as const) {
+				assert.equal(await emitTool(toolName, input), undefined, `${toolName} must stay usable during Swarm`);
 			}
 
-			// Once Swarm ends, normal tool calls proceed — and custom script tools with reachesTools still block direct model-only tool calls!
-			swarmActive = false;
-			assert.equal(await emitTool("read", { path: "src/app.ts" }), undefined);
+			// Concurrent edit/write on the active Swarm worker's leased file IS blocked (both direct and nested via codemode) with swarm_post guidance.
+			for (const parentId of [undefined, "codemode-call-1"]) {
+				const blocked = await emitTool("edit", { path: "src/owned.ts", oldText: "a", newText: "b" }, parentId);
+				assert.equal(blocked?.block, true);
+				assert.match(blocked?.reason ?? "", /already owns edits to src\/owned\.ts.*steer it with swarm_post/u);
+			}
+
+			// Custom script tools with reachesTools still block direct model-only tool calls.
 			const badCustomScript = await emitTool("custom_script", { code: 'await tools.subagent({ agent: "worker", task: "x" })' });
 			assert.equal(badCustomScript?.block, true);
 			assert.match(badCustomScript?.reason ?? "", /direct model-only tool/u);
@@ -715,5 +713,46 @@ describe("runtime lease guard", () => {
 			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
 			await rm(root, { recursive: true, force: true });
 		}
+	});
+
+	it("detects codemode off, on, only, and live toggles without misclassifying tool_search", () => {
+		let active = ["read", "edit", "tool_search"];
+		let codemodeSetting: string | undefined;
+		const allTools = [
+			{ name: "tool_search", reachesTools: () => "all" },
+			{ name: "codemode", reachesTools: () => "all" },
+			{ name: "custom_script", reachesTools: true },
+		];
+		const pi = {
+			getActiveTools: () => active,
+			getAllTools: () => allTools,
+			getSettings: () => (codemodeSetting ? { codemode: { mode: codemodeSetting } } : {}),
+		};
+
+		// tool_search active without codemode -> off (CM-1).
+		assert.deepEqual(detectCodemodeState(pi), { mode: "off" });
+
+		// codemode active without only setting or hiddenTools -> on.
+		active = ["read", "codemode", "tool_search"];
+		assert.deepEqual(detectCodemodeState(pi), { mode: "on", scriptToolName: "codemode" });
+
+		// codemode.mode === "only" -> only.
+		codemodeSetting = "only";
+		assert.deepEqual(detectCodemodeState(pi), { mode: "only", scriptToolName: "codemode" });
+
+		// hiddenTools fallback also detects only even if getSettings is absent/default.
+		codemodeSetting = "on";
+		assert.deepEqual(detectCodemodeState(pi, ["read", "edit", "write"]), { mode: "only", scriptToolName: "codemode" });
+		assert.deepEqual(detectCodemodeState(pi, []), { mode: "on", scriptToolName: "codemode" });
+
+		// Custom script tool detected when codemode is inactive; codemode wins when both are active.
+		active = ["read", "custom_script", "tool_search"];
+		assert.deepEqual(detectCodemodeState(pi), { mode: "on", scriptToolName: "custom_script" });
+		active = ["read", "custom_script", "codemode"];
+		assert.deepEqual(detectCodemodeState(pi), { mode: "on", scriptToolName: "codemode" });
+
+		// Live toggle back to off adapts immediately.
+		active = ["read", "edit", "write"];
+		assert.deepEqual(detectCodemodeState(pi), { mode: "off" });
 	});
 });

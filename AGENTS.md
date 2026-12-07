@@ -37,8 +37,8 @@ release.
 ## Prompt calibration invariants
 
 - Pi surfaces delegation guidance through both tool `promptSnippet` /
-  `promptGuidelines` in `src/delegation/dispatch.ts` and the `<subagents>`
-  directive in `src/delegation/prompt.ts` (kept under the `2900`-character
+  `promptGuidelines` in `src/agents/tools.ts` and the `<subagents>`
+  directive in `src/agents/roles.ts` (kept under the `2900`-character
   budget enforced by `test/prompt.test.ts`).
 - Preserve the calibrated delegation balance: proactively prefer `subagent` for
   substantive legwork (multi-file exploration, bounded implementation, tests or

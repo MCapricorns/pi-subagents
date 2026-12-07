@@ -5,9 +5,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { appendBoundedStderr, buildChildLaunchArgs, CHILD_STDERR_MAX_CHARS, runCliAgentAttempt } from "../src/execution/cli-run.ts";
-import { getResultOutput, isFailedResult, isModelLevelFailure, runWorker } from "../src/execution/spawn.ts";
-import { RunControl, type SteeringReceipt } from "../src/execution/run-control.ts";
+import { appendBoundedStderr, buildChildLaunchArgs, CHILD_STDERR_MAX_CHARS, RunControl, runCliAgentAttempt, runWorker, type SteeringReceipt } from "../src/agents/runner.ts";
+import { getResultOutput, isFailedResult, isModelLevelFailure } from "../src/core/monitor.ts";
 
 /** Minimal Pi RPC child: answers the initial prompt by running `onPrompt`. */
 const fakeChildScript = (onPrompt: string, onSteer?: string, onUiResponse?: string): string => `
@@ -84,7 +83,7 @@ describe("child launch arguments", () => {
 		const args = buildChildLaunchArgs({ ...base, agent: { model: "anthropic/claude-sonnet" } });
 		assert.equal(valueOf(args, "--tools"), undefined);
 		assert.equal(args.includes("--no-tools"), false);
-		assert.equal(valueOf(args, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,swarm_post,swarm_board");
+		assert.equal(valueOf(args, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,swarm_post,swarm_board,swarm_spawn");
 		assert.equal(valueOf(args, "--model"), "anthropic/claude-sonnet");
 		assert.equal(valueOf(args, "--thinking"), "high");
 	});
@@ -92,12 +91,12 @@ describe("child launch arguments", () => {
 	it("keeps an explicit role list a strict intersection, MCP tools included", () => {
 		const readOnly = buildChildLaunchArgs({ ...base, agent: { tools: ["read", "grep"] } });
 		assert.equal(valueOf(readOnly, "--tools"), "read,grep");
-		assert.equal(valueOf(readOnly, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,swarm_post,swarm_board,mcp__*");
+		assert.equal(valueOf(readOnly, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,swarm_post,swarm_board,swarm_spawn,mcp__*");
 
 		const named = buildChildLaunchArgs({ ...base, agent: { tools: ["read", "mcp__docs__search"] } });
 		assert.equal(valueOf(named, "--tools"), "read,mcp__docs__search");
 		// `--tools` filters MCP tools once an entry names one.
-		assert.equal(valueOf(named, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,swarm_post,swarm_board");
+		assert.equal(valueOf(named, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,swarm_post,swarm_board,swarm_spawn");
 
 		const swarmChild = buildChildLaunchArgs({
 			...base,
@@ -105,7 +104,14 @@ describe("child launch arguments", () => {
 			extraToolNames: ["swarm_post", "swarm_board"],
 		});
 		assert.equal(valueOf(swarmChild, "--tools"), "read,grep,swarm_post,swarm_board");
-		assert.equal(valueOf(swarmChild, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,mcp__*");
+		assert.equal(valueOf(swarmChild, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,swarm_spawn,mcp__*");
+
+		const swarmHelperSpawner = buildChildLaunchArgs({
+			...base,
+			agent: { tools: ["read", "edit", "swarm_post", "swarm_board", "swarm_spawn"] },
+			extraToolNames: ["swarm_post", "swarm_board", "swarm_spawn"],
+		});
+		assert.equal(valueOf(swarmHelperSpawner, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,mcp__*");
 	});
 
 	it("installs the console policy as an explicit extension only on Windows", () => {
@@ -179,7 +185,7 @@ describe("bounded stderr retention", () => {
 
 describe("native RPC child lifecycle", () => {
 	it("settles native descriptor exhaustion without an unhandled child error", () => {
-		const moduleUrl = new URL("../src/execution/cli-run.ts", import.meta.url).href;
+		const moduleUrl = new URL("../src/agents/runner.ts", import.meta.url).href;
 		const fixture = spawnSync(process.execPath, ["--unhandled-rejections=strict", "--input-type=module", "--eval", `
 import assert from "node:assert/strict";
 import { runCliAgentAttempt } from ${JSON.stringify(moduleUrl)};

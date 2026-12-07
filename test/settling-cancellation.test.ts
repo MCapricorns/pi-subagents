@@ -4,15 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_CONFIG } from "../src/configuration/config.ts";
-import { loadBuiltinAgents } from "../src/delegation/agents.ts";
-import { cancelActiveWork, isSettlingThread } from "../src/lifecycle/cancellation.ts";
-import { getSubagentsRoot } from "../src/execution/spawn.ts";
-import { createDispatchCore } from "../src/lifecycle/dispatch-core.ts";
-import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
-import { stopThreads } from "../src/lifecycle/stop.ts";
-import { isActiveThread } from "../src/lifecycle/thread-shared.ts";
-import { monitor } from "../src/presentation/monitor.ts";
+import { getSubagentsRoot } from "../src/storage/fs.ts";
+import { DEFAULT_CONFIG } from "../src/core/config.ts";
+import { monitor } from "../src/core/monitor.ts";
+import { isActiveThread, loadBuiltinAgents } from "../src/agents/roles.ts";
+import { cancelActiveWork, createRuntime, isSettlingThread, stopThreads, type SubagentThread } from "../src/agents/runtime.ts";
+import { createDispatchCore } from "../src/agents/dispatcher.ts";
 
 const CHILD = `
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");

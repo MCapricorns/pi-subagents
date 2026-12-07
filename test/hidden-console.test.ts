@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 
-const preload = fileURLToPath(new URL("../src/execution/hidden-console.cjs", import.meta.url));
+const preload = fileURLToPath(new URL("../src/core/hidden-console.cjs", import.meta.url));
 const consoleProbe = `
 Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices;
 public static class ConsoleProbe {

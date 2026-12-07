@@ -6,11 +6,10 @@ import { it } from "node:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import registerExtension from "../index.ts";
-import { DEFAULT_CONFIG, loadConfig, updateConfig } from "../src/configuration/config.ts";
-import { ORCHESTRATION_SECTION } from "../src/delegation/orchestration.ts";
-import { DELEGATION_SECTION } from "../src/delegation/prompt.ts";
-import { getSubagentsRoot } from "../src/execution/spawn.ts";
-import { monitor } from "../src/presentation/monitor.ts";
+import { DELEGATION_SECTION, ORCHESTRATION_SECTION } from "../src/agents/roles.ts";
+import { DEFAULT_CONFIG, loadConfig, updateConfig } from "../src/core/config.ts";
+import { monitor } from "../src/core/monitor.ts";
+import { getSubagentsRoot } from "../src/storage/fs.ts";
 import { SWARM_SECTION } from "../src/swarm/prompt.ts";
 
 function model(id: string): Model<Api> {
@@ -48,7 +47,10 @@ it("resets old settings and installs live orchestration without changing the sta
 			addAutocompleteProvider: (factory: (current: any) => any) => autocompleteFactories.push(factory),
 		},
 	} as unknown as ExtensionContext;
-	let activeTools = ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"];
+	let activeTools = ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm", "swarm_post", "swarm_board"];
+	let allTools: Array<{ name: string; reachesTools?: (input: unknown) => unknown }> = [];
+	let codemodeSetting: string | undefined;
+	let setActiveToolsCalls = 0;
 	const pi = {
 		on: (name: string, handler: (event: any, ctx: ExtensionContext) => Promise<any>) => {
 			handlers.set(name, [...handlers.get(name) ?? [], handler]);
@@ -62,8 +64,9 @@ it("resets old settings and installs live orchestration without changing the sta
 		registerMessageRenderer() {},
 		registerEntryRenderer() {},
 		getActiveTools: () => activeTools,
-		setActiveTools: (next: string[]) => { activeTools = [...next]; },
-		getAllTools: () => [],
+		setActiveTools: (next: string[]) => { setActiveToolsCalls++; activeTools = [...next]; },
+		getAllTools: () => allTools,
+		getSettings: () => (codemodeSetting ? { codemode: { mode: codemodeSetting } } : {}),
 		sendMessage() {},
 		sendUserMessage: (content: string) => userMessages.push(content),
 	} as unknown as ExtensionAPI;
@@ -113,8 +116,10 @@ it("resets old settings and installs live orchestration without changing the sta
 	assert.equal(tools.get("swarm").defaultActive, true);
 	assert.equal(tools.get("swarm").exposure, "model-only");
 	assert.equal(tools.get("swarm").promptGuidelines, undefined);
-	assert.equal(tools.get("swarm_post").defaultActive, false);
-	assert.equal(tools.get("swarm_board").defaultActive, false);
+	assert.equal(tools.get("swarm_post").defaultActive, true);
+	assert.equal(tools.get("swarm_post").exposure, "model-only");
+	assert.equal(tools.get("swarm_board").defaultActive, true);
+	assert.equal(tools.get("swarm_board").exposure, "model-only");
 	assert.equal(sections[SWARM_SECTION], undefined, "swarm section stays absent in normal mode");
 	const stable = sections[DELEGATION_SECTION];
 	assert.match(stable!, /Stay on planning, judgment, and review in main/u);
@@ -154,9 +159,26 @@ it("resets old settings and installs live orchestration without changing the sta
 	await assert.rejects(tools.get("subagent").execute("broken-config", { agent: "worker", task: "Write a file", wait: true }, new AbortController().signal, undefined, ctx), /Invalid JSON in /u);
 	assert.equal(monitor.getRuns().length, 0);
 
+	// tool_search alone (reachesTools without codemode) must stay in Normal mode ("off").
+	activeTools = ["read", "write", "subagent", "tool_search"];
+	allTools = [{ name: "tool_search", reachesTools: () => "all" }];
+	await before(event, ctx);
+	assert.doesNotMatch(sections[DELEGATION_SECTION]!, /tool_search|codemode/iu);
+
+	// codemode: "on" (hybrid) vs codemode: "only" (via settings or hiddenTools).
 	activeTools = ["read", "write", "subagent", "codemode"];
+	allTools = [{ name: "codemode", reachesTools: () => "all" }];
+	codemodeSetting = "on";
 	await before(event, ctx);
 	assert.match(sections[DELEGATION_SECTION]!, /Use `codemode` only for small main-side lookups or batches; call `subagent\*` tools directly, never inside `codemode`\./u);
+	assert.ok(sections[DELEGATION_SECTION]!.length < 2900);
+
+	codemodeSetting = "only";
+	await before({ systemPrompt: "base prompt", systemPromptOptions: { sections, hiddenTools: ["read", "write"] } }, ctx);
+	assert.match(sections[DELEGATION_SECTION]!, /Workspace tools run inside `codemode`; call `subagent\*` tools directly at top level, never inside `codemode`\./u);
+	assert.ok(sections[DELEGATION_SECTION]!.length < 2900);
+	codemodeSetting = undefined;
+	allTools = [];
 
 	activeTools = ["read", "write"];
 	await before(event, ctx);
@@ -164,29 +186,36 @@ it("resets old settings and installs live orchestration without changing the sta
 	assert.equal(sections[ORCHESTRATION_SECTION], undefined, "orchestration section is omitted when subagent tool is disabled");
 	assert.equal(sections.custom, "Preserve another extension");
 
-	// /swarm <goal> activates Swarm mode, swaps tools and <swarm> section, and /swarm end restores normal mode.
+	// /swarm <goal> installs <swarm> section without mutating active tools; adapts to codemode: "only" too; /swarm end restores normal prompt.
 	await writeFile(configPath, JSON.stringify(DEFAULT_CONFIG));
-	activeTools = ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"];
+	activeTools = ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm", "swarm_post", "swarm_board", "codemode"];
+	allTools = [{ name: "codemode", reachesTools: () => "all" }];
+	codemodeSetting = "only";
 	const swarmCommand = commandHandlers.get("swarm")!;
 	await swarmCommand("Build parser and verifier", ctx);
 	assert.equal(userMessages.length, 1);
-	assert.deepEqual(activeTools, ["read", "write", "swarm", "swarm_post", "swarm_board"]);
-	await before(event, ctx);
+	assert.equal(setActiveToolsCalls, 0, "Swarm mode never mutates pi.setActiveTools");
+	assert.ok(activeTools.includes("subagent"), "subagent tools stay active during Swarm mode");
+	await before({ systemPrompt: "base prompt", systemPromptOptions: { sections, hiddenTools: ["read", "write"] } }, ctx);
 	assert.ok(sections[SWARM_SECTION], "swarm section installed when Swarm mode is active");
+	assert.match(sections[SWARM_SECTION]!, /Workspace tools run inside `codemode`/u);
 	assert.equal(sections[DELEGATION_SECTION], undefined, "normal delegation section removed while Swarm mode is active");
 	assert.match(sections[ORCHESTRATION_SECTION] ?? "", /Main model: fixture\/main/u);
 
 	await swarmCommand("end", ctx);
-	assert.deepEqual(activeTools, ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"]);
+	assert.equal(setActiveToolsCalls, 0);
+	codemodeSetting = undefined;
+	allTools = [];
 	await before(event, ctx);
 	assert.equal(sections[SWARM_SECTION], undefined, "swarm section removed after /swarm end");
 	assert.ok(sections[DELEGATION_SECTION], "normal delegation section restored after /swarm end");
 
 	// When coordinator posts [done] and ends its turn with no live members, agent_settled auto-ends Swarm so panel/widget never lingers.
 	await swarmCommand("Auto-end test", ctx);
-	assert.ok(activeTools.includes("swarm_post"));
 	await tools.get("swarm_post").execute("done-post", { text: "[done] Everything verified." }, undefined, undefined, ctx);
 	for (const handler of handlers.get("agent_settled") ?? []) await handler({}, ctx);
-	assert.equal(activeTools.includes("swarm_post"), false, "agent_settled auto-ended the [done] swarm");
-	assert.deepEqual(activeTools, ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"]);
+	await before(event, ctx);
+	assert.equal(sections[SWARM_SECTION], undefined, "agent_settled auto-ended the [done] swarm");
+	assert.ok(sections[DELEGATION_SECTION]);
+	assert.equal(setActiveToolsCalls, 0);
 });

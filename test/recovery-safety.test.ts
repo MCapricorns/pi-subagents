@@ -7,20 +7,19 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { describe, it, mock } from "node:test";
-import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
-import { measureDurableUsage } from "../src/isolation/cleanup.ts";
-import { withManifestMutation } from "../src/isolation/manifest-mutation.ts";
+import { getProjectRoot, getSubagentsRoot, TEMP_OWNER_FILE_NAME, withManifestMutation } from "../src/storage/fs.ts";
 import {
 	announceRecoveryRecords,
 	getRecoveryManifestPath,
+	measureDurableUsage,
 	persistRecoveryRecords,
+	PROJECT_ROOT_MAX_AGE_MS,
+	pruneStaleProjectRoots,
 	readRecoveryRecords,
 	referencedRecoveryPaths,
+	runStartupCleanup,
 	type RecoveryRecord,
-} from "../src/isolation/recovery.ts";
-import { runStartupCleanup } from "../src/isolation/startup.ts";
-import { TEMP_OWNER_FILE_NAME } from "../src/isolation/temp-hygiene.ts";
-import { PROJECT_ROOT_MAX_AGE_MS, pruneStaleProjectRoots } from "../src/lifecycle/durable.ts";
+} from "../src/storage/cleanup.ts";
 
 const execFileAsync = promisify(execFile);
 

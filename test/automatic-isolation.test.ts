@@ -6,10 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { defaultIsolationMode, registerSubagentTool } from "../src/delegation/dispatch.ts";
-import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
-import { monitor } from "../src/presentation/monitor.ts";
-import { getResultOutput, getSubagentsRoot, type SingleResult } from "../src/execution/spawn.ts";
+import { getSubagentsRoot } from "../src/storage/fs.ts";
+import { getResultOutput, monitor, type SingleResult } from "../src/core/monitor.ts";
+import { createRuntime, type SubagentThread } from "../src/agents/runtime.ts";
+import { defaultIsolationMode, registerSubagentTool } from "../src/agents/tools.ts";
 
 function git(cwd: string, ...args: string[]): string {
 	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();

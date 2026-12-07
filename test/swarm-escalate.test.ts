@@ -5,23 +5,21 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_CONFIG } from "../src/configuration/config.ts";
-import { registerSubagentTool } from "../src/delegation/dispatch.ts";
-import { evaluateMainToolCall } from "../src/lifecycle/lease-guard.ts";
-import { emptyUsage } from "../src/execution/run-control.ts";
-import { getSubagentsRoot, type SingleResult } from "../src/execution/spawn.ts";
-import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
-import type { StartBackgroundOptions } from "../src/lifecycle/thread-shared.ts";
-import { monitor } from "../src/presentation/monitor.ts";
-import type { SwarmController } from "../src/swarm/controller.ts";
-import { createSwarmController } from "../src/swarm/controller.ts";
+import { DEFAULT_CONFIG } from "../src/core/config.ts";
+import { emptyUsage, monitor, type SingleResult } from "../src/core/monitor.ts";
+import { getSubagentsRoot } from "../src/storage/fs.ts";
+import { evaluateMainToolCall } from "../src/agents/guard.ts";
+import { createRuntime, type SubagentThread } from "../src/agents/runtime.ts";
+import type { StartBackgroundOptions } from "../src/agents/dispatcher.ts";
 import {
-	createSwarmEscalator,
 	formatEscalationReceipt,
+	registerSubagentTool,
 	shouldEscalateToSwarm,
 	SWARM_ESCALATION_MIN_LIVE_RUNS,
 	type EscalationTask,
-} from "../src/swarm/escalate.ts";
+} from "../src/agents/tools.ts";
+import { createSwarmController, type SwarmController } from "../src/swarm/controller.ts";
+import { createSwarmEscalator } from "../src/swarm/tools.ts";
 
 function makeModel(provider: string, id: string): Model<Api> {
 	return {
@@ -52,14 +50,15 @@ async function createHarness(t: { after(fn: () => Promise<void> | void): void })
 	await writeFile(configPath, JSON.stringify(DEFAULT_CONFIG), "utf8");
 
 	const model = makeModel("fixture", "main");
-	let activeTools = ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"];
+	let activeTools = ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm", "swarm_post", "swarm_board"];
+	let setActiveToolsCalls = 0;
 	const pi = {
 		on() {},
 		registerTool() {},
 		registerCommand() {},
 		registerMessageRenderer() {},
 		getActiveTools: () => [...activeTools],
-		setActiveTools: (next: string[]) => { activeTools = [...next]; },
+		setActiveTools: (next: string[]) => { setActiveToolsCalls++; activeTools = [...next]; },
 		getAllTools: () => [],
 		sendMessage: () => undefined,
 	} as unknown as ExtensionAPI;
@@ -110,7 +109,7 @@ async function createHarness(t: { after(fn: () => Promise<void> | void): void })
 		await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
 		await rm(root, { recursive: true, force: true });
 	});
-	return { root, ctx, controller, launched, activeTools: () => activeTools };
+	return { root, ctx, controller, launched, activeTools: () => activeTools, setActiveToolsCalls: () => setActiveToolsCalls };
 }
 
 describe("swarm escalation rule", () => {
@@ -148,13 +147,16 @@ describe("swarm escalator", () => {
 		// workers keep the controller's own defaults.
 		assert.deepEqual(h.launched.map((run) => run.isolation), ["shared", "shared", "shared"]);
 		assert.equal(h.launched[0]?.options.skipDuplicateCheck, true);
-		assert.ok(!h.activeTools().includes("subagent"));
+		assert.equal(h.setActiveToolsCalls(), 0, "Swarm escalation never mutates active tools via pi.setActiveTools");
+		assert.ok(h.activeTools().includes("subagent"), "subagent stays active alongside Swarm tools");
 		assert.ok(h.activeTools().includes("swarm_post"));
 
 		const receipt = formatEscalationReceipt(result, ["Merged tasks[1] into tasks[0]."]);
 		assert.match(receipt, /Escalated to Swarm: 3 subagent runs became swarm members/u);
 		assert.match(receipt, /- @researcher-1 \[researcher\]/u);
 		assert.match(receipt, /Standing verifier @verifier joined/u);
+		assert.match(receipt, /alongside your normal tools/u);
+		assert.doesNotMatch(receipt, /subagent tools are paused/u);
 		assert.match(receipt, /Merged tasks\[1\] into tasks\[0\]\./u);
 	});
 
@@ -259,6 +261,33 @@ describe("swarm escalator", () => {
 		snap = await h.controller.setTitleAndPlan({ title: "Parser audit" });
 		snap = await h.controller.setTitleAndPlan({ goal: "Different goal" });
 		assert.equal(snap.title, "Parser audit", "an explicit title sticks");
+	});
+
+	it("stops spawning remaining tasks and cleans up a newly-started Swarm on mid-escalation abort", async (t) => {
+		const h = await createHarness(t);
+		const ac = new AbortController();
+		const origAdd = h.controller.addMember;
+		let addCount = 0;
+		const wrapped = {
+			...h.controller,
+			addMember: async (input: Parameters<SwarmController["addMember"]>[0], ctx: ExtensionContext, signal?: AbortSignal) => {
+				addCount++;
+				const res = await origAdd(input, ctx, signal);
+				if (addCount === 1) ac.abort();
+				return res;
+			},
+		} as unknown as SwarmController;
+
+		const result = await createSwarmEscalator(wrapped).escalate(h.ctx, [
+			{ agent: "researcher", task: "Slice 1", cwd: h.root },
+			{ agent: "researcher", task: "Slice 2", cwd: h.root },
+			{ agent: "researcher", task: "Slice 3", cwd: h.root },
+		], ac.signal);
+
+		assert.equal(addCount, 1, "remaining tasks are never spawned after signal aborts");
+		assert.equal(result.started, false);
+		assert.match(result.startError ?? "", /cancelled/u);
+		assert.equal(h.controller.isActive(), false, "newly-started Swarm is cleaned up on abort");
 	});
 });
 

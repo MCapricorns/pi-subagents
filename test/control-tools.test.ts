@@ -2,19 +2,17 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import fsPromises, { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { getProjectRoot, getSubagentsRoot } from "../src/execution/spawn.ts";
+import { getProjectRoot, getSubagentsRoot } from "../src/storage/fs.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { emptyUsage, RunControl, type AttemptControl } from "../src/execution/run-control.ts";
-import { createRuntime, type SubagentRuntime, type SubagentThread, type ThreadState } from "../src/lifecycle/runtime.ts";
-import { parseExactRunId, stopThreads } from "../src/lifecycle/stop.ts";
-import { formatRuntimeCompletionBlock } from "../src/lifecycle/thread-shared.ts";
-import { registerLookupTools } from "../src/lifecycle/tools.ts";
-import { createDispatchCore, type DispatchCore } from "../src/lifecycle/dispatch-core.ts";
-import { formatCompletionBlock } from "../src/presentation/format.ts";
-import { monitor, type RunView } from "../src/presentation/monitor.ts";
+import { emptyUsage, formatCompletionBlock, monitor, type RunView } from "../src/core/monitor.ts";
+import type { ThreadState } from "../src/agents/roles.ts";
+import { RunControl, type AttemptControl } from "../src/agents/runner.ts";
+import { createRuntime, formatRuntimeCompletionBlock, parseExactRunId, stopThreads, type SubagentRuntime, type SubagentThread } from "../src/agents/runtime.ts";
+import { createDispatchCore, type DispatchCore } from "../src/agents/dispatcher.ts";
+import { registerLookupTools } from "../src/agents/tools.ts";
 
 type RegisteredTool = {
 	exposure?: string;

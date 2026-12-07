@@ -2,21 +2,21 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_CONFIG } from "../src/configuration/config.ts";
-import { loadBuiltinAgents } from "../src/delegation/agents.ts";
-import { resolveDispatchModelRoute } from "../src/lifecycle/thread-shared.ts";
 import {
 	availableModelsInScope,
 	buildModelPickerItems,
 	CURRENT_MAIN_MODEL,
+	DEFAULT_CONFIG,
 	findModelByRef,
 	FOLLOW_WORKER_MODEL,
 	resolveAgentModelRoute,
+	resolveDispatchModelRoute,
 	resolveVerifierModel,
 	strongestThinkingLevel,
 	type AgentModelRouteInput,
 	type ResolvedAgentModelRoute,
-} from "../src/configuration/models.ts";
+} from "../src/core/config.ts";
+import { loadBuiltinAgents } from "../src/agents/roles.ts";
 
 function model(provider: string, id: string): Model<Api> {
 	return {

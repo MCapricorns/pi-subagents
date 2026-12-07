@@ -7,27 +7,25 @@ import { describe, it } from "node:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { DEFAULT_CONFIG } from "../src/configuration/config.ts";
-import { emptyUsage } from "../src/execution/run-control.ts";
-import { getProjectRoot, getSubagentsRoot, type SingleResult } from "../src/execution/spawn.ts";
-import { runStorageCleanup } from "../src/isolation/cleanup.ts";
+import { DEFAULT_CONFIG } from "../src/core/config.ts";
+import { emptyUsage, monitor, type SingleResult } from "../src/core/monitor.ts";
 import {
 	createOwnedTempDir,
+	getProjectRoot,
+	getSubagentsRoot,
 	SWARM_DIR_PREFIX,
 	sweepProjectDurableDirs,
 	TEMP_OWNER_FILE_NAME,
-} from "../src/isolation/temp-hygiene.ts";
-import { isIdleSince } from "../src/lifecycle/durable.ts";
-import { createRuntime } from "../src/lifecycle/runtime.ts";
-import type { StartBackgroundOptions } from "../src/lifecycle/thread-shared.ts";
-import { monitor } from "../src/presentation/monitor.ts";
-import { formatSubagentWidgetLines } from "../src/presentation/widget.ts";
+} from "../src/storage/fs.ts";
+import { PROJECT_ROOT_MAX_AGE_MS, pruneStaleProjectRoots, runStorageCleanup } from "../src/storage/cleanup.ts";
+import { DELEGATION_LEASE_SECTION, DELEGATION_SECTION, ORCHESTRATION_SECTION } from "../src/agents/roles.ts";
+import { createRuntime, type SubagentThread } from "../src/agents/runtime.ts";
+import type { StartBackgroundOptions } from "../src/agents/dispatcher.ts";
+import { formatSubagentWidgetLines } from "../src/ui/widget.ts";
 import { appendBoardPost, readBoard, writeSpawnRequest } from "../src/swarm/board.ts";
 import { createSwarmController } from "../src/swarm/controller.ts";
-import { buildSwarmCoordinatorSection, installSwarmSections, SWARM_SECTION } from "../src/swarm/prompt.ts";
+import { buildSwarmCoordinatorSection, buildSwarmWorkerPrompt, installSwarmSections, SWARM_SECTION } from "../src/swarm/prompt.ts";
 import { registerSwarmTools } from "../src/swarm/tools.ts";
-import { DELEGATION_LEASE_SECTION, DELEGATION_SECTION } from "../src/delegation/prompt.ts";
-import { ORCHESTRATION_SECTION } from "../src/delegation/orchestration.ts";
 
 function makeModel(provider: string, id: string): Model<Api> {
 	return {
@@ -53,25 +51,34 @@ interface LaunchedRun {
 	options: StartBackgroundOptions;
 }
 
-async function createHarness(t: { after(fn: () => Promise<void> | void): void }, opts?: { useMonitor?: boolean }) {
+async function createHarness(
+	t: { after(fn: () => Promise<void> | void): void },
+	opts?: { useMonitor?: boolean; pollIntervalMs?: number; watchFn?: any; onStartBackground?: (run: LaunchedRun) => void },
+) {
 	const root = await mkdtemp(join(tmpdir(), "pi-swarm-ctrl-test-"));
 	const configPath = join(root, "pi-subagents.json");
 	await writeFile(configPath, JSON.stringify(DEFAULT_CONFIG), "utf8");
 
 	const mainModel = makeModel("fixture", "main");
 	const altModel = makeModel("fixture", "fast");
-	let activeTools = ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"];
+	let activeTools = ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm", "swarm_post", "swarm_board"];
+	let setActiveToolsCalls = 0;
 	const sentMessages: Array<{ customType: string; content: string; details?: any; options?: any }> = [];
 	const registeredTools = new Map<string, any>();
+	const eventHandlers = new Map<string, Array<(event: any, ctx?: any) => any>>();
 
 	const pi = {
-		on() {},
+		on(name: string, fn: (event: any, ctx?: any) => any) {
+			const list = eventHandlers.get(name) ?? [];
+			list.push(fn);
+			eventHandlers.set(name, list);
+		},
 		registerTool: (tool: any) => registeredTools.set(tool.name, tool),
 		registerCommand() {},
 		registerMessageRenderer() {},
 		registerEntryRenderer() {},
 		getActiveTools: () => [...activeTools],
-		setActiveTools: (next: string[]) => { activeTools = [...next]; },
+		setActiveTools: (next: string[]) => { setActiveToolsCalls++; activeTools = [...next]; },
 		getAllTools: () => [],
 		sendMessage: (msg: any, options?: any) => { sentMessages.push({ ...msg, options }); },
 	} as unknown as ExtensionAPI;
@@ -101,7 +108,9 @@ async function createHarness(t: { after(fn: () => Promise<void> | void): void },
 			const runId = opts?.useMonitor
 				? monitor.addRun(agentName, task, options.modelOverride ?? "fixture/main", options.thinkingOverride ?? "medium", isolation, { label: options.label, cwd })
 				: nextRunId++;
-			launched.push({ runId, agentName, task, cwd, isolation, options });
+			const run: LaunchedRun = { runId, agentName, task, cwd, isolation, options };
+			launched.push(run);
+			opts?.onStartBackground?.(run);
 			return {
 				agent: agentName,
 				task,
@@ -118,8 +127,12 @@ async function createHarness(t: { after(fn: () => Promise<void> | void): void },
 		},
 	};
 
-	const controller = createSwarmController(pi, runtime, dispatchCore);
+	const controller = createSwarmController(pi, runtime, dispatchCore, opts?.pollIntervalMs || opts?.watchFn ? { pollIntervalMs: opts.pollIntervalMs, watchFn: opts.watchFn } : undefined);
 	registerSwarmTools(pi, controller);
+
+	const emit = async (name: string, event: any = {}, eventCtx: any = ctx) => {
+		for (const fn of eventHandlers.get(name) ?? []) await fn(event, eventCtx);
+	};
 
 	t.after(async () => {
 		await runtime.shutdown();
@@ -136,7 +149,9 @@ async function createHarness(t: { after(fn: () => Promise<void> | void): void },
 		registeredTools,
 		launched,
 		sentMessages,
+		emit,
 		getActiveTools: () => [...activeTools],
+		setActiveToolsCalls: () => setActiveToolsCalls,
 	};
 }
 
@@ -171,8 +186,8 @@ function settledFail(launch: LaunchedRun, errorMessage: string): SingleResult {
 	};
 }
 
-describe("swarm controller lifecycle and tool swapping", () => {
-	it("supports model-driven swarm start -> tool swap -> end -> exact tool restoration", async (t) => {
+describe("swarm controller lifecycle and all-tools workflow", () => {
+	it("supports model-driven swarm start -> end without mutating active tools and adapts <swarm> across codemode modes", async (t) => {
 		const h = await createHarness(t);
 		const swarmTool = h.registeredTools.get("swarm");
 		const postTool = h.registeredTools.get("swarm_post");
@@ -181,13 +196,16 @@ describe("swarm controller lifecycle and tool swapping", () => {
 		assert.equal(swarmTool.defaultActive, true);
 		assert.equal(swarmTool.exposure, "model-only");
 		assert.equal(swarmTool.promptGuidelines, undefined);
-		assert.equal(postTool.defaultActive, false);
-		assert.equal(boardTool.defaultActive, false);
+		assert.equal(postTool.defaultActive, true);
+		assert.equal(postTool.exposure, "model-only");
+		assert.equal(boardTool.defaultActive, true);
+		assert.equal(boardTool.exposure, "model-only");
 
 		const inactiveStatus = await swarmTool.execute("c0", { action: "status" }, undefined, undefined, h.ctx);
 		assert.equal(inactiveStatus.isError, true);
 		assert.match(inactiveStatus.content[0].text, /action: "start"/u);
 
+		const initialTools = h.getActiveTools();
 		const started = await swarmTool.execute("c1", {
 			action: "start",
 			title: "Auth migration",
@@ -195,29 +213,52 @@ describe("swarm controller lifecycle and tool swapping", () => {
 			threads: [{ id: "T1", title: "Core", goal: "Refactor token store", members: ["auth"] }],
 		}, undefined, undefined, h.ctx);
 		assert.notEqual(started.isError, true);
+		assert.match(started.content[0].text, /alongside your normal tools/u);
+		assert.doesNotMatch(started.content[0].text, /paused/u);
 		assert.equal(h.controller.isActive(), true);
 		const swarmDir = h.controller.getSwarmDir()!;
 		assert.ok(existsSync(swarmDir));
 
-		assert.deepEqual(h.getActiveTools(), ["read", "write", "swarm", "swarm_post", "swarm_board"]);
+		assert.equal(h.setActiveToolsCalls(), 0, "Swarm never calls pi.setActiveTools");
+		assert.deepEqual(h.getActiveTools(), initialTools);
 
 		const already = await swarmTool.execute("c1b", { action: "start" }, undefined, undefined, h.ctx);
 		assert.notEqual(already.isError, true);
 		assert.match(already.content[0].text, /already active/u);
 
+		const snap = h.controller.getSnapshot();
+		const bodyOff = buildSwarmCoordinatorSection(snap, { codemodeMode: "off" });
+		const bodyOn = buildSwarmCoordinatorSection(snap, { codemodeMode: "on", scriptToolName: "codemode" });
+		const bodyOnly = buildSwarmCoordinatorSection(snap, { codemodeMode: "only", scriptToolName: "codemode" });
+		for (const body of [bodyOff, bodyOn, bodyOnly]) {
+			assert.ok(body.length < 2_200, "swarm prompt section was " + body.length + " chars");
+			assert.doesNotMatch(body, /Non-Swarm tools .* are blocked/u);
+			assert.match(body, /All main tools stay usable/u);
+		}
+		assert.doesNotMatch(bodyOff, /never inside/u);
+		assert.match(bodyOn, /never inside `codemode`/u);
+		assert.match(bodyOnly, /Workspace tools run inside `codemode`.*never inside `codemode`/u);
+
+		const verifierPrompt = buildSwarmWorkerPrompt({ memberName: "verifier", role: "verifier", channels: ["main"], primaryChannel: "main", title: "Auth" });
+		assert.match(verifierPrompt, /Board tools: call `swarm_post` and `swarm_board` directly \(never inside a script tool\)\./u);
+		assert.match(verifierPrompt, /strictly read-only \(`read`\/`grep`\/`find`\/`ls`\/`git_read`/u);
+
 		const sections: Record<string, string> = {
 			[DELEGATION_SECTION]: "normal delegation",
 			[DELEGATION_LEASE_SECTION]: "normal leases",
 		};
-		const snap = h.controller.getSnapshot();
-		const body = buildSwarmCoordinatorSection(snap, { codemodeActive: true });
-		assert.ok(body.length < 2_200, "swarm prompt section was " + body.length + " chars");
-		assert.match(body, /never inside .codemode./u);
-		installSwarmSections(sections, snap, "Main model: fixture/main", { codemodeActive: false });
+		installSwarmSections(sections, snap, "Main model: fixture/main", { codemodeMode: "off" });
 		assert.ok(sections[SWARM_SECTION]);
 		assert.equal(sections[DELEGATION_SECTION], undefined);
 		assert.equal(sections[DELEGATION_LEASE_SECTION], undefined);
 		assert.equal(sections[ORCHESTRATION_SECTION], "Main model: fixture/main");
+
+		// Preserves DELEGATION_LEASE_SECTION when non-Swarm plain runs remain active.
+		installSwarmSections(sections, snap, "Main model: fixture/main", {
+			codemodeMode: "only",
+			plainLeaseSources: [{ id: 9, agentName: "researcher", task: "Check billing API", cwd: h.root, state: "running" }],
+		});
+		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /#9 researcher/u);
 
 		const plainTheme = { fg: (_c: string, s: string) => s, bold: (s: string) => s } as unknown as Theme;
 		const widgetLines = formatSubagentWidgetLines([], plainTheme, 90, Date.now(), snap);
@@ -227,9 +268,11 @@ describe("swarm controller lifecycle and tool swapping", () => {
 
 		const ended = await swarmTool.execute("c2", { action: "end" }, undefined, undefined, h.ctx);
 		assert.notEqual(ended.isError, true);
+		assert.doesNotMatch(ended.content[0].text, /restored/u);
 		assert.equal(h.controller.isActive(), false);
 		assert.equal(existsSync(swarmDir), false, "swarmDir is removed on end()");
-		assert.deepEqual(h.getActiveTools(), ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"]);
+		assert.equal(h.setActiveToolsCalls(), 0);
+		assert.deepEqual(h.getActiveTools(), initialTools);
 	});
 
 	it("reconciles member posts before advancing the coordinator cursor so no @mention is skipped", async (t) => {
@@ -268,7 +311,7 @@ describe("swarm controller lifecycle and tool swapping", () => {
 		await Promise.all([h.controller.end("first"), h.controller.end("second")]);
 		assert.equal(h.controller.isActive(), false);
 		assert.equal(existsSync(dir), false, "the swarm directory is removed exactly once");
-		assert.deepEqual(h.getActiveTools(), ["read", "write", "subagent", "subagent_status", "subagent_message", "swarm"]);
+		assert.equal(h.setActiveToolsCalls(), 0);
 		// A new generation can start again cleanly afterwards.
 		const again = await h.controller.start(h.ctx, { title: "C" });
 		assert.equal(again.active, true);
@@ -482,7 +525,11 @@ describe("swarm controller lifecycle and tool swapping", () => {
 		);
 
 		const now = Date.now();
-		assert.equal(isIdleSince(projectDir, now + 10_000, now), false);
+		assert.deepEqual(
+			await pruneStaleProjectRoots(h.configPath, { now: now + PROJECT_ROOT_MAX_AGE_MS + 10_000, referenced: new Set() }),
+			[],
+			"active swarm dir prevents stale project pruning",
+		);
 		sweepProjectDurableDirs(getSubagentsRoot(h.configPath), { now });
 		assert.equal(existsSync(activeSwarmDir), true, "active swarm dir survives sweep");
 		assert.equal(existsSync(deadSwarmDir), false, "dead-owner swarm dir is swept cleanly");
@@ -721,5 +768,287 @@ describe("swarm controller lifecycle and tool swapping", () => {
 		assert.notEqual(forcedEnd.isError, true);
 		assert.equal(h.controller.isActive(), false);
 		assert.match(forcedEnd.content[0].text, /Emergency stop/u);
+	});
+});
+
+describe("swarm Esc clean abort regressions", () => {
+	it("prevents a settling worker with deferred @verifier + swarm_spawn from resurrecting Swarm after end() and allows clean restart", async (t) => {
+		const h = await createHarness(t, { useMonitor: true });
+		t.after(() => monitor.clear());
+		await h.controller.start(h.ctx, { title: "Esc settling" });
+		await h.controller.addMember({ name: "builder", brief: "Edit module", isolation: "worktree" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+		const builderLaunch = h.launched[0]!;
+
+		// Worker posts @verifier and queues a helper request while still running in worktree.
+		await appendBoardPost(swarmDir, { from: "builder", text: "@verifier [done] patch ready" });
+		await writeSpawnRequest(swarmDir, { from: "builder", name: "helper-a", role: "researcher", brief: "Audit" });
+		await h.controller.reconcileBoard();
+		assert.equal(h.launched.length, 1);
+
+		// Esc ends Swarm immediately (synchronously clears active state & monitor rows).
+		const endPromise = h.controller.end("Cancelled by user (Escape).");
+		assert.equal(h.controller.isActive(), false, "end() clears active synchronously before awaits");
+		assert.equal(monitor.getRuns().length, 0, "monitor rows cleared synchronously on end()");
+		await endPromise;
+		assert.equal(existsSync(swarmDir), false);
+
+		// Settling worker finishes late -> must NOT launch @verifier, helper, or send any wake/stall.
+		const sentBefore = h.sentMessages.length;
+		builderLaunch.options.onSettled?.({ ...settledOk(builderLaunch), integrationStatus: "integrated", integrationApplied: true });
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(h.launched.length, 1, "settling worker cannot launch @verifier or helper after end()");
+		assert.equal(h.sentMessages.length, sentBefore, "zero wake/stall messages after Esc end()");
+
+		// Safe restart after Esc gets a fresh swarmDir and ignores any late callback from generation 1.
+		const restarted = await h.controller.start(h.ctx, { title: "Fresh after Esc" });
+		assert.equal(restarted.active, true);
+		assert.notEqual(h.controller.getSwarmDir(), swarmDir);
+		builderLaunch.options.onSettled?.({ ...settledOk(builderLaunch), integrationStatus: "integrated", integrationApplied: true });
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(h.launched.length, 1, "stale generation-1 settlement cannot touch restarted Swarm");
+		await h.controller.end();
+	});
+
+	it("stops spawning remaining shards when signal aborts during addMember", async (t) => {
+		const ac = new AbortController();
+		const h = await createHarness(t, {
+			onStartBackground: () => { ac.abort(); },
+		});
+		await h.controller.start(h.ctx, { title: "Shard abort" });
+		const added = await h.controller.addMember(
+			{ name: "slice", brief: "Work slices", tasks: ["Slice A", "Slice B", "Slice C"] },
+			h.ctx,
+			ac.signal,
+		);
+		assert.equal(h.launched.length, 1, "only shard-1 started before signal aborted");
+		assert.ok(added.failures.some((f) => /@slice-2.*Cancelled/u.test(f)));
+		assert.ok(added.failures.some((f) => /@slice-3.*Cancelled/u.test(f)));
+
+		// Pre-aborted start / add / post reject without mutating state.
+		await assert.rejects(h.controller.addMember({ name: "extra", brief: "Nope" }, h.ctx, ac.signal), /cancelled/iu);
+		await assert.rejects(h.controller.postAsCoordinator("hello", "main", h.ctx, { signal: ac.signal }), /cancelled/iu);
+	});
+
+	it("cleans up retired-thread member sessionDir during end()", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Retired session cleanup" });
+		await h.controller.addMember({ name: "builder", brief: "Build" }, h.ctx);
+
+		const sessionsRoot = join(getProjectRoot(h.configPath, h.root), "sessions");
+		const privateDir = await createOwnedTempDir(sessionsRoot, "pi-subagent-session-");
+		const sid = "sess-retired-cleanup";
+		await writeFile(join(privateDir, `2026-01-01T00-00-00Z_${sid}.jsonl`), JSON.stringify({ type: "session", id: sid, cwd: h.root }) + "\n", "utf8");
+
+		// Settle turn 1 so member retains privateDir, then re-wake turn 2 and mark the underlying thread retired.
+		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!, { sessionId: sid, sessionDir: privateDir }));
+		await new Promise((r) => setTimeout(r, 25));
+		await h.controller.postAsCoordinator("@builder second turn", "main", h.ctx);
+		await new Promise((r) => setTimeout(r, 25));
+		const turn2RunId = h.launched[1]!.runId;
+		h.runtime.threads.set(turn2RunId, { id: turn2RunId, retired: true } as unknown as SubagentThread);
+
+		assert.equal(existsSync(privateDir), true);
+		await h.controller.end("Esc abort");
+		assert.equal(existsSync(privateDir), false, "member.sessionDir is removed even when its active thread was already retired");
+	});
+});
+
+describe("swarm-wake reliability regressions", () => {
+	it("SW-1: never drops an out-of-order deferred worktree post (#3) after a newer shared post (#4) woke coordinator", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Out-of-order wake" });
+		await h.controller.addMember({ name: "worker-1", brief: "Edit code", isolation: "worktree" }, h.ctx);
+		await h.controller.addMember({ name: "researcher-1", role: "researcher", brief: "Audit docs" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+		const workerLaunch = h.launched[0]!;
+
+		// #3 posted by active worktree worker (deferred until settlement).
+		const p3 = await appendBoardPost(swarmDir, { from: "worker-1", text: "@coordinator [done] worktree edits done" });
+		// #4 posted by shared researcher (wakes coordinator immediately).
+		const p4 = await appendBoardPost(swarmDir, { from: "researcher-1", text: "@coordinator [done] audit complete" });
+		await h.controller.reconcileBoard();
+
+		assert.ok(h.sentMessages.some((m) => m.customType === "swarm-wake" && m.details?.seqs?.includes(p4.seq)));
+		assert.equal(h.sentMessages.some((m) => m.customType === "swarm-wake" && m.details?.seqs?.includes(p3.seq)), false);
+
+		// Now worker-1 settles cleanly -> #3 MUST still wake coordinator even though #4 > #3 already woke it!
+		workerLaunch.options.onSettled?.({ ...settledOk(workerLaunch), integrationStatus: "integrated", integrationApplied: true });
+		await new Promise((r) => setTimeout(r, 35));
+
+		assert.ok(
+			h.sentMessages.some((m) => m.customType === "swarm-wake" && m.details?.seqs?.includes(p3.seq) && /worktree edits done/u.test(m.content)),
+			"deferred post #3 still fires swarm-wake after #4 already woke coordinator",
+		);
+	});
+
+	it("SW-2 & SW-6: holds swarm-wake across compaction, flushes on session_compact, discards on end(), and respects suppressCompletions", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Compaction safety" });
+		await h.controller.addMember({ name: "researcher-1", role: "researcher", brief: "Audit" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+
+		// Hold during compaction -> flush on session_compact.
+		await h.emit("session_before_compact");
+		await appendBoardPost(swarmDir, { from: "researcher-1", text: "@coordinator [done] finding 1" });
+		await h.controller.reconcileBoard();
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 0, "wake held while compacting");
+
+		await h.emit("session_compact");
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 1, "held wake flushed after session_compact");
+
+		// Respect runtime.suppressCompletions (Esc in-flight).
+		h.runtime.suppressCompletions = true;
+		await appendBoardPost(swarmDir, { from: "researcher-1", text: "@coordinator [done] suppressed finding" });
+		await h.controller.reconcileBoard();
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 1, "suppressed while suppressCompletions=true");
+		h.runtime.suppressCompletions = false;
+
+		// Hold during compaction -> aborted session_compact_failed discards held notices (no triggerTurn: true),
+		// while non-aborted session_compact_failed still flushes held notices.
+		await h.emit("session_before_compact");
+		await appendBoardPost(swarmDir, { from: "researcher-1", text: "@coordinator [done] finding aborted compact" });
+		await h.controller.reconcileBoard();
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 1);
+		await h.emit("session_compact_failed", { aborted: true });
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 1, "aborted compaction discards held notices");
+
+		await h.emit("session_before_compact");
+		await appendBoardPost(swarmDir, { from: "researcher-1", text: "@coordinator [done] finding retryable compact error" });
+		await h.controller.reconcileBoard();
+		await h.emit("session_compact_failed", { aborted: false });
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 2, "non-aborted compaction failure still flushes held notices");
+
+		// Hold during compaction then end() before session_compact -> nothing flushes.
+		await h.emit("session_before_compact");
+		await appendBoardPost(swarmDir, { from: "researcher-1", text: "@coordinator [done] finding 2" });
+		await h.controller.reconcileBoard();
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 2);
+		await h.controller.end("Ended mid-compaction");
+		await h.emit("session_compact");
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 2, "end() discards held compaction notices");
+	});
+
+	it("SW-4: retries unconfirmed streaming wake once on agent_settled(aborted:false), never loops, never retries on aborted:true/message_end or during agent_settled", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Delivery confirmation" });
+		await h.controller.addMember({ name: "researcher-1", role: "researcher", brief: "Audit" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+
+		// Streaming turn starts -> wake arrives while streaming, then clearQueue wipes it before agent_end.
+		await h.emit("agent_start");
+		const p = await appendBoardPost(swarmDir, { from: "researcher-1", text: "@coordinator [done] wiped by Alt+Up" });
+		await h.controller.reconcileBoard();
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 1);
+		await h.emit("agent_end");
+
+		// aborted: true must NEVER retry.
+		await h.emit("agent_settled", { aborted: true });
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 1);
+
+		// aborted: false without message_end retries ONCE with retry: true.
+		await h.emit("agent_settled", { aborted: false });
+		const wakes = h.sentMessages.filter((m) => m.customType === "swarm-wake");
+		assert.equal(wakes.length, 2);
+		assert.equal(wakes[1]?.details?.retry, true);
+		assert.deepEqual(wakes[1]?.details?.seqs, [p.seq]);
+
+		// A second agent_settled without message_end must NOT loop.
+		await h.emit("agent_settled", { aborted: false });
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 2);
+
+		// Wake dispatched after agent_end (e.g., while an earlier async agent_settled handler yielded) must NOT trigger a duplicate retry.
+		await h.emit("agent_start");
+		await h.emit("agent_end");
+		await appendBoardPost(swarmDir, { from: "researcher-1", text: "@coordinator [done] arrived during agent_settled" });
+		await h.controller.reconcileBoard();
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 3);
+		await h.emit("agent_settled", { aborted: false });
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 3, "post-agent_end wake is not retried as duplicate");
+
+		// A fresh streaming wake confirmed via message_end emits ZERO retries.
+		await h.emit("agent_start");
+		const p2 = await appendBoardPost(swarmDir, { from: "researcher-1", text: "@coordinator [done] delivered ok" });
+		await h.controller.reconcileBoard();
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 4);
+		await h.emit("message_end", { message: { role: "custom", customType: "swarm-wake", details: { seqs: [p2.seq] } } });
+		await h.emit("agent_end");
+		await h.emit("agent_settled", { aborted: false });
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 4, "confirmed wake never retries");
+	});
+
+	it("rejects postAsCoordinator cleanly when swarm.end() lands while queued on board sync", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Queued post abort" });
+		await h.controller.addMember({ name: "builder", brief: "Build" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+
+		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!));
+		await new Promise((r) => setTimeout(r, 25));
+
+		// Queue post #1 (holds withBoardSync while posting/waking) and post #2 behind it, then end() immediately.
+		const post1 = h.controller.postAsCoordinator("@builder step 1", "main", h.ctx);
+		const post2Check = assert.rejects(
+			h.controller.postAsCoordinator("step 2 after end", "main", h.ctx),
+			/Swarm ended before post could be written/u,
+		);
+		const endPromise = h.controller.end("Esc while post queued");
+		await Promise.allSettled([post1, endPromise]);
+		await post2Check;
+		assert.equal(h.controller.isActive(), false);
+		assert.equal(existsSync(swarmDir), false);
+	});
+
+	it("SW-5: wakes @coordinator immediately on active worktree [blocked] while keeping @verifier deferred until settlement", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Blocked urgent wake" });
+		await h.controller.addMember({ name: "builder", brief: "Implement", isolation: "worktree" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+		const launchesBefore = h.launched.length;
+
+		const blocked = await appendBoardPost(swarmDir, { from: "builder", text: "@coordinator @verifier [blocked] missing API credential" });
+		await h.controller.reconcileBoard();
+
+		const coordWakes = h.sentMessages.filter((m) => m.customType === "swarm-wake" && m.details?.seqs?.includes(blocked.seq));
+		assert.equal(coordWakes.length, 1, "@coordinator wakes immediately on [blocked]");
+		assert.equal(h.launched.length, launchesBefore, "@verifier stays deferred until worktree settlement");
+
+		// Clean settlement flushes @verifier without re-waking @coordinator.
+		h.launched[0]!.options.onSettled?.({ ...settledOk(h.launched[0]!), integrationStatus: "integrated", integrationApplied: true });
+		await new Promise((r) => setTimeout(r, 35));
+		assert.equal(h.launched.at(-1)?.options.label, "@verifier", "@verifier wakes once worktree settles cleanly");
+		assert.equal(
+			h.sentMessages.filter((m) => m.customType === "swarm-wake" && m.details?.seqs?.includes(blocked.seq)).length,
+			1,
+			"@coordinator is not woken a second time on settlement",
+		);
+	});
+
+	it("SW-3: safety-net fallback poll catches board appends when fs.watch errors and stops cleanly on end()", async (t) => {
+		let errorHandler: (() => void) | undefined;
+		let closed = 0;
+		const fakeWatch = () => ({
+			on(ev: string, fn: () => void) { if (ev === "error") errorHandler = fn; return this; },
+			unref() { return this; },
+			close() { closed++; },
+		});
+		const h = await createHarness(t, { pollIntervalMs: 25, watchFn: fakeWatch });
+		await h.controller.start(h.ctx, { title: "Poll fallback" });
+		await h.controller.addMember({ name: "researcher-1", role: "researcher", brief: "Watch board" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+
+		// Simulate fs.watch erroring (never fires change events) -> safety-net poll catches the append!
+		errorHandler?.();
+		await appendBoardPost(swarmDir, { from: "researcher-1", text: "@coordinator [done] caught by poll" });
+		for (let i = 0; i < 40 && !h.sentMessages.some((m) => m.customType === "swarm-wake" && /caught by poll/u.test(m.content)); i++) {
+			await new Promise((r) => setTimeout(r, 20));
+		}
+		assert.ok(h.sentMessages.some((m) => m.customType === "swarm-wake" && /caught by poll/u.test(m.content)));
+
+		await h.controller.end("Done");
+		assert.ok(closed >= 2, "watchers closed on end()");
+		const afterEnd = h.sentMessages.length;
+		await new Promise((r) => setTimeout(r, 60));
+		assert.equal(h.sentMessages.length, afterEnd, "poll timer stops cleanly on end()");
 	});
 });

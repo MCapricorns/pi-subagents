@@ -1,30 +1,19 @@
-/** Parent-side Swarm coordinator tools (`swarm`, `swarm_post`, `swarm_board`). */
-
-import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+/** Parent-side Swarm coordinator tools (`swarm`, `swarm_post`, `swarm_board`) and automatic fan-out escalation. */
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { errorMessage } from "../configuration/config.ts";
-import { boardReadParams, optBool, optStr, reqStr, stringEnum } from "../configuration/schema.ts";
-import { MAX_CONCURRENT_SUBAGENTS } from "../execution/background.ts";
-import { formatRetainedWorktreeNote } from "../presentation/format.ts";
-import { cleanDisplayText, formatTaskSummary } from "../presentation/monitor.ts";
+import { createSerialQueue, errorMessage } from "../storage/fs.ts";
+import { boardReadParams, optBool, optEnum, optStr, reqStr, stringEnum } from "../core/config.ts";
+import { formatRetainedWorktreeNote, formatTaskSummary, resolveRunLabels } from "../core/monitor.ts";
+import { MAX_CONCURRENT_SUBAGENTS } from "../agents/roles.ts";
+import { renderToolResult, toolReply, type EscalationTask, type SwarmEscalation, type SwarmEscalationResult } from "../agents/tools.ts";
 import { formatBoardPage, normalizeChannelName, normalizeMemberName } from "./board.ts";
 import { SWARM_INACTIVE_HINT, type SwarmController } from "./controller.ts";
 
-const optEnum = <T extends readonly string[]>(values: T, description: string) => Type.Optional(stringEnum(values, { description }));
-
-const PlanThreadSchema = Type.Object({
-	id: reqStr("Short thread identifier (e.g. T1)."), title: reqStr("Thread title."), goal: reqStr("Thread goal or deliverable."),
-	members: Type.Array(Type.String({ minLength: 1 }), { description: "Assigned member names." }),
-	status: optEnum(["pending", "in_progress", "verifying", "done", "blocked"] as const, "Optional progress status for this thread."),
-});
-
+const PlanThreadSchema = Type.Object({ id: reqStr("Short thread identifier (e.g. T1)."), title: reqStr("Thread title."), goal: reqStr("Thread goal or deliverable."), members: Type.Array(Type.String({ minLength: 1 }), { description: "Assigned member names." }), status: optEnum(["pending", "in_progress", "verifying", "done", "blocked"] as const, "Optional progress status for this thread.") });
 const SwarmParams = Type.Object({
-	action: stringEnum(["start", "end", "title", "add", "model", "models", "retire", "channel", "status"] as const, {
-		description: "Swarm control action: start (activate Swarm mode; a subagent fan-out of 3+ runs does this automatically), title (set title/goal/plan), add (spawn member or sharded group), model (switch waiting/failed member model, optionally resume: true), models (list selectable models), retire (stop and remove member), channel (create/subscribe/unsubscribe/list/archive), status (overview, or pass name for one member), or end (optionally post summary [done], stop Swarm, and restore normal subagent tools).",
-	}),
-	title: optStr('Swarm title (action: "start" or "title").'),
-	goal: optStr('High-level swarm goal (action: "start" or "title").'),
+	action: stringEnum(["start", "end", "title", "add", "model", "models", "retire", "channel", "status"] as const, { description: "Swarm control action: start (activate Swarm mode; a subagent fan-out of 3+ runs does this automatically), title (set title/goal/plan), add (spawn member or sharded group), model (switch waiting/failed member model, optionally resume: true), models (list selectable models), retire (stop and remove member), channel (create/subscribe/unsubscribe/list/archive), status (overview, or pass name for one member), or end (optionally post summary [done] and close Swarm)." }),
+	title: optStr('Swarm title (action: "start" or "title").'), goal: optStr('High-level swarm goal (action: "start" or "title").'),
 	threads: Type.Optional(Type.Array(PlanThreadSchema, { description: 'Structured plan threads shown in /swarm board (action: "start" or "title").' })),
 	name: optStr('Member name (lowercase ^[a-z][a-z0-9-]{0,31}$; not "coordinator" or "all"). Also filters action: "status".'),
 	role: optEnum(["worker", "researcher", "verifier"] as const, 'Member role (action: "add"; default: "worker"). "verifier" is the mandatory read-only nitpicker (defaults to worker\'s strongest mode); "researcher" is read-only research.'),
@@ -41,118 +30,114 @@ const SwarmParams = Type.Object({
 	summary: optStr('For action: "end": post a final [done] summary before ending Swarm.'),
 	force: optBool('For action: "end": end even if worker deliverables have not yet been reviewed by the verifier.'),
 	op: optEnum(["create", "subscribe", "unsubscribe", "list", "archive"] as const, 'Channel operation (action: "channel").'),
-	channel: optStr('Channel name (action: "channel").'),
-	topic: optStr('Channel topic (action: "channel", op: "create").'),
+	channel: optStr('Channel name (action: "channel").'), topic: optStr('Channel topic (action: "channel", op: "create").'),
 });
+const fail = (text: string) => toolReply(text, {}, true);
+const roleFor = (agent: string): "worker" | "researcher" => (agent === "worker" ? "worker" : "researcher");
+const nextMemberName = (taken: Set<string>, role: string): string => { let i = 1; while (taken.has(`${role}-${i}`)) i++; const n = `${role}-${i}`; taken.add(n); return n; };
 
-const extractText = (result: { content?: unknown }, expanded: boolean): string =>
-	((result.content ?? []) as Array<{ type: string; text?: string }>)
-		.map((p) => ((!expanded || p.type === "text") && typeof p.text === "string" ? p.text : ""))
-		.join(expanded ? "\n" : " ");
-
-const renderResultFor = (label: string) => (result: { content?: unknown }, options: { expanded?: boolean }, theme: Theme): Text =>
-	options.expanded
-		? new Text(cleanDisplayText(extractText(result, true)), 0, 0)
-		: new Text(theme.fg("toolTitle", theme.bold(label)) + theme.fg("dim", formatTaskSummary(extractText(result, false).trim().split("\n").find((l) => l.trim()) ?? "(no output)", 72, false)), 0, 0);
-
-const fail = (text: string) => ({ content: [{ type: "text" as const, text }], details: {}, isError: true as const });
-const ok = <D>(text: string, details: D, isError = false) => ({ content: [{ type: "text" as const, text }], details, ...(isError ? { isError: true as const } : {}) });
+export function createSwarmEscalator(controller: SwarmController, options: { userGoal?: () => string | undefined } = {}): SwarmEscalation {
+	const serialize = createSerialQueue();
+	type EscalatedMember = Awaited<ReturnType<SwarmController["addMember"]>>["members"][number];
+	return {
+		escalate: (ctx: ExtensionContext, tasks: readonly EscalationTask[], signal?: AbortSignal): Promise<SwarmEscalationResult> => serialize(async () => {
+			if (signal?.aborted) return { started: false, startError: "escalation cancelled", members: [], failures: [] };
+			const started = !controller.isActive(), labels = resolveRunLabels(tasks.map(({ task, cwd }) => ({ task, cwd })), { maxWidth: 40 });
+			const taken = new Set(started ? [] : controller.getSnapshot().members.map((m) => m.name)), names = tasks.map((t) => nextMemberName(taken, roleFor(t.agent)));
+			if (started) {
+				const goal = options.userGoal?.()?.trim();
+				try { await controller.start(ctx, { ...(goal ? { goal: formatTaskSummary(goal, 240, false) } : {}), threads: tasks.map((t, i) => ({ id: `T${i + 1}`, title: labels[i] || `Task ${i + 1}`, goal: formatTaskSummary(t.task, 96, false), members: [names[i]!] })) }, signal); }
+				catch (error) { return { started: false, startError: errorMessage(error), members: [], failures: [] }; }
+			}
+			const members: EscalatedMember[] = [], failures: string[] = []; let autoVerifier: EscalatedMember | undefined;
+			for (const [i, task] of tasks.entries()) {
+				if (signal?.aborted) break;
+				const role = roleFor(task.agent), name = names[i]!;
+				try { const added = await controller.addMember({ name, role, brief: task.task, cwd: task.cwd, ...(role === "worker" && task.isolation ? { isolation: task.isolation } : {}) }, ctx, signal); members.push(...added.members); failures.push(...added.failures); autoVerifier ??= added.autoVerifier; }
+				catch (error) { failures.push(`@${name}: ${errorMessage(error)}`); }
+			}
+			if (started && (signal?.aborted || members.length === 0)) {
+				await controller.end(signal?.aborted ? "Auto-escalation cancelled." : "Auto-escalation added no members.").catch(() => undefined);
+				return { started: false, startError: signal?.aborted ? "escalation cancelled" : `no swarm member started (${failures.join("; ") || "no reason reported"})`, members: [], failures };
+			}
+			return { started, members, failures, ...(autoVerifier ? { autoVerifier } : {}) };
+		}),
+	};
+}
 
 export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController): void {
 	pi.registerTool({
 		name: "swarm", label: "Swarm", defaultActive: true, exposure: "model-only", executionMode: "sequential",
 		description: 'Start or manage a multi-agent Swarm over a shared board. `subagent` escalates to Swarm automatically once a call would leave 3+ runs live; call action: "start" by hand only to set up the board (title, goal, threads) before any member exists. Every Swarm keeps a nitpicking verifier (auto-added with the first member). Other actions (title, add, model, retire, channel, status, end) require an active Swarm.',
 		promptSnippet: "Start or manage a multi-agent Swarm (shared board, named workers, verifiers) for heavy multi-stream tasks",
-		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-		parameters: SwarmParams,
-		async execute(_id, params, _sig, _upd, ctx) {
+		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }, parameters: SwarmParams,
+		async execute(_id, params, signal, _upd, ctx) {
 			controller.setContext(ctx);
 			try {
-				if (params.action === "models") return ok(controller.listModels(ctx, { all: params.all }), { all: Boolean(params.all) });
+				if (params.action === "models") return toolReply(controller.listModels(ctx, { all: params.all }), { all: Boolean(params.all) });
 				if (params.action === "start") {
-					const alreadyActive = controller.isActive();
-					const snap = await controller.start(ctx, { title: params.title, goal: params.goal, threads: params.threads });
-					return ok(alreadyActive ? `Swarm mode is already active.\n${controller.formatCompactStatus()}` : `Swarm mode started: ${snap.title}${snap.goal ? ` — ${snap.goal}` : ""}. Tools swarm_post and swarm_board are now active; normal subagent tools are paused until swarm({ action: "end" }) or /swarm end. Add members with swarm({ action: "add", ... }).`, { snapshot: snap, alreadyActive });
+					const alreadyActive = controller.isActive(), snap = await controller.start(ctx, { title: params.title, goal: params.goal, threads: params.threads }, signal);
+					return toolReply(alreadyActive ? `Swarm mode is already active.\n${controller.formatCompactStatus()}` : `Swarm mode started: ${snap.title}${snap.goal ? ` — ${snap.goal}` : ""}. Use swarm_post and swarm_board alongside your normal tools; add members with swarm({ action: "add", ... }).`, { snapshot: snap, alreadyActive });
 				}
 				if (!controller.isActive()) return fail(SWARM_INACTIVE_HINT);
 				switch (params.action) {
 					case "end": {
-						const unverified = !params.force ? controller.getUnverifiedWorkerReason() : undefined;
-						if (unverified) return fail(unverified);
+						const unverified = !params.force ? controller.getUnverifiedWorkerReason() : undefined; if (unverified) return fail(unverified);
 						const rawSummary = params.summary?.trim();
 						if (rawSummary) await controller.postAsCoordinator(/\[done\]/iu.test(rawSummary) ? rawSummary : `[done] ${rawSummary}`, undefined, ctx, { noWake: true });
 						const snap = controller.getSnapshot(), memberCount = snap.members.length, summary = await controller.end("Ended by swarm tool.");
 						const retainedNote = formatRetainedWorktreeNote(summary.retainedIntegration, summary.recoveryPaths);
-						const notes = [
-							...(rawSummary ? [`Summary: ${rawSummary}`] : []),
-							...(summary.stoppedMembers.length ? [`Stopped active members: ${summary.stoppedMembers.join(", ")}.`] : []),
-							...(retainedNote ? [retainedNote] : []),
-							...(summary.pendingIntegration.length ? [`Worktree integration still finalizing for ${summary.pendingIntegration.join(", ")}.`] : []),
-						];
-						return ok([`Swarm mode ended (${snap.title}, #${snap.head} post${snap.head === 1 ? "" : "s"}, ${memberCount} member${memberCount === 1 ? "" : "s"}); normal subagent tools restored.`, ...notes].join("\n"), { endedTitle: snap.title, head: snap.head, memberCount, ...summary });
+						const notes = [rawSummary && `Summary: ${rawSummary}`, summary.stoppedMembers.length && `Stopped active members: ${summary.stoppedMembers.join(", ")}.`, retainedNote, summary.pendingIntegration.length && `Worktree integration still finalizing for ${summary.pendingIntegration.join(", ")}.`].filter((v): v is string => Boolean(v));
+						return toolReply([`Swarm mode ended (${snap.title}, #${snap.head} post${snap.head === 1 ? "" : "s"}, ${memberCount} member${memberCount === 1 ? "" : "s"}).`, ...notes].join("\n"), { endedTitle: snap.title, head: snap.head, memberCount, ...summary });
 					}
-					case "title": {
-						const snap = await controller.setTitleAndPlan({ title: params.title, goal: params.goal, threads: params.threads }), n = snap.threads.length;
-						return ok(`Updated swarm plan: ${snap.title}${snap.goal ? ` — ${snap.goal}` : ""}${n ? ` (${n} thread${n === 1 ? "" : "s"})` : ""}`, { snapshot: snap });
-					}
+					case "title": { const snap = await controller.setTitleAndPlan({ title: params.title, goal: params.goal, threads: params.threads }), n = snap.threads.length; return toolReply(`Updated swarm plan: ${snap.title}${snap.goal ? ` — ${snap.goal}` : ""}${n ? ` (${n} thread${n === 1 ? "" : "s"})` : ""}`, { snapshot: snap }); }
 					case "add": {
 						if (!params.name?.trim()) return fail('action: "add" requires name.');
 						if (!params.brief?.trim()) return fail('action: "add" requires a non-empty brief.');
 						const { name, role, brief, tasks, cwd, isolation, channels, fork, model, thinking } = params;
-						const added = await controller.addMember({ name, role, brief, tasks, cwd, isolation, channels, fork, model, thinking }, ctx);
+						const added = await controller.addMember({ name, role, brief, tasks, cwd, isolation, channels, fork, model, thinking }, ctx, signal);
 						const text = `Added ${added.members.map((m) => `@${m.name} [${m.role}]`).join(", ")} (brief posted at ${added.posts.map((p) => `#${p.seq}`).join(", ")}).`
 							+ (added.failures.length ? `\nStartup failures:\n- ${added.failures.join("\n- ")}` : "")
 							+ (added.autoVerifier ? `\nStanding verifier @${added.autoVerifier.name} joined (read-only, role verifier, idle until you or an author tag it): every swarm keeps a nitpicking reviewer.` : "");
-						return ok(text, added, added.failures.length === added.members.length);
+						return toolReply(text, added, added.failures.length === added.members.length);
 					}
 					case "model": {
 						if (!params.name?.trim()) return fail('action: "model" requires name.');
-						const member = await controller.switchMemberModel({ name: params.name, model: params.model, thinking: params.thinking, resume: params.resume }, ctx);
-						return ok(`Updated @${member.name} model to ${member.model ?? "role default"}${member.thinking ? ` (thinking: ${member.thinking})` : ""}${params.resume ? ` and woke @${member.name} to resume.` : `. Post @${member.name} on the board to wake it on the new model.`}`, { member, resumed: Boolean(params.resume) });
+						const m = await controller.switchMemberModel({ name: params.name, model: params.model, thinking: params.thinking, resume: params.resume }, ctx, signal);
+						return toolReply(`Updated @${m.name} model to ${m.model ?? "role default"}${m.thinking ? ` (thinking: ${m.thinking})` : ""}${params.resume ? ` and woke @${m.name} to resume.` : `. Post @${m.name} on the board to wake it on the new model.`}`, { member: m, resumed: Boolean(params.resume) });
 					}
-					case "retire": {
-						if (!params.name?.trim()) return fail('action: "retire" requires name.');
-						const member = await controller.retireMember(params.name);
-						return ok(`Retired @${member.name} (name cannot be reused).`, { member });
-					}
+					case "retire": { if (!params.name?.trim()) return fail('action: "retire" requires name.'); const member = await controller.retireMember(params.name); return toolReply(`Retired @${member.name} (name cannot be reused).`, { member }); }
 					case "channel":
 						if (!params.op) return fail('action: "channel" requires op (create|subscribe|unsubscribe|list|archive).');
-						return ok(await controller.channelOp({ op: params.op, channel: params.channel, topic: params.topic, name: params.name }), { op: params.op, channel: params.channel });
-					case "status": {
-						const res = await controller.status(params.name);
-						return ok(res.text, { snapshot: res.snapshot });
-					}
+						return toolReply(await controller.channelOp({ op: params.op, channel: params.channel, topic: params.topic, name: params.name }), { op: params.op, channel: params.channel });
+					case "status": { const res = await controller.status(params.name); return toolReply(res.text, { snapshot: res.snapshot }); }
 				}
 			} catch (error) { return fail(errorMessage(error)); }
 		},
 		renderCall: (args, theme) => new TruncatedText(theme.fg("toolTitle", theme.bold("swarm ")) + theme.fg("accent", [args.action, args.name ? `@${args.name}` : undefined, args.op, args.channel ? `#${args.channel}` : undefined].filter(Boolean).join(" ") || "…")),
-		renderResult: renderResultFor("swarm "),
+		renderResult: renderToolResult("swarm ", 72),
 	});
 
 	pi.registerTool({
-		name: "swarm_post", label: "Swarm Post", defaultActive: false, exposure: "model-only", executionMode: "sequential",
+		name: "swarm_post", label: "Swarm Post", defaultActive: true, exposure: "model-only", executionMode: "sequential",
 		description: "Post a message to the Swarm board as coordinator. Mention @name, @#channel, or @all to wake target members. Post [done] <summary> without @ mentions to mark the swarm complete and silence stall alerts.",
 		promptSnippet: "Post a message to the Swarm board as coordinator",
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		parameters: Type.Object({ text: reqStr("Message to post on the board."), channel: optStr('Target channel name (default: "main").') }),
-		async execute(_id, params, _sig, _upd, ctx) {
+		async execute(_id, params, signal, _upd, ctx) {
 			if (!controller.isActive()) return fail(SWARM_INACTIVE_HINT);
 			try {
-				const res = await controller.postAsCoordinator(params.text, params.channel, ctx);
-				const notes = [
-					...(res.wokeMembers.length ? [`woke ${res.wokeMembers.map((m) => `@${m}`).join(", ")}`] : []),
-					...(res.queuedMembers.length ? [`queued ${res.queuedMembers.map((m) => `@${m}`).join(", ")}`] : []),
-					...(res.markedDone ? ['swarm marked [done] — call swarm({ action: "end" }) to close the board'] : []),
-				];
-				return ok(`Posted #${res.post.seq} in #${res.post.channel}${notes.length ? ` (${notes.join("; ")})` : ""}${res.warnings.length ? `\nWarning: ${res.warnings.join("; ")}` : ""}`, res);
+				const res = await controller.postAsCoordinator(params.text, params.channel, ctx, { signal });
+				const notes = [res.wokeMembers.length && `woke ${res.wokeMembers.map((m) => `@${m}`).join(", ")}`, res.queuedMembers.length && `queued ${res.queuedMembers.map((m) => `@${m}`).join(", ")}`, res.markedDone && 'swarm marked [done] — call swarm({ action: "end" }) to close the board'].filter(Boolean);
+				return toolReply(`Posted #${res.post.seq} in #${res.post.channel}${notes.length ? ` (${notes.join("; ")})` : ""}${res.warnings.length ? `\nWarning: ${res.warnings.join("; ")}` : ""}`, res);
 			} catch (error) { return fail(errorMessage(error)); }
 		},
 		renderCall: (args, theme) => new TruncatedText(theme.fg("toolTitle", theme.bold("swarm_post ")) + theme.fg("accent", typeof args.channel === "string" && args.channel.trim() ? `#${args.channel.trim()} ` : "") + theme.fg("dim", typeof args.text === "string" ? formatTaskSummary(args.text, 72, false) : "")),
-		renderResult: renderResultFor("swarm_post "),
+		renderResult: renderToolResult("swarm_post ", 72),
 	});
 
 	pi.registerTool({
-		name: "swarm_board", label: "Swarm Board", defaultActive: false, exposure: "model-only", executionMode: "parallel",
+		name: "swarm_board", label: "Swarm Board", defaultActive: true, exposure: "model-only", executionMode: "parallel",
 		description: "Read paginated posts from the Swarm board. Do not poll — Pi wakes you automatically on @coordinator, @all, @#channel, or [stall].",
 		promptSnippet: "Read paginated Swarm board posts",
 		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -163,10 +148,10 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 			try {
 				const channel = params.channel ? normalizeChannelName(params.channel) : undefined, from = params.from ? normalizeMemberName(params.from) : undefined;
 				const res = await controller.readAsCoordinator({ ...params, channel, from });
-				return ok(formatBoardPage(res, { channel, from }), res);
+				return toolReply(formatBoardPage(res, { channel, from }), res);
 			} catch (error) { return fail(errorMessage(error)); }
 		},
 		renderCall: (args, theme) => new Text(theme.fg("toolTitle", theme.bold("swarm_board ")) + theme.fg("accent", args.seqs?.length ? `seqs ${args.seqs.map((s) => `#${s}`).join(",")}` : args.since !== undefined ? `since #${args.since}` : args.channel ? `#${args.channel}` : "all"), 0, 0),
-		renderResult: renderResultFor("swarm_board "),
+		renderResult: renderToolResult("swarm_board ", 72),
 	});
 }

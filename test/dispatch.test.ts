@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { rm } from "node:fs/promises";
 import { describe, it, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { SubagentsConfig } from "../src/configuration/config.ts";
-import { loadBuiltinAgents, type AgentConfig } from "../src/delegation/agents.ts";
-import { registerSubagentTool } from "../src/delegation/dispatch.ts";
-import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
-import { findDuplicateDispatch, type PhaseLeaseSource } from "../src/delegation/prompt.ts";
-import { buildResumePrompt, getSubagentsRoot } from "../src/execution/spawn.ts";
-import { createBackgroundDispatcher } from "../src/lifecycle/thread-lifecycle.ts";
-import { monitor } from "../src/presentation/monitor.ts";
+import { getSubagentsRoot } from "../src/storage/fs.ts";
+import type { SubagentsConfig } from "../src/core/config.ts";
+import { monitor } from "../src/core/monitor.ts";
+import { findDuplicateDispatch, loadBuiltinAgents, type AgentConfig, type PhaseLeaseSource } from "../src/agents/roles.ts";
+import { buildResumePrompt } from "../src/agents/runner.ts";
+import { createRuntime, type SubagentThread } from "../src/agents/runtime.ts";
+import { createBackgroundDispatcher } from "../src/agents/dispatcher.ts";
+import { registerSubagentTool } from "../src/agents/tools.ts";
 
 function source(partial: Partial<PhaseLeaseSource> = {}): PhaseLeaseSource {
 	return {

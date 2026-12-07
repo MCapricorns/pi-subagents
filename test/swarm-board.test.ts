@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
 	appendBoardPost,
+	assertChannelWritable,
 	BOARD_FILE_NAME,
 	DEFAULT_READ_MAX_BYTES,
 	findInvalidMentionWarnings,
@@ -84,6 +85,15 @@ describe("swarm mention parser and validation", () => {
 		assert.ok(warnings.some((w) => /@old-worker.*retired/u.test(w)));
 		assert.ok(warnings.some((w) => /@#archived-ch.*archived/u.test(w)));
 		assert.ok(warnings.some((w) => /unknown channel @#missing-ch/u.test(w)));
+	});
+
+	it("validates writable channels via shared assertChannelWritable", () => {
+		const channels = { main: {}, api: {}, old: { archived: true } };
+		assert.equal(assertChannelWritable("#API", channels), "api");
+		assert.throws(() => assertChannelWritable("Bad_Ch", channels), /Invalid channel name/u);
+		assert.throws(() => assertChannelWritable("missing", channels), /Unknown channel "#missing".*#main, #api/u);
+		assert.throws(() => assertChannelWritable("missing", channels, "Create it first."), /Create it first\./u);
+		assert.throws(() => assertChannelWritable("old", channels), /archived and read-only/u);
 	});
 });
 

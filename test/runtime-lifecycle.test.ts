@@ -4,12 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { BackgroundTaskQueue, MAX_CONCURRENT_SUBAGENTS } from "../src/execution/background.ts";
-import { getSubagentsRoot } from "../src/execution/spawn.ts";
-import type { CompletionMessageItem } from "../src/lifecycle/completion.ts";
-import { monitor } from "../src/presentation/monitor.ts";
-import { createRuntime } from "../src/lifecycle/runtime.ts";
-import { emptyUsage } from "../src/execution/run-control.ts";
+import { getSubagentsRoot } from "../src/storage/fs.ts";
+import { emptyUsage, monitor } from "../src/core/monitor.ts";
+import { MAX_CONCURRENT_SUBAGENTS } from "../src/agents/roles.ts";
+import { BackgroundTaskQueue } from "../src/agents/runner.ts";
+import { createRuntime, type CompletionMessageItem } from "../src/agents/runtime.ts";
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
 	let resolve!: () => void;
@@ -251,6 +250,46 @@ describe("completion delivery ownership", () => {
 			assert.deepEqual(sent[0]?.options, { deliverAs: "nextTurn", triggerTurn: false });
 			const content = sent[0]!.message.content as string;
 			assert.ok(content.indexOf("earlier completed") < content.indexOf("later completed"));
+		} finally {
+			await runtime.shutdown();
+			monitor.clear();
+			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
+		}
+	});
+
+	it("defers held completions to nextTurn without triggerTurn on aborted session_compact_failed, while still flushing on non-aborted failure", async () => {
+		const sent: Array<{ message: any; options: any }> = [];
+		const handlers = new Map<string, (event?: any) => void>();
+		const pi = {
+			getActiveTools: () => [],
+			getAllTools: () => [],
+			on: (event: string, cb: (event?: any) => void) => handlers.set(event, cb),
+			sendMessage: (message: unknown, options: unknown) => sent.push({ message, options }),
+		} as unknown as ExtensionAPI;
+		const configPath = join(tmpdir(), "pi-subagents-compact-abort-config.json");
+		const runtime = createRuntime(pi, configPath);
+		try {
+			handlers.get("session_before_compact")?.();
+			assert.equal(runtime.isCompacting, true);
+			runtime.sendCompletionGroup([completion("held-on-abort")]);
+			runtime.completionBatcher.push(completion("debounced-on-abort"));
+			assert.equal(sent.length, 0);
+
+			handlers.get("session_compact_failed")?.({ aborted: true, willRetry: false });
+			assert.equal(runtime.isCompacting, false);
+			assert.equal(sent.length, 1);
+			assert.deepEqual(sent[0]?.options, { deliverAs: "nextTurn", triggerTurn: false });
+			assert.match(sent[0]?.message.content, /held-on-abort completed/u);
+			assert.match(sent[0]?.message.content, /debounced-on-abort completed/u);
+
+			// Non-aborted compaction failure still flushes held completions with steer + triggerTurn: true.
+			handlers.get("session_before_compact")?.();
+			runtime.sendCompletionGroup([completion("held-on-error")]);
+			handlers.get("session_compact_failed")?.({ aborted: false, willRetry: false });
+			assert.equal(runtime.isCompacting, false);
+			assert.equal(sent.length, 2);
+			assert.deepEqual(sent[1]?.options, { deliverAs: "steer", triggerTurn: true });
+			assert.match(sent[1]?.message.content, /held-on-error completed/u);
 		} finally {
 			await runtime.shutdown();
 			monitor.clear();

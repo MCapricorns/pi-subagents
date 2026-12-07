@@ -4,16 +4,13 @@ import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/prom
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { cleanupLegacySubagentsRoot, formatBytes, measureDurableUsage, measureStorageUsage, noteAutomaticCleanupRun, runAutomaticCleanup, runStorageCleanup } from "../src/isolation/cleanup.ts";
-import { acquireDirectoryOccupancyLock, currentBootId, sweepProjectTempDirs } from "../src/isolation/temp-hygiene.ts";
+import { acquireDirectoryOccupancyLock, currentBootId, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, isPathInside, sweepProjectTempDirs, writeResultArtifact } from "../src/storage/fs.ts";
+import { cleanupLegacySubagentsRoot, formatBytes, getRecoveryManifestPath, measureDurableUsage, measureStorageUsage, noteAutomaticCleanupRun, persistRecoveryRecords, PROJECT_ROOT_MAX_AGE_MS, pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS, runAutomaticCleanup, runStorageCleanup } from "../src/storage/cleanup.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
-import { formatRuntimeCompletionBlock, markSessionSettled } from "../src/lifecycle/thread-shared.ts";
-import { emptyUsage, RunControl } from "../src/execution/run-control.ts";
-import { getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, writeResultArtifact, type SingleResult } from "../src/execution/spawn.ts";
-import { getRecoveryManifestPath, persistRecoveryRecords, pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS } from "../src/isolation/recovery.ts";
-import { PROJECT_ROOT_MAX_AGE_MS } from "../src/lifecycle/durable.ts";
-import { isPathInside } from "../src/isolation/worktree.ts";
+import { emptyUsage, type SingleResult } from "../src/core/monitor.ts";
+import { RunControl } from "../src/agents/runner.ts";
+import { createRuntime, formatRuntimeCompletionBlock, type SubagentThread } from "../src/agents/runtime.ts";
+import { markSessionSettled } from "../src/agents/dispatcher.ts";
 import { dirname } from "node:path";
 
 async function fixture(run: (configPath: string, cwd: string) => Promise<void>): Promise<void> {

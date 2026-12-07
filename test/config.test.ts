@@ -7,7 +7,7 @@ import { describe, it, type TestContext } from "node:test";
 import {
 	BUILTIN_AGENT_NAMES, DEFAULT_CONFIG, DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_RESULT_LINES,
 	initializeConfig, loadConfig, normalizeConfig, updateConfig,
-} from "../src/configuration/config.ts";
+} from "../src/core/config.ts";
 
 async function fixture(t: TestContext) {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-config-"));

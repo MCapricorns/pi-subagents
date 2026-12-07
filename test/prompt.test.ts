@@ -1,20 +1,21 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { AgentConfig } from "../src/delegation/agents.ts";
-import { loadBuiltinAgents } from "../src/delegation/agents.ts";
+import type { CodemodeMode } from "../src/agents/guard.ts";
 import {
 	DELEGATION_LEASE_SECTION,
 	DELEGATION_SECTION,
 	duplicateDispatchRemedy,
 	formatPhaseLeaseReceipt,
 	installDelegationSections,
+	loadBuiltinAgents,
+	type AgentConfig,
 	type PhaseLeaseSource,
-} from "../src/delegation/prompt.ts";
+} from "../src/agents/roles.ts";
 
 function renderSections(
 	agents: AgentConfig[],
 	leases: Iterable<PhaseLeaseSource> = [],
-	options?: { codemodeActive?: boolean; swarmAvailable?: boolean },
+	options?: { codemodeMode?: CodemodeMode; codemodeActive?: boolean; scriptToolName?: string; swarmAvailable?: boolean },
 ): string {
 	const sections: Record<string, string> = {};
 	installDelegationSections(sections, agents, leases, "", options);
@@ -87,6 +88,22 @@ describe("renderSections", () => {
 		const withBoth = renderSections(roles, [], { codemodeActive: true, swarmAvailable: true });
 		assert.ok(withBoth.length < 2_900, `directive with codemode+swarm is ${withBoth.length} characters`);
 		assert.match(withBoth, /call `subagent\*` and `swarm\*` tools directly, never inside `codemode`\./u);
+
+		const modeOff = renderSections(roles, [], { codemodeMode: "off" });
+		assert.equal(modeOff, directive);
+		assert.doesNotMatch(modeOff, /codemode/iu);
+
+		const modeOn = renderSections(roles, [], { codemodeMode: "on", scriptToolName: "codemode" });
+		assert.equal(modeOn, withCodemode);
+		assert.ok(modeOn.length < 2_900, `directive in codemode=on is ${modeOn.length} characters`);
+
+		const modeOnly = renderSections(roles, [], { codemodeMode: "only", scriptToolName: "codemode" });
+		assert.ok(modeOnly.length < 2_900, `directive in codemode=only is ${modeOnly.length} characters`);
+		assert.match(modeOnly, /Workspace tools run inside `codemode`; call `subagent\*` tools directly at top level, never inside `codemode`\./u);
+
+		const modeOnlySwarm = renderSections(roles, [], { codemodeMode: "only", scriptToolName: "codemode", swarmAvailable: true });
+		assert.ok(modeOnlySwarm.length < 2_900, `directive in codemode=only+swarm is ${modeOnlySwarm.length} characters`);
+		assert.match(modeOnlySwarm, /Workspace tools run inside `codemode`; call `subagent\*` and `swarm\*` tools directly at top level, never inside `codemode`\./u);
 
 		const workerOnly = renderSections([agent("worker")]);
 		assert.match(workerOnly, /- worker: worker description/u);

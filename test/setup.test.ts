@@ -9,9 +9,8 @@ import {
 	CURSOR_MARKER, KeybindingsManager, TUI_KEYBINDINGS, visibleWidth,
 	type Component, type Focusable, type TUI,
 } from "@earendil-works/pi-tui";
-import { DEFAULT_CONFIG, type SubagentsConfig } from "../src/configuration/config.ts";
-import { ensureDefaultConfig, runSetup } from "../src/configuration/setup.ts";
-import { promptSelectOne } from "../src/configuration/ui.ts";
+import { DEFAULT_CONFIG, type SubagentsConfig } from "../src/core/config.ts";
+import { ensureDefaultConfig, promptSelectOne, runSetup } from "../src/ui/setup.ts";
 
 const KEY = { enter: "\r", escape: "\x1b", down: "\x1b[B", up: "\x1b[A", pageDown: "\x1b[6~" };
 const theme = {

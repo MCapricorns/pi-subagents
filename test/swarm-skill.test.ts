@@ -50,7 +50,7 @@ describe("swarm member child extension", () => {
 		}
 	});
 
-	it("registers direct swarm_post and swarm_board tools and performs channel-validated round-trips", async (t) => {
+	it("registers model-only swarm_post and swarm_board tools and performs channel-validated round-trips", async (t) => {
 		const dir = await mkdtemp(join(tmpdir(), "pi-swarm-member-ext-"));
 		const prevDir = process.env.PI_SWARM_DIR;
 		const prevMember = process.env.PI_SWARM_MEMBER;
@@ -95,8 +95,8 @@ describe("swarm member child extension", () => {
 		} as unknown as ExtensionAPI);
 
 		assert.deepEqual([...tools.keys()].sort(), ["swarm_board", "swarm_post"]);
-		assert.equal(tools.get("swarm_post").exposure, "direct");
-		assert.equal(tools.get("swarm_board").exposure, "direct");
+		assert.equal(tools.get("swarm_post").exposure, "model-only");
+		assert.equal(tools.get("swarm_board").exposure, "model-only");
 
 		const posted = await tools.get("swarm_post").execute("t1", { text: "@verifier [done] API ready" });
 		assert.notEqual(posted.isError, true);
@@ -122,7 +122,7 @@ describe("swarm member child extension", () => {
 				registerTool: (tool: any) => helperTools.set(tool.name, tool),
 			} as unknown as ExtensionAPI);
 			assert.deepEqual([...helperTools.keys()].sort(), ["swarm_board", "swarm_post", "swarm_spawn"]);
-			assert.equal(helperTools.get("swarm_spawn").exposure, "direct");
+			assert.equal(helperTools.get("swarm_spawn").exposure, "model-only");
 			const spawned = await helperTools.get("swarm_spawn").execute("t5", {
 				name: "parser-check",
 				role: "researcher",
@@ -134,5 +134,45 @@ describe("swarm member child extension", () => {
 			if (prevHelpers === undefined) delete process.env.PI_SWARM_ALLOW_HELPERS;
 			else process.env.PI_SWARM_ALLOW_HELPERS = prevHelpers;
 		}
+	});
+
+	it("catches filesystem and validation errors in all three child tools and returns isError replies", async (t) => {
+		const dir = await mkdtemp(join(tmpdir(), "pi-swarm-member-err-"));
+		const prevDir = process.env.PI_SWARM_DIR;
+		const prevMember = process.env.PI_SWARM_MEMBER;
+		const prevHelpers = process.env.PI_SWARM_ALLOW_HELPERS;
+		t.after(async () => {
+			if (prevDir === undefined) delete process.env.PI_SWARM_DIR; else process.env.PI_SWARM_DIR = prevDir;
+			if (prevMember === undefined) delete process.env.PI_SWARM_MEMBER; else process.env.PI_SWARM_MEMBER = prevMember;
+			if (prevHelpers === undefined) delete process.env.PI_SWARM_ALLOW_HELPERS; else process.env.PI_SWARM_ALLOW_HELPERS = prevHelpers;
+			await rm(dir, { recursive: true, force: true });
+		});
+
+		// Create board.jsonl as a directory (EISDIR on read/append) and requests as a file (EEXIST on mkdir) for cross-platform fs errors.
+		const { mkdir, writeFile } = await import("node:fs/promises");
+		await mkdir(join(dir, "board.jsonl"));
+		await writeFile(join(dir, "requests"), "file", "utf8");
+		process.env.PI_SWARM_DIR = dir;
+		process.env.PI_SWARM_MEMBER = "builder";
+		process.env.PI_SWARM_ALLOW_HELPERS = "1";
+
+		const tools = new Map<string, any>();
+		registerSwarmMemberExtension({ registerTool: (tool: any) => tools.set(tool.name, tool) } as unknown as ExtensionAPI);
+
+		const blankPost = await tools.get("swarm_post").execute("e1", { text: "   " });
+		assert.equal(blankPost.isError, true);
+		assert.match(blankPost.content[0].text, /must not be empty/u);
+
+		const fsPost = await tools.get("swarm_post").execute("e2", { text: "hello" });
+		assert.equal(fsPost.isError, true);
+		assert.ok(fsPost.content[0].text.length > 0);
+
+		const fsBoard = await tools.get("swarm_board").execute("e3", {});
+		assert.equal(fsBoard.isError, true);
+		assert.ok(fsBoard.content[0].text.length > 0);
+
+		const fsSpawn = await tools.get("swarm_spawn").execute("e4", { name: "helper-a", role: "researcher", brief: "Check" });
+		assert.equal(fsSpawn.isError, true);
+		assert.ok(fsSpawn.content[0].text.length > 0);
 	});
 });

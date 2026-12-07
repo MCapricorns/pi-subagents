@@ -4,12 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { emptyUsage, RunControl } from "../src/execution/run-control.ts";
-import { getSubagentsRoot } from "../src/execution/spawn.ts";
-import { CANCELLATION_STATS_ENTRY, createRuntime, type SubagentThread } from "../src/lifecycle/runtime.ts";
-import { stopThreads } from "../src/lifecycle/stop.ts";
-import { cancelActiveWork, registerCancellationHooks } from "../src/lifecycle/cancellation.ts";
-import { monitor } from "../src/presentation/monitor.ts";
+import { getSubagentsRoot } from "../src/storage/fs.ts";
+import { emptyUsage, monitor } from "../src/core/monitor.ts";
+import { RunControl } from "../src/agents/runner.ts";
+import {
+	cancelActiveWork,
+	CANCELLATION_STATS_ENTRY,
+	cancelUserWork,
+	createRuntime,
+	registerCancellationHooks,
+	stopThreads,
+	type BeforeCancelHook,
+	type SubagentThread,
+} from "../src/agents/runtime.ts";
 
 function deferred() {
 	let resolve!: () => void;
@@ -17,7 +24,7 @@ function deferred() {
 	return { promise, resolve };
 }
 
-async function harness() {
+async function harness(beforeCancel?: BeforeCancelHook) {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-cancel-"));
 	const events = new Map<string, (event: any, context?: ExtensionContext) => Promise<void> | void>();
 	const sent: Array<{ message: any; options: any }> = [];
@@ -32,7 +39,7 @@ async function harness() {
 	} as unknown as ExtensionAPI;
 	const configPath = join(root, "config.json");
 	const runtime = createRuntime(pi, configPath);
-	registerCancellationHooks(pi, runtime);
+	const cancel = registerCancellationHooks(pi, runtime, beforeCancel ? { beforeCancel } : undefined);
 	const cleanupEntered = deferred();
 	const cleanupRelease = deferred();
 	let finalized = false;
@@ -55,7 +62,7 @@ async function harness() {
 		await rm(root, { recursive: true, force: true });
 		await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
 	};
-	return { root, pi, runtime, thread, events, sent, notices, entries, tui, cleanupEntered, cleanupRelease, finalized: () => finalized, cleanup };
+	return { root, pi, runtime, thread, events, sent, notices, entries, tui, cancel, cleanupEntered, cleanupRelease, finalized: () => finalized, cleanup };
 }
 
 describe("parent cancellation", () => {
@@ -194,6 +201,100 @@ describe("parent cancellation", () => {
 			await h.runtime.shutdown();
 			assert.equal(h.sent.length, 0);
 			assert.equal(h.runtime.threads.size, 0);
+		} finally { await h.cleanup(); }
+	});
+
+	it("runs beforeCancel strictly before cancelActiveWork on agent_settled, session_before_tree, and unified cancelUserWork", async () => {
+		const log: string[] = [];
+		let gate = deferred();
+		let expectedLiveId = 0;
+		const h = await harness(async (reason, opts) => {
+			log.push(`before:${opts.notifyParent}:${reason}`);
+			if (expectedLiveId) assert.equal(h.runtime.threads.get(expectedLiveId)?.state, "running", "live thread must still be running when beforeCancel starts");
+			await gate.promise;
+			log.push("before:done");
+			return true;
+		});
+		const addLive = (task: string): number => {
+			const id = monitor.addRun("worker", task);
+			h.runtime.threads.set(id, { ...h.thread, id, durableId: `fixture-${id}`, task, state: "running", retired: undefined, lifecycleOperation: undefined, control: new RunControl(task), finalizeIsolation: async () => undefined });
+			return id;
+		};
+		try {
+			h.cleanupRelease.resolve();
+			expectedLiveId = h.thread.id;
+			const running = h.events.get("agent_settled")!({ aborted: true }, h.tui);
+			await new Promise<void>((r) => setImmediate(r));
+			assert.equal(h.thread.state, "running", "cancelActiveWork must wait for async beforeCancel");
+			assert.equal(h.finalized(), false);
+			gate.resolve();
+			await running;
+			assert.deepEqual(log, ["before:true:Parent run was cancelled.", "before:done"]);
+			assert.equal(h.thread.state, "stopped");
+			assert.equal(h.finalized(), true);
+
+			log.length = 0;
+			gate = deferred();
+			expectedLiveId = addLive("Branch work");
+			const branch = h.events.get("session_before_tree")!({}, h.tui);
+			await new Promise<void>((r) => setImmediate(r));
+			assert.equal(h.runtime.threads.get(expectedLiveId)?.state, "running");
+			gate.resolve();
+			await branch;
+			assert.deepEqual(log, ["before:false:Parent navigated to another conversation branch.", "before:done"]);
+			assert.equal(h.runtime.threads.get(expectedLiveId)?.state, "stopped");
+
+			log.length = 0;
+			gate = deferred();
+			expectedLiveId = addLive("Idle Esc work");
+			const idleCancel = cancelUserWork(h.runtime, "Cancelled by user (Escape).", { context: h.tui });
+			await new Promise<void>((r) => setImmediate(r));
+			assert.equal(h.runtime.threads.get(expectedLiveId)?.state, "running");
+			gate.resolve();
+			await idleCancel;
+			assert.deepEqual(log, ["before:true:Cancelled by user (Escape).", "before:done"]);
+			assert.equal(h.runtime.threads.get(expectedLiveId)?.state, "stopped");
+
+			log.length = 0;
+			expectedLiveId = 0;
+			await h.cancel("Cancelled by user (Escape).", { context: h.tui });
+			assert.deepEqual(log, ["before:true:Cancelled by user (Escape).", "before:done"]);
+		} finally { gate.resolve(); await h.cleanup(); }
+	});
+
+	it("prunes stale failed and done monitor rows when active work is cancelled or beforeCancel handles cancellation", async () => {
+		const h = await harness();
+		try {
+			const failedId = monitor.addRun("researcher", "Previous failed lookup");
+			monitor.setStatus(failedId, "failed");
+			const doneId = monitor.addRun("researcher", "Previous completed lookup");
+			monitor.setStatus(doneId, "done");
+			assert.equal(monitor.getRuns().length, 3);
+			h.cleanupRelease.resolve();
+			await h.cancel("Cancelled by user (Escape).", { context: h.tui });
+			assert.deepEqual(monitor.getRuns(), [], "cancelling active work prunes stale failed/done rows so widget disappears");
+		} finally { await h.cleanup(); }
+
+		// Also verify pruning when no plain threads are active, only beforeCancel returns true (e.g. active Swarm with failed member).
+		const h2 = await harness(async () => true);
+		try {
+			h2.runtime.threads.clear();
+			monitor.clear();
+			const staleFail = monitor.addRun("worker", "Failed swarm worker");
+			monitor.setStatus(staleFail, "failed");
+			assert.equal(monitor.getRuns().length, 1);
+			await cancelUserWork(h2.runtime, "Cancelled by user (Escape).", { context: h2.tui });
+			assert.deepEqual(monitor.getRuns(), [], "beforeCancel returning true prunes stale failed rows even with 0 plain runs");
+		} finally { await h2.cleanup(); }
+	});
+
+	it("still cancels active plain work if beforeCancel throws", async () => {
+		const h = await harness(async () => { throw new Error("hook boom"); });
+		try {
+			h.cleanupRelease.resolve();
+			await cancelUserWork(h.runtime, "Cancelled by user (Escape).", { context: h.tui });
+			assert.equal(h.thread.state, "stopped");
+			assert.deepEqual(monitor.getRuns(), []);
 		} finally { await h.cleanup(); }
 	});
 });

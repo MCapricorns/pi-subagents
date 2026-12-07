@@ -5,7 +5,7 @@ import {
 	loadBuiltinAgents,
 	resolveAgentTools,
 	type ToolMetadata,
-} from "../src/delegation/agents.ts";
+} from "../src/agents/roles.ts";
 
 function tool(
 	name: string,
@@ -123,12 +123,13 @@ describe("resolveAgentTools", () => {
 		const agent = loadBuiltinAgents().find((entry) => entry.name === "worker");
 		const researcher = loadBuiltinAgents().find((entry) => entry.name === "researcher");
 		assert.ok(agent && researcher);
-		assert.deepEqual(resolveAgentTools(agent, ["read", "powershell", "codemode", "edit", "subagent", "subagent_status", "subagent_message", "swarm", "swarm_post", "swarm_board"], [CODEMODE]).tools,
+		assert.deepEqual(resolveAgentTools(agent, ["read", "powershell", "codemode", "edit", "subagent", "subagent_status", "subagent_message", "swarm", "swarm_post", "swarm_board", "swarm_spawn"], [CODEMODE]).tools,
 			["read", "powershell", "codemode", "edit", "grep", "find", "ls"]);
-		assert.deepEqual(resolveAgentTools(researcher, ["read", "swarm", "swarm_post", "swarm_board"], [
+		assert.deepEqual(resolveAgentTools(researcher, ["read", "swarm", "swarm_post", "swarm_board", "swarm_spawn"], [
 			tool("swarm", { readOnlyHint: true }),
 			tool("swarm_board", { readOnlyHint: true }),
 			tool("swarm_post", { readOnlyHint: false }),
+			tool("swarm_spawn", { readOnlyHint: false }),
 		]).tools, ["read", "grep", "find", "ls"]);
 	});
 

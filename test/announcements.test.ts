@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_CONFIG, loadConfig, updateConfig } from "../src/configuration/config.ts";
-import { getSubagentsRoot } from "../src/execution/spawn.ts";
-import { getRecoveryManifestPath } from "../src/isolation/recovery.ts";
-import { createRuntime } from "../src/lifecycle/runtime.ts";
-import { registerAnnouncements } from "../src/presentation/announcements.ts";
+import { DEFAULT_CONFIG, loadConfig, updateConfig } from "../src/core/config.ts";
+import { getSubagentsRoot } from "../src/storage/fs.ts";
+import { getRecoveryManifestPath } from "../src/storage/cleanup.ts";
+import { createRuntime } from "../src/agents/runtime.ts";
+import { registerAnnouncements } from "../src/ui/widget.ts";
 
 describe("session-start recovery announcements", () => {
 	it("continues initialization when the recovery manifest is unreadable", async () => {

@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
-import { emptyUsage } from "../src/execution/run-control.ts";
-import { MonitorStore, monitor, type RunView } from "../src/presentation/monitor.ts";
-import { formatSubagentWidgetLines, installActiveRunsWidget, MAX_VISIBLE_WIDGET_TASKS } from "../src/presentation/widget.ts";
+import { CustomEditor, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type Component, type EditorComponent, type EditorTheme, type TUI } from "@earendil-works/pi-tui";
+import { emptyUsage, MonitorStore, monitor, type RunView } from "../src/core/monitor.ts";
+import {
+	formatRightTelemetry, formatSubagentWidgetLines, formatSwarmWidgetSummary, installActiveRunsWidget,
+	installIdleEscapeHook, MAX_VISIBLE_WIDGET_TASKS, setSwarmWidgetSource, type IdleEscapeContext, type SwarmWidgetSnapshot,
+} from "../src/ui/widget.ts";
+
+type EditorFactory = NonNullable<Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0]>;
 
 const plainTheme = {
 	fg: (_color: string, text: string) => text,
@@ -213,5 +217,176 @@ describe("widget titles for concurrent runs", () => {
 		store.setStatus(id, "running");
 		const row = formatSubagentWidgetLines(store.getRuns(), plainTheme, 120, 10_000)[1];
 		assert.match(row!, /#1 swarm · @parser/u);
+	});
+});
+
+describe("Swarm widget lifecycle and shared telemetry", () => {
+	it("clears the widget to [] and stops the tick timer when Swarm ends and runs clear", (t) => {
+		monitor.clear();
+		t.mock.timers.enable({ apis: ["setInterval"] });
+		let renders = 0;
+		let snapshot: SwarmWidgetSnapshot = { active: true, title: "Auth refactor", head: 3, members: [{ state: "working" }, { state: "waiting" }] };
+		const listeners = new Set<() => void>();
+		setSwarmWidgetSource({
+			getSnapshot: () => snapshot,
+			subscribe: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },
+		});
+		let widget!: Component & { dispose(): void };
+		const context = { mode: "tui", ui: { setWidget(_id: string, factory: (tui: TUI, theme: Theme) => typeof widget) {
+			widget = factory({ requestRender() { renders++; } } as TUI, plainTheme);
+		} } } as unknown as ExtensionContext;
+		installActiveRunsWidget(context);
+		t.after(() => { widget.dispose(); setSwarmWidgetSource(undefined); monitor.clear(); });
+
+		const id = monitor.addRun("worker", "Auth slice", undefined, undefined, "worktree", { label: "@auth" });
+		monitor.setStatus(id, "running");
+		const activeLines = widget.render(100);
+		assert.match(activeLines[0]!, /^Swarm · Auth refactor · 1 working · 1 waiting · #3 posts · Alt\+S board$/u);
+		assert.match(activeLines[1]!, new RegExp(`#${id} swarm · @auth`, "u"));
+
+		// End Swarm + remove runs: widget must immediately render [] and stop ticking.
+		monitor.removeRun(id);
+		snapshot = { active: false, title: "", head: 0, members: [] };
+		for (const cb of [...listeners]) cb();
+		assert.deepEqual(widget.render(100), []);
+		const before = renders;
+		t.mock.timers.tick(3_000);
+		assert.equal(renders, before, "1s tick timer stops immediately once widget is empty");
+	});
+
+	it("formats panel-style right telemetry and Swarm summary across narrow widths", () => {
+		const coloredTheme = { fg: (c: string, s: string) => `<${c}:${s}>`, bold: (s: string) => `*${s}*` } as unknown as Theme;
+		const wide = formatRightTelemetry({ model: "openai/gpt-5.4", thinking: "high", state: "running", elapsed: "4s" }, { width: 100, minWideWidth: 52, maxRight: 48, narrowFallback: "tail", theme: coloredTheme, stateColor: "accent" });
+		assert.match(wide, /<dim:openai\/gpt-5\.4 · think:high><dim: · ><accent:running><dim: · ><dim:4s>/u);
+		const narrow = formatRightTelemetry({ model: "openai/gpt-5.4", thinking: "high", state: "failed", elapsed: "4s" }, { width: 20, minWideWidth: 52, narrowFallback: "tail", theme: coloredTheme, stateColor: "error" });
+		assert.equal(narrow, "<dim:4s>");
+		assert.equal(formatSwarmWidgetSummary({ active: true, title: "Swarm", head: 1, members: [{ state: "failed" }] }, plainTheme, 0), "");
+		const tight = formatSwarmWidgetSummary({ active: true, title: "Long feature", done: true, head: 1, members: [{ state: "failed" }] }, plainTheme, 32);
+		assert.ok(visibleWidth(tight) <= 32);
+	});
+});
+
+describe("installIdleEscapeHook", () => {
+	const editorTheme = {
+		borderColor: (s: string) => s,
+		selectList: { selectedPrefix: (s: string) => s, selectedText: (s: string) => s, description: (s: string) => s, scrollInfo: (s: string) => s, noMatch: (s: string) => s },
+	} as unknown as EditorTheme;
+	const appKeys = new KeybindingsManager({ ...TUI_KEYBINDINGS, "app.interrupt": { defaultKeys: "escape", description: "Cancel" } }) as unknown as Parameters<EditorFactory>[2];
+	const fakeTui = { requestRender() {} } as unknown as TUI;
+
+	function setupHook(opts: { idle?: boolean; existingFactory?: EditorFactory; onIdleInterrupt: (ed: EditorComponent) => boolean }) {
+		let factory: EditorFactory | undefined = opts.existingFactory;
+		let idle = opts.idle ?? true;
+		const ctx: IdleEscapeContext = {
+			mode: "tui",
+			isIdle: () => idle,
+			ui: {
+				getEditorComponent: () => factory,
+				setEditorComponent: (next) => { factory = next; },
+			},
+		};
+		installIdleEscapeHook(ctx, opts.onIdleInterrupt);
+		assert.ok(factory, "installs an editor factory");
+		const editor = factory(fakeTui, editorTheme, appKeys) as CustomEditor & { onEscape?: () => void };
+		let origEscapeCalls = 0;
+		// Mirror InteractiveMode.setEditorComponent wiring on CustomEditor-like editors.
+		if ("actionHandlers" in editor && editor.actionHandlers instanceof Map && !editor.onEscape) {
+			editor.onEscape = () => { origEscapeCalls++; };
+		}
+		return { ctx, editor, setIdle: (v: boolean) => { idle = v; }, get origEscapeCalls() { return origEscapeCalls; } };
+	}
+
+	it("1. idle + active Swarm consumes Esc without invoking origEscape (no /tree)", () => {
+		let swarmActive = true, interrupted = 0;
+		const h = setupHook({ onIdleInterrupt: () => { if (!swarmActive) return false; swarmActive = false; interrupted++; return true; } });
+		h.editor.handleInput("\x1b");
+		assert.equal(interrupted, 1);
+		assert.equal(swarmActive, false);
+		assert.equal(h.origEscapeCalls, 0, "Esc consumed; does not trigger double-Esc /tree");
+	});
+
+	it("2. idle + live plain subagent consumes Esc without invoking origEscape", () => {
+		let plainLive = true, interrupted = 0;
+		const h = setupHook({ onIdleInterrupt: () => { if (!plainLive) return false; plainLive = false; interrupted++; return true; } });
+		h.editor.handleInput("\x1b");
+		assert.equal(interrupted, 1);
+		assert.equal(plainLive, false);
+		assert.equal(h.origEscapeCalls, 0);
+	});
+
+	it("3. idle + isShowingAutocomplete() cancels autocomplete and leaves Swarm untouched", () => {
+		let interrupted = 0, superInputs: string[] = [];
+		class AutoEditor extends CustomEditor {
+			override isShowingAutocomplete() { return true; }
+		}
+		const h = setupHook({
+			existingFactory: (tui, theme, kb) => {
+				const ed = new AutoEditor(tui, theme, kb);
+				const base = ed.handleInput.bind(ed);
+				ed.handleInput = (data: string) => { superInputs.push(data); base(data); };
+				return ed;
+			},
+			onIdleInterrupt: () => { interrupted++; return true; },
+		});
+		h.editor.handleInput("\x1b");
+		assert.equal(interrupted, 0, "autocomplete Esc must not interrupt Swarm");
+		assert.equal(h.origEscapeCalls, 0);
+		assert.deepEqual(superInputs, ["\x1b"]);
+	});
+
+	it("4. idle + !cmd bash mode text delegates to origEscape and leaves Swarm untouched", () => {
+		let interrupted = 0;
+		const h = setupHook({ onIdleInterrupt: () => { interrupted++; return true; } });
+		h.editor.setText("  !git status");
+		h.editor.handleInput("\x1b");
+		assert.equal(interrupted, 0);
+		assert.equal(h.origEscapeCalls, 1, "bash mode Esc delegates to origEscape");
+	});
+
+	it("5. streaming (!ctx.isIdle()) delegates to origEscape so Pi's abort runs", () => {
+		let interrupted = 0;
+		const h = setupHook({ idle: false, onIdleInterrupt: () => { interrupted++; return true; } });
+		h.editor.handleInput("\x1b");
+		assert.equal(interrupted, 0);
+		assert.equal(h.origEscapeCalls, 1);
+	});
+
+	it("6. idle + nothing active delegates to origEscape (preserves double-Esc /tree)", () => {
+		let checked = 0;
+		const h = setupHook({ onIdleInterrupt: () => { checked++; return false; } });
+		h.editor.handleInput("\x1b");
+		assert.equal(checked, 1);
+		assert.equal(h.origEscapeCalls, 1);
+	});
+
+	it("7. chains pre-existing custom editors (CustomEditor subclass and non-CustomEditor fallback) and is idempotent per ui", () => {
+		// 7a: Pre-existing CustomEditor with its own onEscape
+		let customEscapeCalls = 0, shouldInterrupt = true;
+		const existingCustom: EditorFactory = (tui, theme, kb) => {
+			const ed = new CustomEditor(tui, theme, kb);
+			ed.onEscape = () => { customEscapeCalls++; };
+			return ed;
+		};
+		const h1 = setupHook({ existingFactory: existingCustom, onIdleInterrupt: () => shouldInterrupt });
+		// Re-installing on same ui must be a no-op (WeakSet guard).
+		installIdleEscapeHook(h1.ctx, () => { throw new Error("must not install twice"); });
+		h1.editor.handleInput("\x1b");
+		assert.equal(customEscapeCalls, 0);
+		shouldInterrupt = false;
+		h1.editor.handleInput("\x1b");
+		assert.equal(customEscapeCalls, 1, "chains pre-existing CustomEditor onEscape when idle interrupt returns false");
+
+		// 7b: Pre-existing non-CustomEditor (no actionHandlers / no onEscape) uses handleInput fallback
+		let fallbackForwarded = 0, nonCustomActive = true;
+		const plainFactory: EditorFactory = () => ({
+			getText: () => "", setText() {}, insertTextAtCursor() {}, render: () => [], invalidate() {},
+			handleInput() { fallbackForwarded++; },
+		});
+		const h2 = setupHook({ existingFactory: plainFactory, onIdleInterrupt: () => nonCustomActive });
+		h2.editor.handleInput("\x1b");
+		assert.equal(fallbackForwarded, 0, "fallback intercepts Esc when active");
+		nonCustomActive = false;
+		h2.editor.handleInput("\x1b");
+		assert.equal(fallbackForwarded, 1, "fallback forwards Esc when idle interrupt returns false");
 	});
 });

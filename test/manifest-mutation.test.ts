@@ -4,7 +4,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
-import { replaceManifestFile, withManifestMutation } from "../src/isolation/manifest-mutation.ts";
+import { replaceManifestFile, withManifestMutation } from "../src/storage/fs.ts";
 
 async function fixture(t: TestContext, check: (path: string, temporaryPath: string) => Promise<void>) {
 	const root = await mkdtemp(join(tmpdir(), "pi-manifest-replace-"));

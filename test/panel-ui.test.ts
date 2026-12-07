@@ -5,10 +5,10 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, visibleWidth, type KeybindingsManager, type TUI } from "@earendil-works/pi-tui";
-import { emptyUsage, RunControl } from "../src/execution/run-control.ts";
-import type { SubagentThread } from "../src/lifecycle/runtime.ts";
-import { MonitorStore } from "../src/presentation/monitor.ts";
-import { openSubagentsPanel, SubagentsPanelComponent, type SubagentsPanelRuntime } from "../src/presentation/panel-ui.ts";
+import { RunControl } from "../src/agents/runner.ts";
+import type { SubagentThread } from "../src/agents/runtime.ts";
+import { emptyUsage, MonitorStore } from "../src/core/monitor.ts";
+import { openSubagentsPanel, openSwarmBoardOverlay, SubagentsPanelComponent, type SubagentsPanelRuntime } from "../src/ui/panel.ts";
 import { appendBoardPost } from "../src/swarm/board.ts";
 import type { SwarmController, SwarmSnapshot } from "../src/swarm/controller.ts";
 
@@ -294,6 +294,12 @@ describe("SubagentsPanelComponent — Swarm mode", () => {
 		active = false;
 		swarmListener?.();
 		assert.equal(autoClosed, true, "overlay closes automatically when Swarm ends");
+
+		// openSwarmBoardOverlay notifies when Swarm is inactive.
+		const notes: string[] = [];
+		const inactiveCtx = { mode: "print", ui: { notify: (msg: string) => notes.push(msg), custom: async () => undefined } } as unknown as ExtensionContext;
+		await openSwarmBoardOverlay(inactiveCtx, { threads }, liveSwarm);
+		assert.match(notes[0]!, /Swarm mode is not active/u);
 	});
 });
 describe("SubagentsPanelComponent — run titles", () => {

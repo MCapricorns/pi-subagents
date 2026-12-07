@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { describe, it } from "node:test";
 
-const processTreeModule = new URL("../src/execution/process-tree.ts", import.meta.url).href;
+const processTreeModule = new URL("../src/storage/git.ts", import.meta.url).href;
 
 function runFixture(source: string): void {
 	const result = spawnSync(process.execPath, ["--unhandled-rejections=strict", "--input-type=module", "--eval", `

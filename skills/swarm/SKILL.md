@@ -28,23 +28,24 @@ Swarm mode starts in three ways:
   to set up the board and plan before any member exists, then add members with
   `swarm({ action: "add", ... })`.
 
-Starting Swarm mode activates `swarm_post` and `swarm_board`, pauses normal
-`subagent*` tools, and blocks non-Swarm workspace/shell/script/MCP tools in main
-so the coordinator stays strictly on orchestration.
+`swarm`, `swarm_post`, and `swarm_board` stay available alongside your normal
+workspace, shell, `codemode`, MCP, and `subagent*` tools. Write leases still
+guard active workers' owned files from colliding edits in main.
 
 When all work is verified:
 1. Call `swarm({ action: "end", summary: "<concise final summary>" })` (this posts
-   `[done]`, stops remaining runs, clears the widget/panel, removes ephemeral
-   temp state, and restores normal subagent tools). If worker deliverables have
-   not yet been reviewed by `@verifier`, `end` refuses unless you tag `@verifier`
-   first or pass `force: true`.
+   `[done]`, stops remaining runs, clears the widget/panel, and removes ephemeral
+   temp state). If worker deliverables have not yet been reviewed by `@verifier`,
+   `end` refuses unless you tag `@verifier` first or pass `force: true`.
 2. Present the concise final answer to the user.
 
 ## 2. Coordinator Discipline
 
-- **Stay on coordination.** Main cannot run edits, builds, tests, shells,
-  `codemode`, or workspace reads while Swarm is active. Delegate all legwork
-  to named Swarm members and keep coordinator turns short.
+- **Lead by delegating, inspect freely.** Delegate substantive edits, checks,
+  and reviews to named Swarm members while staying free to inspect files, run
+  quick checks, or handle small unowned main-side glue directly. Never edit
+  files currently leased by an active worker; steer that worker over the board
+  instead.
 - **Set the plan early.** Call `swarm({ action: "title", title, goal, threads })`
   (with thread `status`: `pending` | `in_progress` | `verifying` | `done` | `blocked`)
   so `/swarm board` shows a clear Overview of goals, threads, and owners. An
