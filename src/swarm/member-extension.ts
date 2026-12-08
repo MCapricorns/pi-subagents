@@ -2,11 +2,11 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { errorMessage } from "../storage/fs.ts";
+import { createSerialQueue, errorMessage } from "../storage/fs.ts";
 import { boardReadParams, optEnum, optStr, reqStr } from "../core/config.ts";
 import {
 	appendBoardPost, assertChannelWritable, DEFAULT_CHANNEL, findInvalidMentionWarnings, formatBoardPage,
-	normalizeChannelName, normalizeMemberName, primaryChannelFor, readBoard, readMembersState,
+	normalizeChannelName, normalizeMemberName, primaryChannelFor, readBoard, readMembersState, recordMemberBoardRead,
 	SWARM_HELPER_TOOL_NAME, validateMemberName, writeSpawnRequest, type BoardPost, type SwarmMembersState, type SwarmSpawnRequest,
 } from "./board.ts";
 
@@ -20,9 +20,9 @@ const toolErr = (text: string): ToolResult<Record<string, never>> => ({ content:
 const safeExec = <P, D>(fn: (params: P) => Promise<ToolResult<D>>) => async (_id: string, params: P): Promise<ToolResult<D | Record<string, never>>> => { try { return await fn(params); } catch (err) { return toolErr(errorMessage(err)); } };
 
 export default function (pi: ExtensionAPI): void {
-	const swarmDir = process.env.PI_SWARM_DIR?.trim(), memberName = process.env.PI_SWARM_MEMBER?.trim().toLowerCase();
-	if (!swarmDir || !memberName) return;
-	const fallback = normalizeChannels((process.env.PI_SWARM_CHANNELS ?? "").split(","));
+	const swarmDir = process.env.PI_SWARM_DIR?.trim(), memberName = normalizeMemberName(process.env.PI_SWARM_MEMBER ?? "");
+	if (!swarmDir || validateMemberName(memberName)) return;
+	const fallback = normalizeChannels((process.env.PI_SWARM_CHANNELS ?? "").split(",")), withReadReceipt = createSerialQueue();
 
 	pi.registerTool({
 		name: "swarm_post", label: "Swarm Post", exposure: "model-only", executionMode: "sequential", annotations: ann(false),
@@ -45,9 +45,15 @@ export default function (pi: ExtensionAPI): void {
 		promptSnippet: "Read paginated posts from the shared Swarm message board",
 		parameters: boardReadParams({ channel: 'Filter to one channel, or "*" for all channels.', from: "Filter to posts authored by one member or coordinator." }),
 		execute: safeExec(async (params) => {
-			const memberChannels = channelsFromState(await readMembersState(swarmDir), memberName, fallback);
+			const state = await readMembersState(swarmDir), memberChannels = channelsFromState(state, memberName, fallback);
 			const channel = params.channel ? normalizeChannelName(params.channel) : undefined, from = params.from ? normalizeMemberName(params.from) : undefined;
-			const result = await readBoard(swarmDir, { ...params, channel, from, memberName, memberChannels });
+			const heldSenders = new Set(Object.values(state?.members ?? {}).filter((m) => m.name !== memberName && m.isolation === "worktree" && (m.state === "working" || m.state === "queued")).map((m) => m.name));
+			let excludedAny = false;
+			const result = await readBoard(swarmDir, { ...params, channel, from, memberName, memberChannels, exclude: heldSenders.size ? (p) => { const held = heldSenders.has(normalizeMemberName(p.from)); if (held) excludedAny = true; return held; } : undefined });
+			const fullView = !params.seqs?.length && (!channel || channel === "*") && !from && !params.tail && !excludedAny;
+			const upTo = fullView ? (result.truncated ? result.lastReturnedSeq : Math.max(result.lastReturnedSeq, result.head)) : 0;
+			const range: [number, number] | undefined = fullView && upTo > 0 ? [Math.max(0, params.since ?? 0), upTo] : undefined;
+			if (result.posts.length || range) await withReadReceipt(() => recordMemberBoardRead(swarmDir, memberName, { seqs: result.posts.map((p) => p.seq), range })).catch(() => undefined);
 			return toolOk(formatBoardPage(result, { channel, from }), result);
 		}),
 	});

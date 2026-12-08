@@ -269,7 +269,7 @@ export class SubagentsPanelComponent implements Component {
 			["Role", `${m.role}${theme.fg("dim", SEP)}${theme.bold("Isolation: ")}${wt && wt !== m.isolation ? `${m.isolation} (${wt})` : m.isolation}`],
 			["Model", [m.model ?? "default", m.thinking && "think:" + m.thinking].filter(Boolean).join(SEP)],
 			["Channels", m.channels.length ? m.channels.map((c) => "#" + c).join(" ") : "#main"],
-			["Cursors", theme.fg("dim", `read:#${m.lastReadSeq} · post:#${m.lastPostSeq} · unread:${m.unread}`)],
+			["Cursors", theme.fg("dim", `read:#${m.lastReadSeq} · post:#${m.lastPostSeq} · unread:${m.unread}${m.deferredPosts ? ` · held:${m.deferredPosts}` : ""}`)],
 		], true);
 		if (m.cwd) body.push(...wrapPlain("Directory: " + m.cwd, width, "  "));
 		if (runId !== undefined) body.push(`  ${theme.bold("Latest run: ")}#${runId}${theme.fg("dim", SEP + (le ? [le.stateLabel, le.elapsed].filter(Boolean).join(SEP) : m.state))}`);

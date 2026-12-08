@@ -22,7 +22,7 @@ import { DELEGATION_LEASE_SECTION, DELEGATION_SECTION, ORCHESTRATION_SECTION } f
 import { createRuntime, type SubagentThread } from "../src/agents/runtime.ts";
 import type { StartBackgroundOptions } from "../src/agents/dispatcher.ts";
 import { formatSubagentWidgetLines } from "../src/ui/widget.ts";
-import { appendBoardPost, readBoard, writeSpawnRequest } from "../src/swarm/board.ts";
+import { appendBoardPost, readBoard, recordMemberBoardRead, writeSpawnRequest } from "../src/swarm/board.ts";
 import { createSwarmController } from "../src/swarm/controller.ts";
 import { buildSwarmCoordinatorSection, buildSwarmWorkerPrompt, installSwarmSections, SWARM_SECTION } from "../src/swarm/prompt.ts";
 import { registerSwarmTools } from "../src/swarm/tools.ts";
@@ -53,7 +53,14 @@ interface LaunchedRun {
 
 async function createHarness(
 	t: { after(fn: () => Promise<void> | void): void },
-	opts?: { useMonitor?: boolean; pollIntervalMs?: number; watchFn?: any; onStartBackground?: (run: LaunchedRun) => void },
+	opts?: {
+		useMonitor?: boolean;
+		pollIntervalMs?: number;
+		watchFn?: any;
+		readMaxBytes?: number;
+		onStartBackground?: (run: LaunchedRun) => Promise<void> | void;
+		failNextStart?: () => string | undefined;
+	},
 ) {
 	const root = await mkdtemp(join(tmpdir(), "pi-swarm-ctrl-test-"));
 	const configPath = join(root, "pi-subagents.json");
@@ -105,12 +112,29 @@ async function createHarness(
 			isolation?: "shared" | "worktree",
 			options: StartBackgroundOptions = {},
 		): Promise<SingleResult> => {
+			const startErr = opts?.failNextStart?.();
+			if (startErr) {
+				return {
+					agent: agentName,
+					task,
+					exitCode: 1,
+					stopReason: "error",
+					errorMessage: startErr,
+					messages: [],
+					stderr: startErr,
+					usage: emptyUsage(),
+					model: options.modelOverride ?? "fixture/main",
+					thinking: options.thinkingOverride ?? "medium",
+					projectCwd: cwd ?? root,
+					isolation,
+				};
+			}
 			const runId = opts?.useMonitor
 				? monitor.addRun(agentName, task, options.modelOverride ?? "fixture/main", options.thinkingOverride ?? "medium", isolation, { label: options.label, cwd })
 				: nextRunId++;
 			const run: LaunchedRun = { runId, agentName, task, cwd, isolation, options };
 			launched.push(run);
-			opts?.onStartBackground?.(run);
+			await opts?.onStartBackground?.(run);
 			return {
 				agent: agentName,
 				task,
@@ -127,7 +151,14 @@ async function createHarness(
 		},
 	};
 
-	const controller = createSwarmController(pi, runtime, dispatchCore, opts?.pollIntervalMs || opts?.watchFn ? { pollIntervalMs: opts.pollIntervalMs, watchFn: opts.watchFn } : undefined);
+	const controller = createSwarmController(
+		pi,
+		runtime,
+		dispatchCore,
+		opts?.pollIntervalMs || opts?.watchFn || opts?.readMaxBytes
+			? { pollIntervalMs: opts.pollIntervalMs, watchFn: opts.watchFn, readMaxBytes: opts.readMaxBytes }
+			: undefined,
+	);
 	registerSwarmTools(pi, controller);
 
 	const emit = async (name: string, event: any = {}, eventCtx: any = ctx) => {
@@ -1050,5 +1081,296 @@ describe("swarm-wake reliability regressions", () => {
 		const afterEnd = h.sentMessages.length;
 		await new Promise((r) => setTimeout(r, 60));
 		assert.equal(h.sentMessages.length, afterEnd, "poll timer stops cleanly on end()");
+	});
+});
+
+describe("swarm member inbox, unread badge accuracy, and wakeup reliability regressions", () => {
+	it("counts only real undelivered inbox messages (zero false envelopes on waiting members) and avoids spurious stall alerts", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Accurate unread" });
+		await h.controller.addMember({ name: "worker-1", brief: "Implement A" }, h.ctx);
+		await h.controller.addMember({ name: "worker-2", brief: "Implement B" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+
+		// Sibling briefs must NOT create fake unread envelopes on worker-1 or the idle standing verifier.
+		const afterAdd = h.controller.getSnapshot();
+		assert.equal(afterAdd.members.find((m) => m.name === "worker-1")?.unread, 0);
+		assert.equal(afterAdd.members.find((m) => m.name === "worker-2")?.unread, 0);
+		assert.equal(afterAdd.members.find((m) => m.name === "verifier")?.unread, 0);
+
+		// worker-1 finishes and hands off to @verifier -> worker-1's own post never makes worker-1 unread.
+		await appendBoardPost(swarmDir, { from: "worker-1", text: "@verifier [done] A ready" });
+		h.launched[0]!.options.onSettled?.({ ...settledOk(h.launched[0]!), integrationStatus: "integrated", integrationApplied: true });
+		await new Promise((r) => setTimeout(r, 35));
+		assert.equal(h.launched.at(-1)?.options.label, "@verifier");
+		let snap = h.controller.getSnapshot();
+		assert.equal(snap.members.find((m) => m.name === "worker-1")?.state, "waiting");
+		assert.equal(snap.members.find((m) => m.name === "worker-1")?.unread, 0);
+		assert.equal(snap.members.find((m) => m.name === "verifier")?.state, "working");
+		assert.equal(snap.members.find((m) => m.name === "verifier")?.unread, 0);
+
+		// While verifier is working on A, worker-2 finishes and tags @verifier -> verifier shows unread: 1 while working.
+		await appendBoardPost(swarmDir, { from: "worker-2", text: "@verifier [done] B ready" });
+		h.launched[1]!.options.onSettled?.({ ...settledOk(h.launched[1]!), integrationStatus: "integrated", integrationApplied: true });
+		await new Promise((r) => setTimeout(r, 35));
+		snap = h.controller.getSnapshot();
+		assert.equal(snap.members.find((m) => m.name === "worker-2")?.state, "waiting");
+		assert.equal(snap.members.find((m) => m.name === "worker-2")?.unread, 0);
+		assert.equal(snap.members.find((m) => m.name === "verifier")?.state, "working");
+		assert.equal(snap.members.find((m) => m.name === "verifier")?.unread, 1, "queued inbox message shows unread: 1 while working");
+
+		// Verifier finishes reviewing A -> immediately wakes for B and clears its unread count.
+		const verifierTurn1 = h.launched[2]!;
+		await appendBoardPost(swarmDir, { from: "verifier", text: "@coordinator [done] A verified" });
+		verifierTurn1.options.onSettled?.(settledOk(verifierTurn1));
+		await new Promise((r) => setTimeout(r, 35));
+		assert.equal(h.launched.length, 4);
+		assert.equal(h.launched[3]!.options.label, "@verifier");
+		assert.match(h.launched[3]!.options.stdinText ?? "", /B ready/u);
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "verifier")?.unread, 0);
+
+		// Verifier finishes reviewing B and signs off to coordinator -> all members waiting with unread: 0 and zero false stall alerts.
+		const finalPost = await appendBoardPost(swarmDir, { from: "verifier", text: "@coordinator [done] B verified" });
+		h.launched[3]!.options.onSettled?.(settledOk(h.launched[3]!));
+		await new Promise((r) => setTimeout(r, 35));
+		snap = h.controller.getSnapshot();
+		for (const m of snap.members) {
+			assert.equal(m.state, "waiting");
+			assert.equal(m.unread, 0, `@${m.name} must have 0 unread when caught up and waiting`);
+		}
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-stall").length, 0, "clean worker -> verifier -> coordinator flow fires no spurious stall alert");
+
+		// Confirming the coordinator swarm-wake advances coordinatorLastReadSeq cleanly.
+		await h.emit("message_end", { message: { role: "custom", customType: "swarm-wake", details: { seqs: [finalPost.seq - 1, finalPost.seq] } } });
+		assert.equal(h.controller.getSnapshot().unreadByCoordinator, 0);
+	});
+
+	it("delivers out-of-order deferred worktree posts to target members without leaking unapplied edits early", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Out-of-order member wake" });
+		await h.controller.addMember({ name: "worker-1", brief: "Edit A", isolation: "worktree" }, h.ctx);
+		await h.controller.addMember({ name: "worker-2", brief: "Edit B", isolation: "worktree" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+
+		// worker-1 posts #3 first (held until its worktree settles); worker-2 posts #4 and settles first.
+		await appendBoardPost(swarmDir, { from: "worker-1", text: "@verifier [done] worker-1 unapplied patch" });
+		await h.controller.reconcileBoard();
+		await appendBoardPost(swarmDir, { from: "worker-2", text: "@verifier [done] worker-2 applied patch" });
+		h.launched[1]!.options.onSettled?.({ ...settledOk(h.launched[1]!), integrationStatus: "integrated", integrationApplied: true });
+		await new Promise((r) => setTimeout(r, 35));
+
+		const verifierTurn1 = h.launched[2]!;
+		assert.equal(verifierTurn1.options.label, "@verifier");
+		assert.match(verifierTurn1.options.stdinText ?? "", /worker-2 applied patch/u);
+		assert.doesNotMatch(verifierTurn1.options.stdinText ?? "", /worker-1 unapplied patch/u, "verifier must not read unapplied worktree post #3 early");
+
+		// Now worker-1 settles cleanly -> #3 queues in verifier's inbox even though verifier.lastReadSeq is already 4.
+		h.launched[0]!.options.onSettled?.({ ...settledOk(h.launched[0]!), integrationStatus: "integrated", integrationApplied: true });
+		await new Promise((r) => setTimeout(r, 35));
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "verifier")?.unread, 1);
+
+		// Verifier finishes turn 1 (posting #5 > #3) -> MUST wake for #3 and receive #3 verbatim!
+		await appendBoardPost(swarmDir, { from: "verifier", text: "@coordinator [done] worker-2 ok" });
+		verifierTurn1.options.onSettled?.(settledOk(verifierTurn1));
+		await new Promise((r) => setTimeout(r, 35));
+
+		const verifierTurn2 = h.launched[3]!;
+		assert.equal(verifierTurn2.options.label, "@verifier");
+		assert.match(verifierTurn2.options.stdinText ?? "", /worker-1 unapplied patch/u, "out-of-order deferred post #3 is delivered verbatim on turn 2");
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "verifier")?.unread, 0);
+	});
+
+	it("re-wakes for truncated inbox posts if unread, and suppresses duplicate wakes when child swarm_board read them", async (t) => {
+		const h = await createHarness(t, { readMaxBytes: 260 });
+		await h.controller.start(h.ctx, { title: "Truncated wakeup pagination" });
+		await h.controller.addMember({ name: "builder", brief: "Initial work" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+
+		// Finish initial turn so builder is waiting.
+		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!));
+		await new Promise((r) => setTimeout(r, 25));
+
+		// Append two large messages addressing @builder so only the first fits within readMaxBytes=260.
+		await appendBoardPost(swarmDir, { from: "coordinator", text: `@builder first-big-task ${"a".repeat(180)}` });
+		const second = await appendBoardPost(swarmDir, { from: "coordinator", text: `@builder second-big-task ${"b".repeat(180)}` });
+		await h.controller.reconcileBoard();
+		assert.equal(h.launched.length, 2);
+		assert.match(h.launched[1]!.options.stdinText ?? "", /first-big-task/u);
+		assert.doesNotMatch(h.launched[1]!.options.stdinText ?? "", /second-big-task/u);
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "builder")?.unread, 1, "truncated second post stays unread in inbox");
+
+		// Case A: builder posts a reply (seq > second.seq) WITHOUT reading second-big-task -> must wake automatically for second-big-task!
+		await appendBoardPost(swarmDir, { from: "builder", text: "@verifier [done] handled first task" });
+		h.launched[1]!.options.onSettled?.(settledOk(h.launched[1]!));
+		await new Promise((r) => setTimeout(r, 35));
+		const builderTurn3 = h.launched.find((l, i) => i >= 2 && l.options.label === "@builder");
+		assert.ok(builderTurn3, "builder must wake again for truncated unread inbox post even after posting a newer seq");
+		assert.match(builderTurn3!.options.stdinText ?? "", /second-big-task/u);
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "builder")?.unread, 0);
+
+		// Finish builderTurn3 and verifier (if woken) so builder is waiting again.
+		for (const run of h.launched.slice(2)) run.options.onSettled?.(settledOk(run));
+		await new Promise((r) => setTimeout(r, 35));
+
+		// Case B: two large posts arrive, first fits, second overflows -> child reads second via swarm_board receipt -> NO duplicate wake!
+		const pA = await appendBoardPost(swarmDir, { from: "coordinator", text: `@builder batch-A ${"c".repeat(180)}` });
+		const pB = await appendBoardPost(swarmDir, { from: "coordinator", text: `@builder batch-B ${"d".repeat(180)}` });
+		await h.controller.reconcileBoard();
+		const turnBeforeReceipt = h.launched.at(-1)!;
+		assert.equal(turnBeforeReceipt.options.label, "@builder");
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "builder")?.unread, 1);
+
+		await recordMemberBoardRead(swarmDir, "builder", { seqs: [pB.seq], range: [pA.seq, pB.seq] });
+		await appendBoardPost(swarmDir, { from: "builder", text: "@coordinator [done] handled both A and B" });
+		const launchesBeforeSettle = h.launched.length;
+		turnBeforeReceipt.options.onSettled?.(settledOk(turnBeforeReceipt));
+		await new Promise((r) => setTimeout(r, 35));
+		assert.equal(h.launched.length, launchesBeforeSettle, "child swarm_board read receipt suppresses redundant re-wake");
+		const finalBuilder = h.controller.getSnapshot().members.find((m) => m.name === "builder")!;
+		assert.equal(finalBuilder.unread, 0);
+		assert.ok(finalBuilder.lastReadSeq >= second.seq);
+	});
+
+	it("preserves messages sent to a queued member before initial launch and preserves inbox on launch failure", async (t) => {
+		let injected = false;
+		let failMessage: string | undefined;
+		const h = await createHarness(t, {
+			failNextStart: () => {
+				const msg = failMessage;
+				failMessage = undefined;
+				return msg;
+			},
+			onStartBackground: async (run) => {
+				if (!injected && run.options.label === "@slice-1") {
+					injected = true;
+					await appendBoardPost(h.controller.getSwarmDir()!, { from: "coordinator", text: "@slice-2 urgent pre-launch addendum" });
+					await h.controller.reconcileBoard();
+				}
+			},
+		});
+		await h.controller.start(h.ctx, { title: "Queued inbox + launch failure" });
+		await h.controller.addMember({ name: "slice", brief: "Work", tasks: ["Part 1", "Part 2"] }, h.ctx);
+
+		const slice2Launch = h.launched.find((l) => l.options.label === "@slice-2");
+		assert.ok(slice2Launch, "slice-2 launched");
+		assert.match(slice2Launch!.options.stdinText ?? "", /Part 2/u);
+		assert.match(slice2Launch!.options.stdinText ?? "", /urgent pre-launch addendum/u, "message queued before initial launch is delivered instead of wiped");
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "slice-2")?.unread, 0);
+
+		// Settle slice-1 so it is waiting, then fail its next wake launch -> inbox message must survive for retry.
+		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!));
+		await new Promise((r) => setTimeout(r, 25));
+		const prevReadSeq = h.controller.getSnapshot().members.find((m) => m.name === "slice-1")!.lastReadSeq;
+
+		failMessage = "temporary provider outage";
+		await h.controller.postAsCoordinator("@slice-1 critical follow-up", "main", h.ctx);
+		await new Promise((r) => setTimeout(r, 25));
+		const failedView = h.controller.getSnapshot().members.find((m) => m.name === "slice-1")!;
+		assert.equal(failedView.state, "failed");
+		assert.equal(failedView.unread, 1, "failed launch keeps undelivered message in pending inbox");
+		assert.equal(failedView.lastReadSeq, prevReadSeq, "failed launch does not advance lastReadSeq");
+
+		// Retrying delivers the preserved message and clears unread.
+		await h.controller.postAsCoordinator("@slice-1 retry now", "main", h.ctx);
+		await new Promise((r) => setTimeout(r, 25));
+		const retriedLaunch = h.launched.at(-1)!;
+		assert.equal(retriedLaunch.options.label, "@slice-1");
+		assert.match(retriedLaunch.options.stdinText ?? "", /critical follow-up/u);
+		assert.match(retriedLaunch.options.stdinText ?? "", /retry now/u);
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "slice-1")?.unread, 0);
+	});
+
+	it("prevents a racing reconcile during failed worktree settlement from leaking unapplied posts to verifier", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Failed worktree race" });
+		await h.controller.addMember({ name: "builder", brief: "Edit code", isolation: "worktree" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+		const launchesBefore = h.launched.length;
+
+		// Builder appends @verifier right before failing worktree integration; reconcile races with onSettled!
+		await appendBoardPost(swarmDir, { from: "builder", text: "@verifier [done] broken worktree patch" });
+		h.launched[0]!.options.onSettled?.({
+			...settledFail(h.launched[0]!, "merge conflict"),
+			integrationStatus: "retained",
+			integrationPatchPath: "/tmp/conflict.patch",
+		});
+		await h.controller.reconcileBoard();
+		await new Promise((r) => setTimeout(r, 35));
+
+		assert.equal(h.launched.length, launchesBefore, "racing reconcile must never wake @verifier on failed worktree post");
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "verifier")?.unread, 0);
+
+		// Even when verifier is later woken for another message, the suppressed failed worktree post is excluded.
+		await h.controller.postAsCoordinator("@verifier check main branch", "main", h.ctx);
+		await new Promise((r) => setTimeout(r, 25));
+		const vLaunch = h.launched.at(-1)!;
+		assert.equal(vLaunch.options.label, "@verifier");
+		assert.doesNotMatch(vLaunch.options.stdinText ?? "", /broken worktree patch/u, "suppressed failed worktree post stays hidden from verifier");
+	});
+
+	it("prevents stale pre-flush receipts from dropping deferred worktree handoffs, suppresses redundant wakes for child-read unreconciled posts, and runs auto-post + spawnRequests before Turn 2", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Audit edge cases" });
+		await h.controller.addMember({ name: "worker-1", brief: "Work 1", isolation: "worktree" }, h.ctx);
+		await h.controller.addMember({ name: "worker-2", brief: "Work 2", isolation: "worktree" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+
+		// 1. Stale pre-flush receipt on verifier must NOT drop worker-1's deferred post #3 after worker-1 settles.
+		await appendBoardPost(swarmDir, { from: "worker-1", text: "@verifier [done] worker-1 deferred" });
+		await h.controller.reconcileBoard();
+		await appendBoardPost(swarmDir, { from: "worker-2", text: "@verifier [done] worker-2 applied" });
+		h.launched[1]!.options.onSettled?.({ ...settledOk(h.launched[1]!), integrationStatus: "integrated", integrationApplied: true });
+		await new Promise((r) => setTimeout(r, 35));
+		const verifierTurn1 = h.launched[2]!;
+		assert.equal(verifierTurn1.options.label, "@verifier");
+		// Simulate a stale child receipt that saw #3 before worker-1 settled.
+		await recordMemberBoardRead(swarmDir, "verifier", { seqs: [3], range: [0, 4] });
+		h.launched[0]!.options.onSettled?.({ ...settledOk(h.launched[0]!), integrationStatus: "integrated", integrationApplied: true });
+		await new Promise((r) => setTimeout(r, 35));
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "verifier")?.unread, 1);
+
+		await appendBoardPost(swarmDir, { from: "verifier", text: "@coordinator [done] worker-2 ok" });
+		verifierTurn1.options.onSettled?.(settledOk(verifierTurn1));
+		await new Promise((r) => setTimeout(r, 35));
+		const verifierTurn2 = h.launched[3]!;
+		assert.equal(verifierTurn2.options.label, "@verifier");
+		assert.match(verifierTurn2.options.stdinText ?? "", /worker-1 deferred/u, "stale pre-flush receipt cannot drop deferred worktree post");
+
+		// 2. Unreconciled post read via child swarm_board before settlement must NOT trigger a redundant re-wake.
+		const lateNote = await appendBoardPost(swarmDir, { from: "coordinator", text: "@verifier check note" });
+		await recordMemberBoardRead(swarmDir, "verifier", { seqs: [lateNote.seq] });
+		await appendBoardPost(swarmDir, { from: "verifier", text: "@coordinator [done] checked worker-1 and note" });
+		const launchesBeforeVerifier2Settle = h.launched.length;
+		verifierTurn2.options.onSettled?.(settledOk(verifierTurn2));
+		await new Promise((r) => setTimeout(r, 35));
+		assert.equal(h.launched.length, launchesBeforeVerifier2Settle, "child-read unreconciled post triggers zero redundant wakes");
+
+		// 3. Turn 1 auto-post + worktree helper spawnRequest must complete BEFORE Turn 2 wakes on a queued inbox message.
+		await h.controller.postAsCoordinator("@worker-1 start phase 2", "main", h.ctx);
+		await new Promise((r) => setTimeout(r, 25));
+		const w1Turn2 = h.launched.at(-1)!;
+		assert.equal(w1Turn2.options.label, "@worker-1");
+		await h.controller.postAsCoordinator("@worker-1 queued follow-up for turn 3", "main", h.ctx);
+		await writeSpawnRequest(swarmDir, { from: "worker-1", name: "helper-after-t2", role: "researcher", brief: "Audit helper" });
+		w1Turn2.options.onSettled?.({
+			...settledOk(w1Turn2),
+			integrationStatus: "integrated",
+			integrationApplied: true,
+			messages: [{ role: "assistant", content: [{ type: "text", text: "Completed phase 2 edits cleanly." }] } as any],
+		});
+		for (let i = 0; i < 60 && !h.launched.some((l) => l.options.label === "@helper-after-t2"); i++) await new Promise((r) => setTimeout(r, 15));
+		assert.ok(h.launched.some((l) => l.options.label === "@helper-after-t2"), "worktree helper spawned before worker-1 re-entered working state");
+		const board = await readBoard(swarmDir, { since: 0 });
+		assert.ok(board.posts.some((p) => p.from === "worker-1" && /Completed phase 2 edits cleanly/u.test(p.text)), "Turn 1 auto-post landed before Turn 2");
+		const w1Turn3 = h.launched.filter((l) => l.options.label === "@worker-1").at(-1)!;
+		assert.match(w1Turn3.options.stdinText ?? "", /queued follow-up for turn 3/u);
+
+		// 4. Retiring an active worktree worker suppresses its unreconciled posts so @verifier never wakes on unapplied edits.
+		const launchesBeforeRetire = h.launched.length;
+		await appendBoardPost(swarmDir, { from: "worker-1", text: "@verifier [done] retired unapplied edits" });
+		await h.controller.retireMember("worker-1");
+		await h.controller.reconcileBoard();
+		await new Promise((r) => setTimeout(r, 25));
+		assert.equal(h.launched.length, launchesBeforeRetire, "retiring active worktree worker suppresses unreconciled outbound posts");
 	});
 });

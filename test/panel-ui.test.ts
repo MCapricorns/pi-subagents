@@ -246,9 +246,18 @@ describe("SubagentsPanelComponent — Swarm mode", () => {
 		// Esc back to Board, switch to Tab 2 (Members) with "3", Enter on @parser -> Member Detail.
 		panel.handleInput("\x1b");
 		panel.handleInput("3");
+		const membersList = panel.render(100).join("\n");
+		assert.doesNotMatch(membersList, /✉/u, "caught-up members show isolation instead of a warning envelope");
+		snapshot.members[0]!.unread = 2;
+		snapshot.members[0]!.deferredPosts = 1;
+		const membersWithInbox = panel.render(100).join("\n");
+		assert.match(membersWithInbox, /✉ 2/u, "member with real queued inbox messages displays envelope badge");
 		panel.handleInput("\r");
 		const memberDetail = panel.render(100).join("\n");
 		assert.match(memberDetail, /Member @parser/u);
+		assert.match(memberDetail, /held:1/u);
+		snapshot.members[0]!.unread = 0;
+		delete snapshot.members[0]!.deferredPosts;
 		assert.match(memberDetail, /You own src\/parser\.ts/u);
 		assert.match(memberDetail, /edit src\/parser\.ts/u);
 		assert.match(memberDetail, /Recent Board Posts/u);

@@ -1,5 +1,13 @@
 # Changelog
 
+## 7.0.27
+
+- Fix Swarm members showing `waiting` with unread `✉ N` envelopes and failing to wake or read queued messages:
+  - Replace global `boardHead - lastReadSeq` member unread counts with a real per-member pending inbox (`pendingInbox` + `deliveredSeqs`), so own posts, unrelated sibling briefs/handoffs, and held worktree posts no longer create false `✉ N` warning badges on idle `waiting` members.
+  - Guarantee reliable member wakeups across out-of-order deferred worktree completions (`includeSeqs` + `exclude`), `maxBytes`-truncated wakeup pages (excluding self-posts and prioritizing pending inbox posts over sibling chatter), pre-launch mentions targeting `queued` members, and failed launch retries (preserving unread inbox and `lastReadSeq` until launch succeeds).
+  - Sync child `swarm_board` reads back via validated, Windows-safe per-member read receipts (`reads/member-<name>.json` with per-seq read counts and merged ranges) while hiding unapplied active-worktree posts from child board reads, suppressing stale pre-flush receipts and duplicate re-wakes.
+  - Harden settlement ordering and worktree isolation boundaries: run Turn 1 auto-post and helper `swarm_spawn` requests before waking Turn 2, suppress unreconciled posts on failed/retired/externally stopped worktree members, avoid spurious `[stall]` alerts on handled peer handoffs, and advance coordinator read cursor contiguously only once coordinator-targeting wakes are confirmed via `message_end`.
+
 ## 7.0.26
 
 - Fix Escape leaving Swarm running and the widget stuck: streaming Esc (`agent_settled({ aborted: true })`) now ends active Swarm before cancelling plain threads, stops in-flight shard/escalation spawns, clears stale monitor rows so the widget disappears and stops its tick timer immediately, and blocks settling workers from resurrecting an ended Swarm. Added an idle-Esc TUI editor hook (`installIdleEscapeHook`) that interrupts active Swarm or background runs when the parent turn is idle while preserving autocomplete, `!` bash mode, streaming abort, double-Esc `/tree`, and pre-existing custom editors.

@@ -8,6 +8,7 @@ import {
 	appendBoardPost,
 	assertChannelWritable,
 	BOARD_FILE_NAME,
+	clearMemberBoardRead,
 	DEFAULT_READ_MAX_BYTES,
 	findInvalidMentionWarnings,
 	formatBoardPage,
@@ -17,8 +18,10 @@ import {
 	parseMentions,
 	primaryChannelFor,
 	readBoard,
+	readMemberBoardRead,
 	readMembersState,
 	readSpawnRequests,
+	recordMemberBoardRead,
 	validateChannelName,
 	validateMemberName,
 	writeMembersState,
@@ -253,5 +256,54 @@ describe("swarm board atomic appends and cursor-safe pagination", () => {
 		assert.equal(loaded.length, 1);
 		assert.equal(loaded[0]?.request.id, req.id);
 		assert.equal(loaded[0]?.request.name, "helper-check");
+	});
+
+	it("supports includeSeqs, exclude filters, and merged per-member read receipts", async (t) => {
+		const dir = await mkdtemp(join(tmpdir(), "pi-swarm-board-receipts-"));
+		t.after(() => rm(dir, { recursive: true, force: true }));
+
+		await appendBoardPost(dir, { from: "coordinator", channel: "main", text: "@worker-1 start" });
+		await appendBoardPost(dir, { from: "worker-1", channel: "backend", text: "@verifier deferred worktree post" });
+		await appendBoardPost(dir, { from: "worker-2", channel: "main", text: "@verifier ready now" });
+
+		// Exclude held post #2 while reading since #0.
+		const withoutHeld = await readBoard(dir, {
+			since: 0,
+			exclude: (p) => p.seq === 2,
+			memberName: "verifier",
+			memberChannels: ["main"],
+		});
+		assert.deepEqual(withoutHeld.posts.map((p) => p.seq), [1, 3]);
+
+		// Later includeSeqs delivers out-of-order #2 even when since >= 3 and #2 is in another channel.
+		const outOfOrder = await readBoard(dir, {
+			since: 3,
+			includeSeqs: new Set([2]),
+			memberName: "verifier",
+			memberChannels: ["main"],
+		});
+		assert.deepEqual(outOfOrder.posts.map((p) => p.seq), [2]);
+
+		// Per-member read receipts deduplicate seqs, track counts, merge ranges, reject path traversal, stay safe on Windows reserved names, and clear cleanly.
+		assert.equal(await readMemberBoardRead(dir, "verifier"), undefined);
+		await recordMemberBoardRead(dir, "verifier", { seqs: [3, 1], range: [0, 3] });
+		await recordMemberBoardRead(dir, "verifier", { seqs: [2, 3], range: [3, 5] });
+		await recordMemberBoardRead(dir, "verifier", { seqs: [8], range: [7, 8] });
+		assert.deepEqual(await readMemberBoardRead(dir, "verifier"), {
+			seqs: [1, 2, 3, 8],
+			counts: { "1": 1, "2": 1, "3": 2, "8": 1 },
+			ranges: [[0, 5], [7, 8]],
+		});
+		await clearMemberBoardRead(dir, "verifier");
+		assert.equal(await readMemberBoardRead(dir, "verifier"), undefined);
+
+		// Invalid / path-traversal names are safely ignored (fail-closed) and Windows device names (e.g. "con") use prefixed filenames safely.
+		await recordMemberBoardRead(dir, "../members", { seqs: [1], range: [0, 1] });
+		assert.equal(await readMemberBoardRead(dir, "../members"), undefined);
+		assert.equal(existsSync(join(dir, "members.json")), false);
+		await recordMemberBoardRead(dir, "con", { seqs: [2], range: [0, 2] });
+		assert.deepEqual(await readMemberBoardRead(dir, "con"), { seqs: [2], counts: { "2": 1 }, ranges: [[0, 2]] });
+		await clearMemberBoardRead(dir, "con");
+		assert.equal(await readMemberBoardRead(dir, "con"), undefined);
 	});
 });

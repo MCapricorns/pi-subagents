@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { writeMembersState } from "../src/swarm/board.ts";
+import { readMemberBoardRead, writeMembersState } from "../src/swarm/board.ts";
 import registerSwarmMemberExtension from "../src/swarm/member-extension.ts";
 
 describe("bundled swarm skill and package manifest", () => {
@@ -112,6 +112,7 @@ describe("swarm member child extension", () => {
 
 		const board = await tools.get("swarm_board").execute("t4", {});
 		assert.match(board.content[0].text, /\[#1 #api builder \d{2}:\d{2}\] @verifier \[done\] API ready/u);
+		assert.deepEqual(await readMemberBoardRead(dir, "builder"), { seqs: [1], counts: { "1": 1 }, ranges: [[0, 1]] });
 
 		// When PI_SWARM_ALLOW_HELPERS=1, depth-1 workers also receive direct swarm_spawn.
 		const prevHelpers = process.env.PI_SWARM_ALLOW_HELPERS;

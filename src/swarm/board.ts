@@ -2,12 +2,13 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { errnoCode, withFileLock, writeJsonAtomically } from "../storage/fs.ts";
+import { errnoCode, isPathInside, withFileLock, writeJsonAtomically } from "../storage/fs.ts";
 import type { ThinkingLevel } from "../core/config.ts";
 
 export const SWARM_CHILD_TOOL_NAMES = ["swarm_post", "swarm_board"] as const;
 export const SWARM_HELPER_TOOL_NAME = "swarm_spawn", DEFAULT_CHANNEL = "main", BOARD_FILE_NAME = "board.jsonl", DEFAULT_READ_MAX_BYTES = 16_384, SPAWN_REQUESTS_DIR = "requests";
-const [LOCK_FILE, MEMBERS_FILE] = ["board.lock", "members.json"] as const;
+const [LOCK_FILE, MEMBERS_FILE, MEMBER_READS_DIR] = ["board.lock", "members.json", "reads"] as const;
+const MAX_RECORDED_READ_SEQS = 2_000, MAX_RECORDED_READ_RANGES = 128;
 const IDENTIFIER_PATTERN = "^[a-z][a-z0-9-]{0,31}$", IDENTIFIER_RE = /^[a-z][a-z0-9-]{0,31}$/u, RESERVED_NAMES = new Set(["coordinator", "all"]);
 // Allow whitespace, punctuation, Markdown emphasis, and CJK before `@`; reject emails and scoped packages.
 const MENTION_RE = /(?<![a-zA-Z0-9.%+\-/\\])(?<![a-zA-Z0-9]_)@(#?[a-zA-Z][a-zA-Z0-9-]{0,31})(?![a-zA-Z0-9_/-]|\.[a-zA-Z0-9])/gu;
@@ -23,8 +24,9 @@ export interface SwarmMemberRecord {
 }
 export interface SwarmMembersState { title: string; goal?: string; done?: boolean; channels: Record<string, SwarmChannelRecord>; members: Record<string, SwarmMemberRecord> }
 export interface SwarmPlanThread { id: string; title: string; goal: string; members: string[]; status?: "pending" | "in_progress" | "verifying" | "done" | "blocked" }
-export interface ReadBoardOptions { since?: number; seqs?: readonly number[]; channel?: string; from?: string; memberName?: string; memberChannels?: readonly string[]; limit?: number; tail?: number; maxBytes?: number }
+export interface ReadBoardOptions { since?: number; seqs?: readonly number[]; includeSeqs?: ReadonlySet<number>; exclude?: (post: BoardPost) => boolean; channel?: string; from?: string; memberName?: string; memberChannels?: readonly string[]; limit?: number; tail?: number; maxBytes?: number }
 export interface ReadBoardResult { posts: BoardPost[]; head: number; lastReturnedSeq: number; truncated: boolean; remaining: number }
+export interface MemberReadReceipt { seqs: number[]; counts: Record<string, number>; ranges: Array<[number, number]> }
 
 export const normalizeMemberName = (raw: string): string => raw.trim().replace(/^@/u, "").toLowerCase();
 export const normalizeChannelName = (raw: string): string => raw.trim().replace(/^#/u, "").toLowerCase();
@@ -157,13 +159,14 @@ function truncateSinglePost(post: BoardPost, maxBytes: number): BoardPost {
 export async function readBoard(swarmDir: string, opts: ReadBoardOptions = {}): Promise<ReadBoardResult> {
 	const { posts: allPosts, head } = await readAllBoardPosts(swarmDir);
 	const maxBytes = opts.maxBytes ?? DEFAULT_READ_MAX_BYTES, limit = opts.limit && opts.limit > 0 ? opts.limit : Number.POSITIVE_INFINITY;
-	const seqSet = opts.seqs?.length ? new Set(opts.seqs) : undefined;
-	let filtered = seqSet ? allPosts.filter((p) => seqSet.has(p.seq)) : opts.since !== undefined ? allPosts.filter((p) => p.seq > opts.since!) : allPosts;
+	const seqSet = opts.seqs?.length ? new Set(opts.seqs) : undefined, includeSeqs = opts.includeSeqs?.size ? opts.includeSeqs : undefined;
+	let filtered = seqSet ? allPosts.filter((p) => seqSet.has(p.seq)) : opts.since !== undefined ? allPosts.filter((p) => p.seq > opts.since! || Boolean(includeSeqs?.has(p.seq))) : allPosts;
+	if (opts.exclude) filtered = filtered.filter((p) => !opts.exclude!(p));
 	const reqChannel = opts.channel ? normalizeChannelName(opts.channel) : undefined;
 	if (reqChannel && reqChannel !== "*") filtered = filtered.filter((p) => p.channel === reqChannel);
 	else if (!reqChannel && opts.memberChannels) {
 		const chSet = new Set([DEFAULT_CHANNEL, ...opts.memberChannels.map((c) => c.toLowerCase())]), member = opts.memberName?.toLowerCase();
-		filtered = filtered.filter((p) => chSet.has(p.channel) || p.all || p.channelMentions.some((c) => chSet.has(c)) || (member !== undefined && (p.from === member || p.mentions.some((m) => matchesMemberTarget(m, member)))));
+		filtered = filtered.filter((p) => Boolean(includeSeqs?.has(p.seq)) || chSet.has(p.channel) || p.all || p.channelMentions.some((c) => chSet.has(c)) || (member !== undefined && (p.from === member || p.mentions.some((m) => matchesMemberTarget(m, member)))));
 	}
 	const reqFrom = opts.from ? normalizeMemberName(opts.from) : undefined;
 	if (reqFrom) filtered = filtered.filter((p) => p.from.toLowerCase() === reqFrom);
@@ -194,3 +197,48 @@ export function formatBoardPage(result: ReadBoardResult, continuation?: { channe
 
 export const readMembersState = async (swarmDir: string): Promise<SwarmMembersState | undefined> => { try { return JSON.parse(await readFile(join(swarmDir, MEMBERS_FILE), "utf8")) as SwarmMembersState; } catch { return undefined; } };
 export const writeMembersState = (swarmDir: string, state: SwarmMembersState): Promise<void> => writeJsonAtomically(join(swarmDir, MEMBERS_FILE), state);
+
+const readReceiptPath = (swarmDir: string, memberName: string): string | undefined => {
+	const name = normalizeMemberName(memberName);
+	if (!IDENTIFIER_RE.test(name)) return undefined;
+	const dir = join(swarmDir, MEMBER_READS_DIR), target = join(dir, `member-${name}.json`);
+	return isPathInside(dir, target) ? target : undefined;
+};
+export async function readMemberBoardRead(swarmDir: string, memberName: string): Promise<MemberReadReceipt | undefined> {
+	const path = readReceiptPath(swarmDir, memberName); if (!path) return undefined;
+	try {
+		const raw = JSON.parse(await readFile(path, "utf8")) as Partial<MemberReadReceipt>;
+		const counts: Record<string, number> = {};
+		if (raw.counts && typeof raw.counts === "object") {
+			for (const [k, v] of Object.entries(raw.counts)) {
+				const seq = Number(k);
+				if (Number.isInteger(seq) && seq > 0 && typeof v === "number" && Number.isInteger(v) && v > 0) counts[String(seq)] = v;
+			}
+		}
+		const seqSet = new Set<number>(Object.keys(counts).map(Number));
+		if (Array.isArray(raw.seqs)) for (const n of raw.seqs) if (typeof n === "number" && Number.isInteger(n) && n > 0) { seqSet.add(n); counts[String(n)] ??= 1; }
+		const seqs = [...seqSet].sort((a, b) => a - b);
+		const ranges = Array.isArray(raw.ranges) ? raw.ranges.filter((r): r is [number, number] => Array.isArray(r) && r.length === 2 && typeof r[0] === "number" && typeof r[1] === "number" && Number.isInteger(r[0]) && Number.isInteger(r[1]) && r[0] >= 0 && r[1] >= r[0]) : [];
+		return seqs.length || ranges.length ? { seqs, counts, ranges } : undefined;
+	} catch { return undefined; }
+}
+export async function recordMemberBoardRead(swarmDir: string, memberName: string, update: { seqs?: readonly number[]; range?: [number, number] }): Promise<void> {
+	const path = readReceiptPath(swarmDir, memberName); if (!path) return;
+	const prev = await readMemberBoardRead(swarmDir, memberName) ?? { seqs: [], counts: {}, ranges: [] }, counts: Record<string, number> = { ...prev.counts };
+	for (const n of new Set(update.seqs ?? [])) if (Number.isInteger(n) && n > 0) counts[String(n)] = (counts[String(n)] ?? 0) + 1;
+	const seqs = Object.keys(counts).map(Number).sort((a, b) => a - b).slice(-MAX_RECORDED_READ_SEQS);
+	const keptCounts = Object.fromEntries(seqs.map((n) => [String(n), counts[String(n)]!])), ranges = [...prev.ranges];
+	if (update.range && update.range[1] >= update.range[0] && update.range[1] > 0) ranges.push(update.range);
+	ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+	const merged: Array<[number, number]> = [];
+	for (const [start, end] of ranges) {
+		const last = merged.at(-1);
+		if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+		else merged.push([start, end]);
+	}
+	await writeJsonAtomically(path, { seqs, counts: keptCounts, ranges: merged.slice(-MAX_RECORDED_READ_RANGES) });
+}
+export const clearMemberBoardRead = (swarmDir: string, memberName: string): Promise<void> => {
+	const path = readReceiptPath(swarmDir, memberName);
+	return path ? rm(path, { force: true }).catch(() => undefined) : Promise.resolve();
+};
