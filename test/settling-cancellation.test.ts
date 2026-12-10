@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getSubagentsRoot } from "../src/storage/fs.ts";
 import { DEFAULT_CONFIG } from "../src/core/config.ts";
@@ -31,8 +31,9 @@ process.stdin.on("data", (chunk) => {
 });`;
 
 /** Start a real child that finishes at once, then hold the run in its
- * settlement phase (child done, integration pending) until released. */
-async function settlingRun() {
+ * settlement phase (child done, integration pending) until released. The teardown is registered with `t` as soon as
+ * this setup has a global side effect, so a failing setup step cannot leak the child, the storage root, or argv. */
+async function settlingRun(t: TestContext) {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-settling-"));
 	const previousScript = process.argv[1];
 	const sent: Array<{ message: any; options: any }> = [];
@@ -44,7 +45,20 @@ async function settlingRun() {
 	const runtime = createRuntime(pi, join(root, "pi-subagents.json"));
 	const child = join(root, "child.mjs");
 	await writeFile(child, CHILD, "utf8");
+	let release: () => void = () => undefined;
+	const released = new Promise<void>((resolve) => { release = resolve; });
+	let entered!: () => void;
+	const settling = new Promise<void>((resolve) => { entered = resolve; });
+	const cleanup = async () => {
+		release();
+		process.argv[1] = previousScript;
+		await runtime.shutdown();
+		monitor.clear();
+		await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
+		await rm(root, { recursive: true, force: true });
+	};
 	process.argv[1] = child;
+	t.after(cleanup);
 	const core = createDispatchCore(runtime);
 	const context = { cwd: root, mode: "tui", scopedModels: [], modelRegistry: { getAvailable: () => [] },
 		ui: { notify: (message: string) => notices.push(message) } } as unknown as ExtensionContext;
@@ -53,10 +67,6 @@ async function settlingRun() {
 		config: DEFAULT_CONFIG,
 		agents: loadBuiltinAgents(),
 	});
-	let release!: () => void;
-	const released = new Promise<void>((resolve) => { release = resolve; });
-	let entered!: () => void;
-	const settling = new Promise<void>((resolve) => { entered = resolve; });
 	const started = await core.startBackground("worker", "Finish then integrate", root, "shared");
 	assert.ok(started.runId);
 	const thread = runtime.threads.get(started.runId) as SubagentThread;
@@ -67,45 +77,35 @@ async function settlingRun() {
 		if (result) result.integrationStatus = "integrated";
 		return { status: "integrated", integrated: true, hadChanges: true };
 	};
-	const cleanup = async () => {
-		release();
-		process.argv[1] = previousScript;
-		await runtime.shutdown();
-		monitor.clear();
-		await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
-		await rm(root, { recursive: true, force: true });
-	};
-	return { root, pi, runtime, thread, sent, notices, context, settling, release, cleanup };
+	return { root, pi, runtime, thread, sent, notices, context, settling, release };
 }
 
 describe("cancellation during settlement", () => {
-	it("Escape keeps a finished run's real result and delivers it next turn without waking main", { timeout: 15_000 }, async () => {
-		const h = await settlingRun();
-		try {
-			await h.settling;
-			assert.equal(h.thread.lifecycleOperation, "settle");
-			h.thread.isolation = "worktree";
-			await cancelActiveWork(h.runtime, "Parent run was cancelled.", { context: h.context });
-			assert.equal(h.thread.retired, undefined, "a finished run is not cancelled");
-			assert.equal(h.sent.some(({ message }) => message.customType === "subagent-cancelled"), false);
-			assert.deepEqual(h.notices, [`#${h.thread.id} worker finished and is applying worktree changes.`]);
-			// A follow-up agent_settled cancellation while the sibling is still settling must not duplicate the notice.
-			await cancelActiveWork(h.runtime, "Parent run was cancelled.", { context: h.context });
-			assert.deepEqual(h.notices, [`#${h.thread.id} worker finished and is applying worktree changes.`]);
-			h.release();
-			await h.thread.generationCompletion;
-			h.runtime.completionBatcher.flush();
-			assert.equal(h.thread.state, "completed");
-			assert.equal(h.runtime.settledRuns.get(h.thread.id)?.exitCode, 0);
-			const results = h.sent.filter(({ message }) => message.customType === "subagent-result");
-			assert.equal(results.length, 1);
-			assert.match(results[0]!.message.content, /^✓ #1 worker · Finish then integrate · result: /u);
-			assert.match(await readFile(results[0]!.message.details.resultFiles[0], "utf8"), /finished work/u);
-			assert.doesNotMatch(results[0]!.message.content, /aborted|cancelled/iu);
-			assert.deepEqual(results[0]!.options, { deliverAs: "nextTurn", triggerTurn: false });
-			assert.equal(h.notices.length, 2);
-			assert.match(h.notices[1]!, /^✓ #\d+ worker · Finish then integrate · fixture\/bench.*↑33 ↓7 \$0\.0003/u);
-		} finally { await h.cleanup(); }
+	it("Escape keeps a finished run's real result and delivers it next turn without waking main", { timeout: 15_000 }, async (t) => {
+		const h = await settlingRun(t);
+		await h.settling;
+		assert.equal(h.thread.lifecycleOperation, "settle");
+		h.thread.isolation = "worktree";
+		await cancelActiveWork(h.runtime, "Parent run was cancelled.", { context: h.context });
+		assert.equal(h.thread.retired, undefined, "a finished run is not cancelled");
+		assert.equal(h.sent.some(({ message }) => message.customType === "subagent-cancelled"), false);
+		assert.deepEqual(h.notices, [`#${h.thread.id} worker finished and is applying worktree changes.`]);
+		// A follow-up agent_settled cancellation while the sibling is still settling must not duplicate the notice.
+		await cancelActiveWork(h.runtime, "Parent run was cancelled.", { context: h.context });
+		assert.deepEqual(h.notices, [`#${h.thread.id} worker finished and is applying worktree changes.`]);
+		h.release();
+		await h.thread.generationCompletion;
+		h.runtime.completionBatcher.flush();
+		assert.equal(h.thread.state, "completed");
+		assert.equal(h.runtime.settledRuns.get(h.thread.id)?.exitCode, 0);
+		const results = h.sent.filter(({ message }) => message.customType === "subagent-result");
+		assert.equal(results.length, 1);
+		assert.match(results[0]!.message.content, /^✓ #1 worker · Finish then integrate · result: /u);
+		assert.match(await readFile(results[0]!.message.details.resultFiles[0], "utf8"), /finished work/u);
+		assert.doesNotMatch(results[0]!.message.content, /aborted|cancelled/iu);
+		assert.deepEqual(results[0]!.options, { deliverAs: "nextTurn", triggerTurn: false });
+		assert.equal(h.notices.length, 2);
+		assert.match(h.notices[1]!, /^✓ #\d+ worker · Finish then integrate · fixture\/bench.*↑33 ↓7 \$0\.0003/u);
 	});
 
 	it("Escape hands successes already held for delivery to the next turn instead of discarding them", async () => {
@@ -130,35 +130,31 @@ describe("cancellation during settlement", () => {
 		}
 	});
 
-	it("stop-all selection leaves a settling run alone", { timeout: 15_000 }, async () => {
-		const h = await settlingRun();
-		try {
-			await h.settling;
-			const targets = [...h.runtime.threads.values()]
-				.filter((thread) => isActiveThread(thread) && !thread.retired && !isSettlingThread(thread))
-				.map((thread) => thread.id);
-			assert.deepEqual(targets, []);
-			const outcome = await stopThreads(h.runtime, targets, "Stopped by /subagents-stop.");
-			assert.deepEqual(outcome.stopped, []);
-			h.release();
-			await h.thread.generationCompletion;
-			assert.equal(h.thread.state, "completed");
-		} finally { await h.cleanup(); }
+	it("stop-all selection leaves a settling run alone", { timeout: 15_000 }, async (t) => {
+		const h = await settlingRun(t);
+		await h.settling;
+		const targets = [...h.runtime.threads.values()]
+			.filter((thread) => isActiveThread(thread) && !thread.retired && !isSettlingThread(thread))
+			.map((thread) => thread.id);
+		assert.deepEqual(targets, []);
+		const outcome = await stopThreads(h.runtime, targets, "Stopped by /subagents-stop.");
+		assert.deepEqual(outcome.stopped, []);
+		h.release();
+		await h.thread.generationCompletion;
+		assert.equal(h.thread.state, "completed");
 	});
 
-	it("an explicit stop during settlement retires the run but keeps its real result", { timeout: 15_000 }, async () => {
-		const h = await settlingRun();
-		try {
-			await h.settling;
-			const stopping = stopThreads(h.runtime, [h.thread.id], "Stopped by /subagents-stop.");
-			h.release();
-			const outcome = await stopping;
-			assert.match(outcome.stopped.join(", "), /already finished; result kept/u);
-			const result = h.runtime.settledRuns.get(h.thread.id);
-			assert.equal(result?.exitCode, 0);
-			assert.notEqual(result?.stopReason, "aborted");
-			assert.equal(result?.integrationStatus, "integrated");
-			assert.equal(h.thread.retired, true);
-		} finally { await h.cleanup(); }
+	it("an explicit stop during settlement retires the run but keeps its real result", { timeout: 15_000 }, async (t) => {
+		const h = await settlingRun(t);
+		await h.settling;
+		const stopping = stopThreads(h.runtime, [h.thread.id], "Stopped by /subagents-stop.");
+		h.release();
+		const outcome = await stopping;
+		assert.match(outcome.stopped.join(", "), /already finished; result kept/u);
+		const result = h.runtime.settledRuns.get(h.thread.id);
+		assert.equal(result?.exitCode, 0);
+		assert.notEqual(result?.stopReason, "aborted");
+		assert.equal(result?.integrationStatus, "integrated");
+		assert.equal(h.thread.retired, true);
 	});
 });

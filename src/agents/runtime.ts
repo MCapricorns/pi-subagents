@@ -8,7 +8,7 @@ import { comparablePath, ensureSafeSubagentsRoot, getProjectRoot, getSubagentsRo
 import { releaseWorktreeLock, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../storage/git.ts";
 import { persistRecoveryRecords, recoveryRecordFromFinalization, removeRecoveryRecord } from "../storage/cleanup.ts";
 import type { ThinkingLevel } from "../core/config.ts";
-import { emptyUsage, formatCompletionBlock, formatDuration, formatTaskSummary, formatUsage, formatUsageTokens, formatWorktreeStatus, isFailedResult, isRunActiveStatus, monitor, runLabel, statusLabel, sumUsage, type SingleResult, type UsageStats } from "../core/monitor.ts";
+import { emptyUsage, formatCompletionBlock, formatDuration, formatTaskSummary, formatUsage, formatUsageTokens, formatWorktreeStatus, isFailedResult, isRunActiveStatus, monitor, plural, runLabel, statusLabel, sumUsage, type SingleResult, type UsageStats } from "../core/monitor.ts";
 import { isActiveThread, isLiveState, isLiveThread, type ThreadLifecycleOperation, type ThreadState } from "./roles.ts";
 import { BackgroundTaskQueue, type RunControl, type SteeringReceipt } from "./runner.ts";
 import { clearThreadLease } from "./guard.ts";
@@ -16,13 +16,12 @@ import { clearThreadLease } from "./guard.ts";
 export const CANCELLATION_STATS_ENTRY = "subagent-cancellation-stats";
 const COMPLETION_DEBOUNCE_MS = 150, COMPLETION_MAX_WAIT_MS = 1_000, CONTROL_QUIESCE_TIMEOUT_MS = 20_000;
 const PENDING_STOP_RECOVERY_ERROR = "integration had not finished when the run was stopped";
-const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
 interface CompletionBatcher<T> { push(item: T): void; flush(): void; dispose(): T[] }
 export interface CompletionMessageItem { runId?: number; agent: string; block: string; resultFile?: string; usage?: UsageStats; model?: string }
 export interface SubagentThread {
 	id: number; durableId: string; agentName: string; task: string; cwd: string; executionCwd: string;
-	thinkingLevel?: ThinkingLevel; isolation: IsolationMode; worktree?: WorktreeIsolation; state: ThreadState;
+	thinkingLevel?: ThinkingLevel; isolation: IsolationMode; automaticIsolation?: boolean; worktree?: WorktreeIsolation; state: ThreadState;
 	control: RunControl; lastSteering?: SteeringReceipt & { message: string }; queueController?: AbortController;
 	generationCompletion: Promise<void>; lifecycleVersion: number; lifecycleOperation?: ThreadLifecycleOperation;
 	sessionId?: string; sessionDir?: string; elapsedMs: number; lastResult?: SingleResult; retired?: boolean; waitingFor?: string;
@@ -43,7 +42,8 @@ export interface SubagentRuntime {
 	shutdownHooks: Array<() => Promise<void> | void>; sessionDirs: Set<string>; swarmProjects: Set<string>; swarmSessions: Set<string>;
 	retainSession: (result: Pick<SingleResult, "sessionDir" | "sessionId">) => void; registerRunLock: (runId: number, lock: DirectoryOccupancyLock) => void;
 	releaseRunLock: (runId: number) => void; resultFiles: Set<string>; retainResultFile: (path: string) => void;
-	notifiedSharedFallbackDirs: Set<string>; retireThreadSession: (thread: SubagentThread) => void; shutdown: () => Promise<void>;
+	notifiedSharedFallbackDirs: Set<string>; retireThreadSession: (thread: SubagentThread) => void;
+	emitEvent: (channel: string, data: unknown) => void; shutdown: () => Promise<void>;
 }
 export type BeforeCancelHook = (reason: string, opts: { context?: ExtensionContext; notifyParent: boolean }) => Promise<boolean | void> | boolean | void;
 export interface CancellationHooks { beforeCancel?: BeforeCancelHook }
@@ -144,6 +144,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			const { sessionDir, sessionId } = t;
 			try { removeSessionArtifact(sessionDir, sessionId); if (isFlatSessionsContainer(sessionDir)) { if (sessionId) retainedFlatSessions.delete(flatKey(sessionDir, sessionId)); } else runtime.sessionDirs.delete(sessionDir); t.sessionDir = t.sessionId = undefined; } catch {}
 		},
+		emitEvent: (channel, data) => { try { pi.events?.emit(channel, data); } catch {} },
 		registerRunResult: (id, result) => { runtime.settledRuns.set(id, result); const ls = runtime.settledListeners.get(id); if (ls) { runtime.settledListeners.delete(id); invokeListeners(ls, result); } },
 		shutdown: async () => {
 			if (!runtime.sessionActive) return;
@@ -152,6 +153,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			for (const t of all) { if (t.lifecycleOperation === "settle") continue; t.lifecycleVersion++; t.lifecycleOperation = "stop"; if (!t.retired && isLiveState(t.state)) { interrupting.push(t); t.state = "stopped"; } }
 			runtime.completionBatcher.dispose(); heldCompletions = []; compactionInFlight = false; runtime.backgroundQueue.cancelAll();
 			await Promise.all([...interrupting.map((t) => t.control.stop("Parent session shut down").catch(() => undefined)), ...all.map((t) => t.generationCompletion?.catch(() => undefined)), runtime.backgroundQueue.waitForIdle()]);
+			await Promise.all(all.filter((t) => t.worktree && t.worktree.state === "active").map((t) => t.worktree!.discard().catch(() => undefined)));
 			const dels: Array<Promise<unknown>> = [
 				...[...runtime.sessionDirs].filter((d) => !isFlatSessionsContainer(d)).map((d) => rm(d, { recursive: true, force: true }).catch(() => undefined)),
 				...[...runtime.resultFiles].map((f) => rm(f, { force: true }).catch(() => undefined)),
@@ -209,6 +211,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 				wrotePending = true; pendingId = `#${runId}`;
 			} else if (fin?.status === "retained" && !fin.integrated) retainedId = `#${runId}`;
 			runtime.registerRunResult(runId, stoppedResult); thread.lastResult = stoppedResult;
+			runtime.emitEvent("pi-subagents:run_settled", { runId, agent: stoppedResult.agent, status: wasSettle && !isFailedResult(stoppedResult) ? "completed" : "cancelled", model: stoppedResult.model, thinking: stoppedResult.thinking, isolation: stoppedResult.isolation, integrationStatus: stoppedResult.integrationStatus, elapsedMs: thread.elapsedMs, usage: { ...stoppedResult.usage } });
 		}
 		clearThreadLease(runtime, runId); monitor.removeRun(runId); if (ready) runtime.retireThreadSession(thread);
 		void Promise.allSettled([intr.stopping, completion, finDone]).then(async ([, , fin]) => {
@@ -231,9 +234,9 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 // --- Unified cancellation hooks ---
 const cancellations = new WeakMap<SubagentRuntime, { done: Promise<void>; notifyParent: boolean }>(), cancelHooks = new WeakMap<SubagentRuntime, CancellationHooks>(), beforeInFlight = new WeakMap<SubagentRuntime, Promise<boolean>>();
 export const isSettlingThread = (t: SubagentThread): boolean => !t.retired && t.lifecycleOperation === "settle";
-const formatStoppedRun = (rt: SubagentRuntime, t: SubagentThread) => {
+const formatStoppedRun = (rt: SubagentRuntime, t: SubagentThread, label?: string) => {
 	const r = rt.settledRuns.get(t.id);
-	return [`#${t.id} ${t.agentName}`, monitor.findRun(t.id)?.label ?? runLabel(t.task, { cwd: t.cwd }), formatDuration(t.elapsedMs), r?.model && formatTaskSummary(r.model, 60, false), r && formatUsage(r.usage), r?.integrationStatus !== undefined && formatWorktreeStatus(r.integrationStatus, r.integrationApplied)].filter(Boolean).join(" · ");
+	return [`#${t.id} ${t.agentName}`, label ?? monitor.findRun(t.id)?.label ?? runLabel(t.task, { cwd: t.cwd }), formatDuration(t.elapsedMs), r?.model && formatTaskSummary(r.model, 60, false), r && formatUsage(r.usage), r?.integrationStatus !== undefined && formatWorktreeStatus(r.integrationStatus, r.integrationApplied)].filter(Boolean).join(" · ");
 };
 export function cancelActiveWork(runtime: SubagentRuntime, reason: string, { context, notifyParent = true, pruneMonitor = false }: CancellationOptions = {}): Promise<void> {
 	const existing = cancellations.get(runtime);
@@ -243,12 +246,13 @@ export function cancelActiveWork(runtime: SubagentRuntime, reason: string, { con
 	runtime.discardCompletions(notifyParent);
 	const threads = [...runtime.threads.values()], newlyDeferred = notifyParent ? threads.filter(isSettlingThread).filter((t) => runtime.deferRunDelivery(t.id)) : [];
 	const active = threads.filter((t) => isLiveThread(t) && !(notifyParent && isSettlingThread(t))), ids = active.map((t) => t.id);
+	const labels = new Map(active.map((t) => [t.id, monitor.findRun(t.id)?.label]));
 	const runCount = plural(ids.length, "subagent run"), idList = ids.map((id) => `#${id}`).join(", "), shouldPrune = ids.length > 0 || pruneMonitor;
 	if (shouldPrune) monitor.beginTurn();
 	const entry = existing ?? { done: Promise.resolve(), notifyParent }; entry.notifyParent = notifyParent;
 	const stopping = stopThreads(runtime, ids, reason).then(() => {
 		if (shouldPrune) monitor.beginTurn();
-		if (entry.notifyParent && runtime.sessionActive && ids.length) runtime.recordCancellation(ids, context?.mode === "tui" ? [`Stopped ${runCount}`, ...active.map((t) => formatStoppedRun(runtime, t))] : undefined);
+		if (entry.notifyParent && runtime.sessionActive && ids.length) runtime.recordCancellation(ids, context?.mode === "tui" ? [`Stopped ${runCount}`, ...active.map((t) => formatStoppedRun(runtime, t, labels.get(t.id)))] : undefined);
 	});
 	const done: Promise<void> = (existing ? Promise.all([existing.done.catch(() => undefined), stopping]) : stopping).then(() => undefined).finally(() => { if (entry.done === done) { runtime.discardCompletions(entry.notifyParent); runtime.suppressCompletions = false; cancellations.delete(runtime); } });
 	entry.done = done; cancellations.set(runtime, entry);

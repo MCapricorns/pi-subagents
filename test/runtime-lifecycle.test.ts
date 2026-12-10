@@ -10,6 +10,11 @@ import { MAX_CONCURRENT_SUBAGENTS } from "../src/agents/roles.ts";
 import { BackgroundTaskQueue } from "../src/agents/runner.ts";
 import { createRuntime, type CompletionMessageItem } from "../src/agents/runtime.ts";
 
+// Unique config dir per runtime: getSubagentsRoot hashes dirname(configPath), and shared dirs make concurrent
+// test files' teardowns delete each other's storage.
+let configSeq = 0;
+const uniqueConfigPath = () => join(tmpdir(), `pi-subagents-runtime-lifecycle-${process.pid}-${++configSeq}`, "config.json");
+
 function deferred(): { promise: Promise<void>; resolve: () => void } {
 	let resolve!: () => void;
 	const promise = new Promise<void>((done) => {
@@ -181,7 +186,7 @@ describe("background task ownership", () => {
 describe("completion delivery ownership", () => {
 	it("steers completions before the next parent model call and delivers an awaited result once", async () => {
 		const sent: Array<{ message: any; options: any }> = [];
-		const configPath = join(tmpdir(), "pi-subagents-test-config.json");
+		const configPath = uniqueConfigPath();
 		const runtime = createRuntime(fakePi(sent), configPath);
 		try {
 			runtime.claimRunDelivery(1, "await");
@@ -212,7 +217,7 @@ describe("completion delivery ownership", () => {
 
 	it("flushes held successes before an immediate failure", async () => {
 		const sent: Array<{ message: any; options: any }> = [];
-		const configPath = join(tmpdir(), "pi-subagents-test-config.json");
+		const configPath = uniqueConfigPath();
 		const runtime = createRuntime(fakePi(sent), configPath);
 		try {
 			runtime.claimRunDelivery(1, "background");
@@ -239,7 +244,7 @@ describe("completion delivery ownership", () => {
 			on: (event: string, cb: () => void) => handlers.set(event, cb),
 			sendMessage: (message: unknown, options: unknown) => sent.push({ message, options }),
 		} as unknown as ExtensionAPI;
-		const configPath = join(tmpdir(), "pi-subagents-order-config.json");
+		const configPath = uniqueConfigPath();
 		const runtime = createRuntime(pi, configPath);
 		try {
 			handlers.get("session_before_compact")?.();
@@ -266,7 +271,7 @@ describe("completion delivery ownership", () => {
 			on: (event: string, cb: (event?: any) => void) => handlers.set(event, cb),
 			sendMessage: (message: unknown, options: unknown) => sent.push({ message, options }),
 		} as unknown as ExtensionAPI;
-		const configPath = join(tmpdir(), "pi-subagents-compact-abort-config.json");
+		const configPath = uniqueConfigPath();
 		const runtime = createRuntime(pi, configPath);
 		try {
 			handlers.get("session_before_compact")?.();

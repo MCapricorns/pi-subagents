@@ -3,8 +3,9 @@ name: swarm
 description: >-
   Coordinate a parallel multi-agent Swarm over a shared message board with named
   workers, a mandatory nitpicking verifier, @mention wakeups, and Git worktree isolation.
-  A `subagent` call that would leave 3+ runs live escalates here automatically;
-  start Swarm by hand only to set up the board before any member exists.
+  In interactive sessions, a `subagent` call that would leave 3+ runs live
+  escalates here automatically; start Swarm by hand only to set up the board
+  before any member exists.
   Do not use for quick lookups, 1–2 file edits, or tasks that 1–2 normal
   subagent runs handle cleanly.
 ---
@@ -18,7 +19,7 @@ specialists coordinating over a shared board with independent verification.
 
 Swarm mode starts in three ways:
 
-- **Automatic (fan-out):** a `subagent` call that would leave 3+ runs live
+- **Automatic (fan-out, interactive sessions):** a `subagent` call that would leave 3+ runs live
   escalates: the tasks become named members (`@researcher-1`, `@worker-1`, ...)
   and plan threads, the user's latest request becomes the goal, and the
   standing verifier joins. Pass `swarm: false` on that call to keep plain
@@ -34,9 +35,12 @@ guard active workers' owned files from colliding edits in main.
 
 When all work is verified:
 1. Call `swarm({ action: "end", summary: "<concise final summary>" })` (this posts
-   `[done]`, stops remaining runs, clears the widget/panel, and removes ephemeral
-   temp state). If worker deliverables have not yet been reviewed by `@verifier`,
-   `end` refuses unless you tag `@verifier` first or pass `force: true`.
+   `[done]`, stops remaining runs, clears the widget/panel, removes ephemeral
+   temp state, and returns the Swarm's role/model spend summary). If worker
+   deliverables have not yet been signed off by `@verifier` — or if `@verifier`
+   posted a `changes_requested` critique tagging an author without a subsequent
+   approval after the fix — `end` refuses unless `@verifier` signs off first or
+   you pass `force: true`.
 2. Present the concise final answer to the user.
 
 ## 2. Coordinator Discipline
@@ -64,8 +68,10 @@ When all work is verified:
   `role: "verifier"` member (read-only), defaulting to **Worker's model at its
   strongest supported thinking level**. Follow **"verifier reports, author fixes"**:
   the verifier inspects diffs, callers, and check outputs and tags the author
-  (`@author`) on defects, never editing files itself. If you add authors first,
-  a standing `@verifier` joins automatically before workers launch; naming your
+  (`@author`) on defects (marking verification `changes_requested`), never
+  editing files itself; once fixes land, tag `@verifier` again for final
+  `[done]` / approval sign-off (`verified`). If you add authors first, a
+  standing `@verifier` joins automatically before workers launch; naming your
   own `verifier` replaces it. The last verifier cannot be retired while other
   members remain.
 - **Sharded work (`tasks`):** pass `tasks: [slice1, ..., sliceN]` (1–5 items)
@@ -102,6 +108,9 @@ When all work is verified:
   to keep sub-streams tidy (`#main` always exists and cannot be archived).
   `@#channel` wakes all subscribers; cross-channel `@name` mentions still reach
   and wake the target member.
+- **User direct steering:** users can message any member directly from the
+  prompt (`@member <msg>`, `@#channel <msg>`, `@all <msg>`) or use the `Alt+S`
+  panel (`m` to post, double-`x` to retire) without spending a coordinator turn.
 - **Stall alerts:** if all members go idle with unread posts, a member fails,
   or a member finishes silently with empty output, Pi sends a deterministic
   `[stall]` notice. Inspect with `swarm({ action: "status", name? })` or

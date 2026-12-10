@@ -15,7 +15,7 @@ import {
 function renderSections(
 	agents: AgentConfig[],
 	leases: Iterable<PhaseLeaseSource> = [],
-	options?: { codemodeMode?: CodemodeMode; codemodeActive?: boolean; scriptToolName?: string; swarmAvailable?: boolean },
+	options?: { codemodeMode?: CodemodeMode; scriptToolName?: string; swarmAvailable?: boolean },
 ): string {
 	const sections: Record<string, string> = {};
 	installDelegationSections(sections, agents, leases, "", options);
@@ -69,23 +69,23 @@ describe("renderSections", () => {
 		assert.doesNotMatch(directive, /workflow/iu);
 		assert.doesNotMatch(directive, /Running subagents:|Active phase leases:/u);
 
-		const withoutCodemode = renderSections(roles, [], { codemodeActive: false });
+		const withoutCodemode = renderSections(roles, [], { codemodeMode: "off" });
 		assert.equal(withoutCodemode, directive);
 		assert.doesNotMatch(withoutCodemode, /codemode/iu);
 
 		assert.doesNotMatch(directive, /Swarm/u);
 
-		const withCodemode = renderSections(roles, [], { codemodeActive: true });
+		const withCodemode = renderSections(roles, [], { codemodeMode: "on" });
 		assert.ok(withCodemode.length < 2_900, `directive with codemode is ${withCodemode.length} characters`);
 		assert.match(withCodemode, /Use `codemode` only for small main-side lookups or batches; call `subagent\*` tools directly, never inside `codemode`\./u);
 
 		const withSwarm = renderSections(roles, [], { swarmAvailable: true });
 		assert.ok(withSwarm.length < 2_900, `directive with swarm is ${withSwarm.length} characters`);
-		assert.match(withSwarm, /A `subagent` call that would leave 3\+ runs live escalates to Swarm automatically: the tasks become named members and a verifier joins\./u);
+		assert.match(withSwarm, /A `subagent` call that would leave 3\+ runs live escalates to Swarm automatically in interactive sessions: the tasks become named members and a verifier joins\./u);
 		assert.match(withSwarm, /Pass `swarm: false` only when plain runs are clearly better/u);
 		assert.doesNotMatch(withSwarm, /codemode/iu);
 
-		const withBoth = renderSections(roles, [], { codemodeActive: true, swarmAvailable: true });
+		const withBoth = renderSections(roles, [], { codemodeMode: "on", swarmAvailable: true });
 		assert.ok(withBoth.length < 2_900, `directive with codemode+swarm is ${withBoth.length} characters`);
 		assert.match(withBoth, /call `subagent\*` and `swarm\*` tools directly, never inside `codemode`\./u);
 

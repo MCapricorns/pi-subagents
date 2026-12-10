@@ -90,6 +90,22 @@ describe("swarm mention parser and validation", () => {
 		assert.ok(warnings.some((w) => /unknown channel @#missing-ch/u.test(w)));
 	});
 
+	it("reports a fully retired shard group as retired and prefers an active shard over a retired namesake", () => {
+		const warnings = findInvalidMentionWarnings(
+			{ mentions: ["audit", "audit-9", "builder"], channelMentions: [] },
+			{
+				channels: { main: {} },
+				members: [
+					{ name: "audit-1", state: "retired" },
+					{ name: "audit-2", state: "retired" },
+					{ name: "builder", state: "retired" },
+					{ name: "builder-2", state: "waiting" },
+				],
+			},
+		);
+		assert.deepEqual(warnings, ["@audit is retired and will not wake", "unknown member @audit-9 (active: @builder-2)"]);
+	});
+
 	it("validates writable channels via shared assertChannelWritable", () => {
 		const channels = { main: {}, api: {}, old: { archived: true } };
 		assert.equal(assertChannelWritable("#API", channels), "api");
@@ -217,6 +233,17 @@ describe("swarm board atomic appends and cursor-safe pagination", () => {
 		const page = await readBoard(dir, { since: 0 });
 		assert.deepEqual(page.posts.map((post) => post.text), ["complete", "after crash"]);
 		assert.equal(page.head, 2);
+	});
+
+	it("starts a fresh line when the very first record is torn", async (t) => {
+		const dir = await mkdtemp(join(tmpdir(), "pi-swarm-board-torn-first-"));
+		t.after(() => rm(dir, { recursive: true, force: true }));
+		await writeFile(join(dir, BOARD_FILE_NAME), '{"seq":1,"text":"torn', "utf8");
+		const next = await appendBoardPost(dir, { from: "worker", text: "after crash" });
+		assert.equal(next.seq, 1);
+		const page = await readBoard(dir, { since: 0 });
+		assert.deepEqual(page.posts.map((post) => post.text), ["after crash"]);
+		assert.equal(page.head, 1);
 	});
 
 	it("persists and reloads members.json atomically", async (t) => {

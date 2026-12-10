@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { errorMessage } from "../storage/fs.ts";
-import { commandFailure, PLATFORM_GIT_CONFIG, runCommand, SANITIZED_GIT_ENV, type CommandResult, type CommandRunner } from "../storage/git.ts";
+import { commandFailure, GIT_HARDENED_CONFIG, PLATFORM_GIT_CONFIG, runCommand, SANITIZED_GIT_ENV, type CommandResult, type CommandRunner } from "../storage/git.ts";
 
 export const RESEARCHER_GIT_TOOL_NAME = "git_read";
 const TIMEOUT_MS = 30_000, MAX_CAPTURE = 2 * 1024 * 1024, MAX_LINES = 2_000, MAX_BYTES = 50 * 1024;
@@ -12,7 +12,7 @@ const READ_ENV: Readonly<Record<string, string | undefined>> = { ...SANITIZED_GI
 const wordSet = (w: string): ReadonlySet<string> => new Set(w.split(" "));
 const DIFF_CAPABLE = wordSet("diff show log diff-tree diff-files diff-index range-diff");
 const UNCONDITIONAL = new Set([...DIFF_CAPABLE, ..."status blame annotate rev-parse rev-list merge-base ls-files ls-tree cat-file describe name-rev shortlog grep for-each-ref show-ref count-objects cherry".split(" ")]);
-const BLOCKED_LONG = ["--output", "--ext-diff", "--textconv", "--exec", "--paginate", "--open-files-in-pager"];
+const BLOCKED_LONG = ["--output", "--ext-diff", "--textconv", "--exec", "--paginate", "--open-files-in-pager", "--filters"];
 const COMMON_VAL = wordSet("--sort --format --contains --no-contains --merged --no-merged --points-at");
 const FLAG_MODES = {
 	branch: { bool: wordSet("-a --all -r --remotes -v -vv --verbose -q --quiet -l --list --show-current --no-abbrev --no-column --no-color --omit-empty -i --ignore-case"), opt: wordSet("--abbrev --column --color") },
@@ -66,9 +66,18 @@ export function buildReadOnlyGitArgs(args: readonly string[]): string[] {
 		if (!ok) throw new Error(rule.message(first));
 		if (first?.startsWith("-") && rule.blockedAfterFlag) for (const a of rest) { if (a === "--") break; if (!a.startsWith("-") && rule.blockedAfterFlag.has(a)) throw new Error(rule.message(a)); }
 	}
-	const globals = ["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.pager=cat", "-c", "color.ui=false", ...PLATFORM_GIT_CONFIG];
-	const harden = DIFF_CAPABLE.has(sub) || (sub === "stash" && rest[0] === "show") ? ["--no-ext-diff", "--no-textconv"] : [];
-	return harden.length && sub === "stash" ? [...globals, sub, rest[0]!, ...harden, ...rest.slice(1)] : [...globals, sub, ...harden, ...rest];
+	const globals = ["--no-pager", "--no-optional-locks", ...GIT_HARDENED_CONFIG, "-c", "core.pager=cat", "-c", "color.ui=false", ...PLATFORM_GIT_CONFIG];
+	if (sub === "stash" && (rest[0] === "show" || rest[0] === "list")) return [...globals, sub, rest[0]!, "--no-ext-diff", "--no-textconv", ...rest.slice(1)];
+	if (sub === "reflog" && rest[0] !== "exists") return rest[0] === "show" ? [...globals, sub, "show", "--no-ext-diff", "--no-textconv", ...rest.slice(1)] : [...globals, sub, "--no-ext-diff", "--no-textconv", ...rest];
+	if (sub === "remote") {
+		let i = 0; while (i < rest.length && FIRST_ARG_RULES.remote!.leadingFlags!.has(rest[i]!)) i++;
+		if (rest[i] === "show") {
+			const after = rest.slice(i + 1), dash = after.indexOf("--"), flags = dash >= 0 ? after.slice(0, dash) : after;
+			return flags.includes("-n") ? [...globals, sub, ...rest] : [...globals, sub, ...rest.slice(0, i + 1), "-n", ...after];
+		}
+	}
+	const harden = DIFF_CAPABLE.has(sub) ? ["--no-ext-diff", "--no-textconv"] : (sub === "blame" || sub === "annotate") ? ["--no-textconv"] : [];
+	return [...globals, sub, ...harden, ...rest];
 }
 
 export function formatGitReadOutput(raw: string): string {

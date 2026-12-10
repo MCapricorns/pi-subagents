@@ -140,13 +140,14 @@ export function resolveVerifierModel(config: SubagentsConfig, ctx: ModelContext,
 	return { ref, ...(unavail ? { unavailableSelectedRef: unavail, unavailableReason: reason } : {}), model, thinkingLevel, modelSource, thinkingSource: savedThinking ? "configured" : "strongest" };
 }
 export function resolveDispatchModelRoute<T extends { name: string; model?: string }>(
-	agent: T, config: SubagentsConfig, ctx: ModelContext, override?: { model?: string; thinking?: ThinkingLevel },
+	agent: T, config: SubagentsConfig, ctx: ModelContext, override?: { model?: string; thinking?: ThinkingLevel; allowMainModel?: boolean },
 ): { agent: T; error?: string; thinkingLevel: ThinkingLevel } {
 	if (!(BUILTIN_AGENT_NAMES as readonly string[]).includes(agent.name)) throw new Error(`Unknown subagent role: ${agent.name}`);
 	const role = agent.name as AgentName, unavailMsg = (ref: string) => `${agent.name} model ${ref} is unavailable in this session. Dispatch paused; ${unavailableModelHint(ref, ctx)} No main-model ${agent.name} was started.`;
 	const ov = cleanRef(override?.model);
 	if (ov) {
-		const found = findModelByRef(availableModelsInScope(ctx), ov), pref = override?.thinking ?? config[role].thinking;
+		const found = findModelByRef(availableModelsInScope(ctx), ov) ?? (override?.allowMainModel && ov === currentModelRef(ctx) ? ctx.model : undefined);
+		const pref = override?.thinking ?? config[role].thinking;
 		return found ? { agent: { ...agent, model: modelRef(found) }, thinkingLevel: clampThinking(found, pref) } : { agent: { ...agent, model: ov }, thinkingLevel: pref, error: unavailMsg(ov) };
 	}
 	const r = resolveRoleModel(config, role, ctx);

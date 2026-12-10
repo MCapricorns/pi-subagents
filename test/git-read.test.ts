@@ -28,6 +28,24 @@ describe("buildReadOnlyGitArgs", () => {
 		const stashIndex = stashShow.indexOf("stash");
 		assert.deepEqual(stashShow.slice(stashIndex), ["stash", "show", "--no-ext-diff", "--no-textconv", "-p", "stash@{0}"]);
 
+		const stashList = buildReadOnlyGitArgs(["stash", "list", "-p"]);
+		assert.deepEqual(stashList.slice(stashList.indexOf("stash")), ["stash", "list", "--no-ext-diff", "--no-textconv", "-p"]);
+
+		const reflogShow = buildReadOnlyGitArgs(["reflog", "show", "-p", "-n", "1"]);
+		assert.deepEqual(reflogShow.slice(reflogShow.indexOf("reflog")), ["reflog", "show", "--no-ext-diff", "--no-textconv", "-p", "-n", "1"]);
+
+		const blameArgs = buildReadOnlyGitArgs(["blame", "index.ts"]);
+		assert.deepEqual(blameArgs.slice(blameArgs.indexOf("blame")), ["blame", "--no-textconv", "index.ts"]);
+
+		const remoteShow = buildReadOnlyGitArgs(["remote", "-v", "show", "origin"]);
+		assert.deepEqual(remoteShow.slice(remoteShow.indexOf("remote")), ["remote", "-v", "show", "-n", "origin"]);
+		const remoteShowLocal = buildReadOnlyGitArgs(["remote", "show", "-n", "origin"]);
+		assert.equal(remoteShowLocal.filter((a) => a === "-n").length, 1);
+		const remoteShowAfterDash = buildReadOnlyGitArgs(["remote", "show", "--", "origin", "-n"]);
+		assert.deepEqual(remoteShowAfterDash.slice(remoteShowAfterDash.indexOf("remote")), ["remote", "show", "-n", "--", "origin", "-n"]);
+
+		assert.ok(diffArgs.some((a) => a.startsWith("core.hooksPath=")), "git_read shares core.hooksPath hardening");
+
 		for (const valid of [
 			["status", "--short"],
 			["log", "-n", "10", "--oneline"],
@@ -97,6 +115,7 @@ describe("buildReadOnlyGitArgs", () => {
 			["diff", "--outp=/tmp/out.patch"],
 			["diff", "--ext"],
 			["log", "--pag"],
+			["cat-file", "--filters", "HEAD:README.md"],
 			// Optional-value flags never consume the next argument, which stays a creation target.
 			["branch", "--color", "evil"],
 			["branch", "--abbrev", "evil"],

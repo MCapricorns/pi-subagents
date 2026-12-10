@@ -6,9 +6,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { promisify } from "node:util";
+import { isPathInside } from "../src/storage/fs.ts";
 import {
 	createWorktreeIsolation,
-	isPathInside,
 	runCommand,
 	type CommandRunner,
 	type WorktreeIsolation,

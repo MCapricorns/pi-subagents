@@ -4,7 +4,7 @@ import { Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { createSerialQueue, errorMessage } from "../storage/fs.ts";
 import { boardReadParams, optBool, optEnum, optStr, reqStr, stringEnum } from "../core/config.ts";
-import { formatRetainedWorktreeNote, formatTaskSummary, resolveRunLabels } from "../core/monitor.ts";
+import { formatRetainedWorktreeNote, formatTaskSummary, oneLine, resolveRunLabels } from "../core/monitor.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../agents/roles.ts";
 import { renderToolResult, toolReply, type EscalationTask, type SwarmEscalation, type SwarmEscalationResult } from "../agents/tools.ts";
 import { formatBoardPage, normalizeChannelName, normalizeMemberName } from "./board.ts";
@@ -12,7 +12,7 @@ import { SWARM_INACTIVE_HINT, type SwarmController } from "./controller.ts";
 
 const PlanThreadSchema = Type.Object({ id: reqStr("Short thread identifier (e.g. T1)."), title: reqStr("Thread title."), goal: reqStr("Thread goal or deliverable."), members: Type.Array(Type.String({ minLength: 1 }), { description: "Assigned member names." }), status: optEnum(["pending", "in_progress", "verifying", "done", "blocked"] as const, "Optional progress status for this thread.") });
 const SwarmParams = Type.Object({
-	action: stringEnum(["start", "end", "title", "add", "model", "models", "retire", "channel", "status"] as const, { description: "Swarm control action: start (activate Swarm mode; a subagent fan-out of 3+ runs does this automatically), title (set title/goal/plan), add (spawn member or sharded group), model (switch waiting/failed member model, optionally resume: true), models (list selectable models), retire (stop and remove member), channel (create/subscribe/unsubscribe/list/archive), status (overview, or pass name for one member), or end (optionally post summary [done] and close Swarm)." }),
+	action: stringEnum(["start", "end", "title", "add", "model", "models", "retire", "channel", "status"] as const, { description: "Swarm control action: start (activate Swarm mode; in interactive sessions a subagent fan-out of 3+ runs does this automatically), title (set title/goal/plan), add (spawn member or sharded group), model (switch waiting/failed member model, optionally resume: true), models (list selectable models), retire (stop and remove member), channel (create/subscribe/unsubscribe/list/archive), status (overview, or pass name for one member), or end (optionally post summary [done] and close Swarm)." }),
 	title: optStr('Swarm title (action: "start" or "title").'), goal: optStr('High-level swarm goal (action: "start" or "title").'),
 	threads: Type.Optional(Type.Array(PlanThreadSchema, { description: 'Structured plan threads shown in /swarm board (action: "start" or "title").' })),
 	name: optStr('Member name (lowercase ^[a-z][a-z0-9-]{0,31}$; not "coordinator" or "all"). Also filters action: "status".'),
@@ -68,7 +68,7 @@ export function createSwarmEscalator(controller: SwarmController, options: { use
 export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController): void {
 	pi.registerTool({
 		name: "swarm", label: "Swarm", defaultActive: true, exposure: "model-only", executionMode: "sequential",
-		description: 'Start or manage a multi-agent Swarm over a shared board. `subagent` escalates to Swarm automatically once a call would leave 3+ runs live; call action: "start" by hand only to set up the board (title, goal, threads) before any member exists. Every Swarm keeps a nitpicking verifier (auto-added with the first member). Other actions (title, add, model, retire, channel, status, end) require an active Swarm.',
+		description: 'Start or manage a multi-agent Swarm over a shared board. `subagent` escalates to Swarm automatically in interactive sessions once a call would leave 3+ runs live; call action: "start" by hand only to set up the board (title, goal, threads) before any member exists. Every Swarm keeps a nitpicking verifier (auto-added with the first member). Other actions (title, add, model, retire, channel, status, end) require an active Swarm.',
 		promptSnippet: "Start or manage a multi-agent Swarm (shared board, named workers, verifiers) for heavy multi-stream tasks",
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }, parameters: SwarmParams,
 		async execute(_id, params, signal, _upd, ctx) {
@@ -87,7 +87,7 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 						if (rawSummary) await controller.postAsCoordinator(/\[done\]/iu.test(rawSummary) ? rawSummary : `[done] ${rawSummary}`, undefined, ctx, { noWake: true });
 						const snap = controller.getSnapshot(), memberCount = snap.members.length, summary = await controller.end("Ended by swarm tool.");
 						const retainedNote = formatRetainedWorktreeNote(summary.retainedIntegration, summary.recoveryPaths);
-						const notes = [rawSummary && `Summary: ${rawSummary}`, summary.stoppedMembers.length && `Stopped active members: ${summary.stoppedMembers.join(", ")}.`, retainedNote, summary.pendingIntegration.length && `Worktree integration still finalizing for ${summary.pendingIntegration.join(", ")}.`].filter((v): v is string => Boolean(v));
+						const notes = [rawSummary && `Summary: ${rawSummary}`, summary.spendSummary && `Spend: ${summary.spendSummary}`, summary.stoppedMembers.length && `Stopped active members: ${summary.stoppedMembers.join(", ")}.`, retainedNote, summary.pendingIntegration.length && `Worktree integration still finalizing for ${summary.pendingIntegration.join(", ")}.`].filter((v): v is string => Boolean(v));
 						return toolReply([`Swarm mode ended (${snap.title}, #${snap.head} post${snap.head === 1 ? "" : "s"}, ${memberCount} member${memberCount === 1 ? "" : "s"}).`, ...notes].join("\n"), { endedTitle: snap.title, head: snap.head, memberCount, ...summary });
 					}
 					case "title": { const snap = await controller.setTitleAndPlan({ title: params.title, goal: params.goal, threads: params.threads }), n = snap.threads.length; return toolReply(`Updated swarm plan: ${snap.title}${snap.goal ? ` — ${snap.goal}` : ""}${n ? ` (${n} thread${n === 1 ? "" : "s"})` : ""}`, { snapshot: snap }); }
@@ -114,7 +114,7 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 				}
 			} catch (error) { return fail(errorMessage(error)); }
 		},
-		renderCall: (args, theme) => new TruncatedText(theme.fg("toolTitle", theme.bold("swarm ")) + theme.fg("accent", [args.action, args.name ? `@${args.name}` : undefined, args.op, args.channel ? `#${args.channel}` : undefined].filter(Boolean).join(" ") || "…")),
+		renderCall: (args, theme) => new TruncatedText(theme.fg("toolTitle", theme.bold("swarm ")) + theme.fg("accent", [args.action, typeof args.name === "string" && oneLine(args.name) ? `@${oneLine(args.name)}` : undefined, args.op, typeof args.channel === "string" && oneLine(args.channel) ? `#${oneLine(args.channel)}` : undefined].filter(Boolean).join(" ") || "…")),
 		renderResult: renderToolResult("swarm ", 72),
 	});
 
@@ -132,7 +132,7 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 				return toolReply(`Posted #${res.post.seq} in #${res.post.channel}${notes.length ? ` (${notes.join("; ")})` : ""}${res.warnings.length ? `\nWarning: ${res.warnings.join("; ")}` : ""}`, res);
 			} catch (error) { return fail(errorMessage(error)); }
 		},
-		renderCall: (args, theme) => new TruncatedText(theme.fg("toolTitle", theme.bold("swarm_post ")) + theme.fg("accent", typeof args.channel === "string" && args.channel.trim() ? `#${args.channel.trim()} ` : "") + theme.fg("dim", typeof args.text === "string" ? formatTaskSummary(args.text, 72, false) : "")),
+		renderCall: (args, theme) => new TruncatedText(theme.fg("toolTitle", theme.bold("swarm_post ")) + theme.fg("accent", typeof args.channel === "string" && oneLine(args.channel) ? `#${oneLine(args.channel)} ` : "") + theme.fg("dim", typeof args.text === "string" ? formatTaskSummary(args.text, 72, false) : "")),
 		renderResult: renderToolResult("swarm_post ", 72),
 	});
 
@@ -151,7 +151,7 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 				return toolReply(formatBoardPage(res, { channel, from }), res);
 			} catch (error) { return fail(errorMessage(error)); }
 		},
-		renderCall: (args, theme) => new Text(theme.fg("toolTitle", theme.bold("swarm_board ")) + theme.fg("accent", args.seqs?.length ? `seqs ${args.seqs.map((s) => `#${s}`).join(",")}` : args.since !== undefined ? `since #${args.since}` : args.channel ? `#${args.channel}` : "all"), 0, 0),
+		renderCall: (args, theme) => new Text(theme.fg("toolTitle", theme.bold("swarm_board ")) + theme.fg("accent", args.seqs?.length ? `seqs ${args.seqs.map((s) => `#${s}`).join(",")}` : args.since !== undefined ? `since #${args.since}` : typeof args.channel === "string" && oneLine(args.channel) ? `#${oneLine(args.channel)}` : "all"), 0, 0),
 		renderResult: renderToolResult("swarm_board ", 72),
 	});
 }

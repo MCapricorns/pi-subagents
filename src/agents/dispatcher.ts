@@ -4,7 +4,7 @@ import { utimesSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { acquireDirectoryOccupancyLock, comparablePath, ensureSafeSubagentsRoot, errorMessage, getProjectRoot, resolveSessionArtifactPath } from "../storage/fs.ts";
-import { createWorktreeIsolation, worktreeGroupId, WorktreeUnavailableError, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../storage/git.ts";
+import { createWorktreeIsolation, WorktreeUnavailableError, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../storage/git.ts";
 import { persistRecoveryRecords, recoveryRecordFromFinalization, runAutomaticCleanup } from "../storage/cleanup.ts";
 import { DEFAULT_IDLE_TIMEOUT_SEC, loadConfig, resolveDispatchModelRoute, type SubagentsConfig, type ThinkingLevel } from "../core/config.ts";
 import { dispatchFailedResult, failedStartResult, formatTaskSummary, formatToolActivity, getResultError, isFailedResult, isModelLevelFailure, monitor, queuedResult, type SingleResult, type SubagentDetails } from "../core/monitor.ts";
@@ -18,7 +18,7 @@ export interface StartBackgroundOptions {
 	resumeSession?: { sessionId: string; sessionDir: string }; stdinText?: string; automaticIsolation?: boolean;
 	baselineCache?: Map<string, string>; deliveryRoute?: "background" | "await"; systemPromptSuffix?: string;
 	extraExtensions?: readonly string[]; extraToolNames?: readonly string[]; env?: NodeJS.ProcessEnv;
-	modelOverride?: string; thinkingOverride?: ThinkingLevel; skipDuplicateCheck?: boolean; suppressParentDelivery?: boolean;
+	modelOverride?: string; thinkingOverride?: ThinkingLevel; allowMainModelOverride?: boolean; skipDuplicateCheck?: boolean; suppressParentDelivery?: boolean;
 	label?: string; onSettled?: (result: SingleResult) => void;
 }
 export type StartBackgroundInternal = (agentName: string, task: string, cwd: string | undefined, isolation?: IsolationMode, options?: StartBackgroundOptions) => Promise<SingleResult>;
@@ -60,7 +60,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 
 		const projectRoot = getProjectRoot(runtime.configPath, originalCwd), sessionsRoot = join(projectRoot, "sessions");
 		let worktree: WorktreeIsolation | undefined, executionCwd = originalCwd;
-		const routeOverride = startOptions.modelOverride || startOptions.thinkingOverride ? { model: startOptions.modelOverride, thinking: startOptions.thinkingOverride } : undefined;
+		const routeOverride = startOptions.modelOverride || startOptions.thinkingOverride ? { model: startOptions.modelOverride, thinking: startOptions.thinkingOverride, ...(startOptions.allowMainModelOverride ? { allowMainModel: true } : {}) } : undefined;
 		const route = resolveDispatchModelRoute(agent, runConfig, runCtx, routeOverride);
 		if (route.error) return failedStartResult(agentName, task, route.error);
 		const thinkingLevel = route.thinkingLevel;
@@ -77,6 +77,8 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 		});
 		thread = {
 			id: runId, durableId: randomUUID(), agentName: agent.name, task, cwd: originalCwd, executionCwd, thinkingLevel, isolation,
+			// Remember whether the isolation mode was auto-assigned so a subagent_message follow-up can still fall back to shared.
+			automaticIsolation: startOptions.automaticIsolation === true,
 			state: "queued", control, generationCompletion: Promise.resolve(), lifecycleVersion: 0, elapsedMs: 0,
 			...(startOptions.resumeSession ?? {}), finalizeIsolation: async () => undefined,
 		};
@@ -92,9 +94,9 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 			thread.finalizeIsolation = async (result) => {
 				if (thread.isolation !== "worktree" || !genWt || thread.worktree !== genWt) return undefined;
 				if (!genFin) {
-					const groupId = worktreeGroupId(genWt); monitor.setIsolation(runId, "worktree", "finalizing", groupId);
+					monitor.setIsolation(runId, "worktree", "finalizing");
 					genFin = genWt.finalize().then(async (fin) => {
-						monitor.setIsolation(runId, "worktree", fin.status, groupId, fin.integrated);
+						monitor.setIsolation(runId, "worktree", fin.status, fin.integrated);
 						if (fin.status === "retained") {
 							const paths = [fin.worktreePath, fin.patchPath].filter(Boolean).join(" · ");
 							safeNotify(runCtx.ui, `✗ ${thread.agentName} worktree ${fin.integrated ? "cleanup" : "integration"} failed${paths ? ` · retained ${paths}` : ""}: ${notifyDetail(fin.error, "unknown Git integration error")}`, "error");
@@ -136,6 +138,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 				thread.queueController = undefined;
 				finishRun(runId, failed ? "failed" : "done", modelLevel || dispatchFailed || startOptions.suppressParentDelivery ? { silent: true } : undefined);
 				runtime.registerRunResult(runId, result);
+				runtime.emitEvent("pi-subagents:run_settled", { runId, agent: result.agent, status: failed ? "failed" : "completed", model: result.model, thinking: result.thinking, isolation: result.isolation, integrationStatus: result.integrationStatus, elapsedMs: thread.elapsedMs, usage: { ...result.usage } });
 				if (startOptions.suppressParentDelivery) runtime.releaseRunDelivery(runId);
 				else {
 					if (modelLevel) safeNotify(runCtx.ui, `✗ #${runId} ${result.agent} stopped: its model failed (${notifyDetail(result.errorMessage, "model unavailable or broken")})`, "error");
@@ -187,7 +190,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 					if (prepared) {
 						if (!isCurrent() || sig.aborted) { await prepared.discard().catch(() => undefined); return; }
 						worktree = thread.worktree = prepared; executionCwd = thread.executionCwd = prepared.cwd;
-						monitor.setIsolation(runId, "worktree", "pending", worktreeGroupId(prepared)); installLifecycle();
+						monitor.setIsolation(runId, "worktree", "pending"); installLifecycle();
 					}
 				}
 				let result: SingleResult;
@@ -221,6 +224,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 			runGeneration,
 			async (error) => {
 				if (!isCurrent() || thread.lifecycleOperation === "stop") return;
+				// Defensive: a settlement that itself threw (e.g. completion delivery) still keeps the richer lastResult below.
 				const crashed: SingleResult = thread.lastResult
 					? { ...thread.lastResult, runId, projectCwd: originalCwd, isolation, exitCode: 1, stopReason: "error", errorMessage: errorMessage(error), dispatchFailed: true }
 					: { ...dispatchFailedResult(route.agent, control.getObjective(), error, thinkingLevel), runId, projectCwd: originalCwd, isolation };
@@ -230,6 +234,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 			{ ...(initialOwners.length ? { waitBeforeSlot: (sig) => awaitWriteOwners(sig, isolation === "worktree", initialOwners).then(() => undefined) } : {}), onSlotWait: (n) => { if (isCurrent() && !thread.retired) monitor.setActivity(runId, `waiting for a free slot (${n} running)`); } },
 		);
 		enqueueReturned = true; thread.queueController = queueController; thread.generationCompletion = runtime.backgroundQueue.waitForTask(queueController);
+		runtime.emitEvent("pi-subagents:run_started", { runId, agent: agent.name, cwd: originalCwd, isolation, model: route.agent.model, thinking: thinkingLevel });
 		return pending;
 	};
 }

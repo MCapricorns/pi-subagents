@@ -292,6 +292,9 @@ describe("swarm escalator", () => {
 });
 
 describe("subagent dispatch escalation", () => {
+	// Unique config dir per harness call: getSubagentsRoot hashes dirname(configPath), and shared dirs make
+	// concurrent test files' teardowns delete each other's storage.
+	let harnessSeq = 0;
 	function liveThread(id: number, task: string): SubagentThread {
 		return { id, agentName: "researcher", task, cwd: process.cwd(), state: "running" } as unknown as SubagentThread;
 	}
@@ -305,7 +308,7 @@ describe("subagent dispatch escalation", () => {
 			registerTool: (value: any) => { tool = value; },
 			sendMessage: () => undefined,
 		} as unknown as ExtensionAPI;
-		const runtime = createRuntime(pi, `${process.cwd()}/.pi-test/config.json`);
+		const runtime = createRuntime(pi, join(tmpdir(), `pi-subagents-escalate-${process.pid}-${++harnessSeq}`, "config.json"));
 		const started: string[] = [];
 		const core = {
 			setEnvironment() {},
@@ -463,6 +466,42 @@ describe("subagent dispatch escalation", () => {
 				new AbortController().signal, () => undefined, h.ctx());
 			assert.equal(h.started.length, 0);
 			assert.deepEqual(h.escalated[0]?.map((task) => task.task), ["Third stream"]);
+		} finally {
+			await h.cleanup();
+		}
+	});
+
+	it("stops counting a wait-mode call's reservation once its runs are live, so a sibling call is not over-counted", async () => {
+		const h = harness();
+		// The real dispatcher registers every started run as a live thread and in the monitor; mirror that, otherwise the
+		// in-turn wait treats an untracked run as already removed.
+		const startBackground = h.core.startBackground;
+		const runIds: number[] = [];
+		const core = {
+			...h.core,
+			async startBackground(agentName: string, task: string) {
+				const runId = monitor.addRun(agentName, task);
+				runIds.push(runId);
+				h.runtime.threads.set(runId, liveThread(runId, task));
+				return { ...(await startBackground(agentName, task)), runId };
+			},
+		};
+		registerSubagentTool(h.pi, h.runtime, core, { escalate: h.escalate });
+		try {
+			// Pi reserves a call's tasks on tool_call and releases them when the call ends.
+			evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "call-wait", toolName: "subagent", input: { agent: "researcher", task: "Wait one" } }, process.cwd());
+			let waiting!: () => void;
+			const inWait = new Promise<void>((resolve) => { waiting = resolve; });
+			const waited = h.tool().execute("call-wait", { agent: "researcher", task: "Wait one", wait: true }, new AbortController().signal, waiting, h.ctx());
+			await inWait; // the run is live and the call is now blocked inside its wait
+
+			evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "call-sibling", toolName: "subagent", input: { agent: "researcher", task: "Sibling" } }, process.cwd());
+			await h.tool().execute("call-sibling", { agent: "researcher", task: "Sibling" }, new AbortController().signal, () => undefined, h.ctx());
+			assert.equal(h.escalated.length, 0, "one live run plus one new run stays below the Swarm threshold");
+			assert.deepEqual(h.started, ["Wait one", "Sibling"]);
+
+			h.runtime.registerRunResult(runIds[0]!, { agent: "researcher", task: "Wait one", exitCode: 0, messages: [], stderr: "", usage: emptyUsage() });
+			assert.ok(!(await waited).isError);
 		} finally {
 			await h.cleanup();
 		}

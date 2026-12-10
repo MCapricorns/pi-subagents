@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, statSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -126,6 +126,18 @@ describe("worktree Git config, symlink ignore, longpaths, and prune handling", (
 			assert.equal(result.status, "integrated");
 
 			assert.ok(recordedArgs.length > 0);
+			// Every invocation also carries the command-execution hardening. Hooks must be redirected through an existing regular
+			// file: an empty core.hooksPath only moves Git's hook probe to the filesystem root instead of switching hooks off.
+			const assertHardened = (args: readonly string[]) => {
+				const argv = args.join(" ");
+				assert.ok(args.includes("core.fsmonitor=false"), `${argv}: core.fsmonitor is switched off`);
+				assert.ok(args.includes("--no-optional-locks"), `${argv}: optional locks are skipped`);
+				assert.ok(args.includes("diff.external="), `${argv}: diff.external is overridden`);
+				assert.ok(args.includes("merge.default=text"), `${argv}: merge.default is neutralized`);
+				const hooksPath = args.find((a) => a.startsWith("core.hooksPath="))?.slice("core.hooksPath=".length);
+				assert.ok(hooksPath, `${argv}: core.hooksPath is overridden`);
+				assert.equal(statSync(hooksPath!).isFile(), true, `${argv}: core.hooksPath passes through a regular file, so no hook path can exist`);
+			};
 			for (const args of recordedArgs) {
 				if (process.platform === "win32") {
 					assert.equal(args[0], "-c");
@@ -133,6 +145,7 @@ describe("worktree Git config, symlink ignore, longpaths, and prune handling", (
 				} else {
 					assert.notEqual(args[1], "core.longpaths=true");
 				}
+				assertHardened(args);
 			}
 
 			// Verify rollback `worktree remove` also receives the same platform prefix.
@@ -161,6 +174,39 @@ describe("worktree Git config, symlink ignore, longpaths, and prune handling", (
 			} else {
 				assert.notEqual(rollbackRemove[1], "core.longpaths=true");
 			}
+			assertHardened(rollbackRemove);
+		});
+	});
+
+	it("never runs a hook or external diff driver planted in the shared .git/config", async () => {
+		await withRepo(async (repository, tempBaseDir, track) => {
+			// Linked worktrees share this config, so a child agent can plant these keys. Each script only touches a marker file.
+			const toGitPath = (p: string) => p.replaceAll("\\", "/");
+			const hooksDir = join(tempBaseDir, "planted-hooks"), marker = join(tempBaseDir, "planted-command-ran.txt");
+			await mkdir(hooksDir, { recursive: true });
+			const externalDiff = join(tempBaseDir, "planted-external-diff.sh");
+			for (const script of [join(hooksDir, "post-index-change"), join(hooksDir, "post-checkout"), externalDiff]) {
+				await writeFile(script, `#!/bin/sh\n: > "${toGitPath(marker)}"\nexit 0\n`);
+				await chmod(script, 0o755);
+			}
+			await git(repository, "config", "core.hooksPath", toGitPath(hooksDir));
+			await git(repository, "config", "diff.external", toGitPath(externalDiff));
+
+			// Control: without the hardening, both planted commands run during ordinary work in this checkout.
+			await writeFile(join(repository, "scratch.txt"), "control\n");
+			await git(repository, "add", "-N", "scratch.txt");
+			assert.equal(existsSync(marker), true, "control: a plain git add runs the planted post-index-change hook");
+			await rm(marker, { force: true });
+			await git(repository, "diff", "--", "scratch.txt");
+			assert.equal(existsSync(marker), true, "control: a plain git diff runs the planted external diff driver");
+			await rm(marker, { force: true });
+
+			const worktree = track(await createWorktreeIsolation(repository, { tempBaseDir }));
+			await writeFile(join(worktree.cwd, "by-worker.txt"), "worker edit\n");
+			const result = await worktree.finalize();
+			assert.deepEqual(result, { status: "integrated", integrated: true, hadChanges: true });
+			assert.equal(await readFile(join(repository, "by-worker.txt"), "utf8"), "worker edit\n");
+			assert.equal(existsSync(marker), false, "no planted command ran during baseline capture, worktree add, diff, apply, or rollback");
 		});
 	});
 

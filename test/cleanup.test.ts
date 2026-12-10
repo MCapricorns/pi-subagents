@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, rmSync, utimesSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { existsSync, rmSync, utimesSync } from "node:fs";
+import fsPromises, { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { acquireDirectoryOccupancyLock, currentBootId, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, isPathInside, sweepProjectTempDirs, writeResultArtifact } from "../src/storage/fs.ts";
+import { acquireDirectoryOccupancyLock, currentBootId, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, isPathInside, sweepProjectDurableDirs, sweepProjectTempDirs, withFileLock, writeResultArtifact } from "../src/storage/fs.ts";
 import { cleanupLegacySubagentsRoot, formatBytes, getRecoveryManifestPath, measureDurableUsage, measureStorageUsage, noteAutomaticCleanupRun, persistRecoveryRecords, PROJECT_ROOT_MAX_AGE_MS, pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS, runAutomaticCleanup, runStorageCleanup } from "../src/storage/cleanup.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { emptyUsage, type SingleResult } from "../src/core/monitor.ts";
@@ -530,6 +531,70 @@ describe("automatic cleanup", () => {
 			assert.equal(existsSync(deadPrompt), false);
 			assert.equal(existsSync(deadLock), false);
 			assert.equal(existsSync(livePrompt), true);
+		});
+	});
+
+	it("reclaims an unmarked orphan directory only once the directory and its files all look idle", async () => {
+		await fixture(async (configPath, cwd) => {
+			const sessionsDir = join(getProjectRoot(configPath, cwd), "sessions");
+			const idle = join(sessionsDir, "pi-subagent-session-idle"), appended = join(sessionsDir, "pi-subagent-session-appended");
+			await mkdir(idle, { recursive: true }); await mkdir(appended, { recursive: true });
+			await writeFile(join(idle, "transcript.jsonl"), "old");
+			await writeFile(join(appended, "transcript.jsonl"), "appended a moment ago");
+			const now = Date.now(), stale = new Date(now - 2 * 60 * 60 * 1_000);
+			// Both directories look two hours old; only `appended`'s transcript was written just now.
+			utimesSync(idle, stale, stale); utimesSync(join(idle, "transcript.jsonl"), stale, stale); utimesSync(appended, stale, stale);
+
+			sweepProjectDurableDirs(getSubagentsRoot(configPath), { now });
+			assert.equal(existsSync(idle), false, "an unmarked directory with nothing recent inside is reclaimed");
+			assert.equal(existsSync(join(appended, "transcript.jsonl")), true, "an unmarked directory whose file was just appended stays");
+
+			utimesSync(join(appended, "transcript.jsonl"), stale, stale);
+			sweepProjectDurableDirs(getSubagentsRoot(configPath), { now });
+			assert.equal(existsSync(appended), false, "once its transcript is old too, the directory goes");
+		});
+	});
+
+	it("never reclaims an unmarked orphan directory whose mtimes cannot be read", async (t) => {
+		await fixture(async (configPath, cwd) => {
+			const sessionsDir = join(getProjectRoot(configPath, cwd), "sessions");
+			const unreadable = join(sessionsDir, "pi-subagent-session-unreadable");
+			await mkdir(unreadable, { recursive: true });
+			await writeFile(join(unreadable, "transcript.jsonl"), "old");
+			const now = Date.now(), stale = new Date(now - 2 * 60 * 60 * 1_000);
+			utimesSync(unreadable, stale, stale); utimesSync(join(unreadable, "transcript.jsonl"), stale, stale);
+			const originalStatSync = fs.statSync;
+			t.mock.method(fs, "statSync", (...args: any[]) => {
+				if (String(args[0]) === unreadable) throw Object.assign(new Error("denied"), { code: "EACCES" });
+				return (originalStatSync as any)(...args);
+			});
+			syncBuiltinESMExports();
+			try {
+				sweepProjectDurableDirs(getSubagentsRoot(configPath), { now });
+				assert.equal(existsSync(join(unreadable, "transcript.jsonl")), true, "a stat failure never counts as idle");
+			} finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+		});
+	});
+
+	it("removes its lock file when the first write into it fails, so later acquirers do not wait out the stale timeout", async (t) => {
+		await fixture(async (configPath, cwd) => {
+			const lockPath = join(getProjectRoot(configPath, cwd), "board.lock");
+			await mkdir(getProjectRoot(configPath, cwd), { recursive: true });
+			const originalOpen = fsPromises.open;
+			t.mock.method(fsPromises, "open", async (...args: any[]) => {
+				const handle = await (originalOpen as any)(...args);
+				// The file is created for real; only writing the owner line fails, as it would on a full disk.
+				if (String(args[0]) !== lockPath) return handle;
+				return { writeFile: async () => { throw Object.assign(new Error("No space left on device"), { code: "ENOSPC" }); }, close: () => handle.close() };
+			});
+			syncBuiltinESMExports();
+			let guarded = false;
+			try {
+				await assert.rejects(withFileLock(lockPath, async () => { guarded = true; }), /No space left on device/u);
+				assert.equal(guarded, false, "the guarded section never runs");
+				assert.equal(existsSync(lockPath), false, "the half-written lock file is removed again");
+			} finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+			assert.equal(await withFileLock(lockPath, async () => "ran"), "ran", "the next acquirer takes the lock without waiting for a stale timeout");
 		});
 	});
 

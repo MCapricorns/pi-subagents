@@ -8,6 +8,7 @@ import { BUILTIN_AGENT_NAMES, VERIFIER_FOLLOW_MAIN, availableModelsInScope, find
 import { createTickTimer, formatElapsed, formatTaskSummary, isRunActiveStatus, monitor, retainedBadge, RUN_STATE_ORDER, runIconStatus, runLabel, runPriority, splitRow, statusIcon, statusLabel, type RunView } from "../core/monitor.ts";
 import { announceRecoveryRecords } from "../storage/cleanup.ts";
 import { ensureSafeSubagentsRoot, errorMessage } from "../storage/fs.ts";
+import { countSwarmMemberStates } from "../swarm/board.ts";
 import { ensureDefaultConfig } from "./setup.ts";
 
 const WIDGET_ID = "pi-subagents", SEP = " · ", PKG_URL = new URL("../../package.json", import.meta.url);
@@ -39,8 +40,7 @@ export function formatRightTelemetry({ model, thinking, state, elapsed }: { mode
 /** One-line Swarm header rendered above the subagents widget. */
 export function formatSwarmWidgetSummary(s: SwarmWidgetSnapshot, theme: Theme, width: number): string {
 	if (width <= 0) return "";
-	let working = 0, waiting = 0, failed = 0;
-	for (const { state } of s.members) { if (state === "working" || state === "queued") working++; else if (state === "waiting") waiting++; else if (state === "failed") failed++; }
+	const { working, waiting, failed } = countSwarmMemberStates(s.members);
 	const counts = `${working} working · ${waiting} waiting${failed > 0 ? ` · ${failed} failed` : ""}`, raw = s.title.trim(), posts = `#${s.head} post${s.head === 1 ? "" : "s"}`;
 	const lead = `${raw && raw.toLowerCase() !== "swarm" ? ` · ${formatTaskSummary(raw, 28, false)}` : ""}${s.done ? " [done]" : ""} · ${counts}`, prefix = theme.fg("accent", theme.bold("Swarm"));
 	const tails = [`${lead} · ${posts} · Alt+S board`, `${lead} · ${posts}`, ` · ${counts} · #${s.head}`];

@@ -27,6 +27,10 @@ import { createSwarmController } from "../src/swarm/controller.ts";
 import { buildSwarmCoordinatorSection, buildSwarmWorkerPrompt, installSwarmSections, SWARM_SECTION } from "../src/swarm/prompt.ts";
 import { registerSwarmTools } from "../src/swarm/tools.ts";
 
+// Generous fixed pause before asserting on wake/reconcile effects: those chains do real file I/O, which can
+// exceed the old 20–35ms waits on slow or AV-scanned temp directories and made these tests flaky.
+const settle = () => new Promise((r) => setTimeout(r, 400));
+
 function makeModel(provider: string, id: string): Model<Api> {
 	return {
 		id,
@@ -313,7 +317,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		await h.controller.addMember({ name: "verifier", role: "researcher", brief: "Verify" }, h.ctx);
 		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!));
 		h.launched[1]!.options.onSettled?.(settledOk(h.launched[1]!));
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 
 		// A member writes to the board directly (no fs.watch in tests), then the
 		// coordinator posts right away. Both must be routed exactly once.
@@ -406,7 +410,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		const sessionFile = join(sessionsRoot, "2026-01-01T00-00-00Z_" + sessionId + ".jsonl");
 		await writeFile(sessionFile, JSON.stringify({ type: "session", id: sessionId, cwd: h.root }) + "\n", "utf8");
 		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!, { sessionId, sessionDir: sessionsRoot }));
-		await new Promise((r) => setTimeout(r, 20));
+		await settle();
 
 		const forked = await h.controller.addMember({
 			name: "parser-v2",
@@ -439,19 +443,19 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		h.launched[1]!.options.onSettled?.(settledOk(h.launched[1]!));
 		h.launched[2]!.options.onSettled?.(settledOk(h.launched[2]!));
 		h.launched[3]!.options.onSettled?.(settledOk(h.launched[3]!));
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 
 		const postRes = await h.controller.postAsCoordinator("@builder @verifier check #1", "main", h.ctx);
 		assert.deepEqual(postRes.wokeMembers, ["verifier"]);
 		assert.deepEqual(postRes.queuedMembers, ["builder"]);
-		await new Promise((r) => setTimeout(r, 20));
+		await settle();
 		assert.equal(h.launched.length, 5);
 		assert.equal(h.launched[4]!.options.label, "@verifier");
 
 		const swarmDir = h.controller.getSwarmDir()!;
 		await appendBoardPost(swarmDir, { from: "builder", text: "@coordinator [done] initial build ready" });
 		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!));
-		await new Promise((r) => setTimeout(r, 30));
+		await settle();
 
 		assert.ok(h.launched.some((l, idx) => idx >= 5 && l.options.label === "@builder"));
 		assert.ok(h.sentMessages.some((m) => m.customType === "swarm-wake" && /initial build ready/u.test(m.content)));
@@ -459,7 +463,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		const beforeShardWake = h.launched.length;
 		const groupRes = await h.controller.postAsCoordinator("@shard sync now", "main", h.ctx);
 		assert.deepEqual(groupRes.wokeMembers.sort(), ["shard-1", "shard-2"]);
-		await new Promise((r) => setTimeout(r, 20));
+		await settle();
 		assert.equal(h.launched.length, beforeShardWake + 2);
 	});
 
@@ -478,7 +482,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		const sid = "sess-builder-fail";
 		await writeFile(join(sessionsRoot, "2026-01-01T00-00-00Z_" + sid + ".jsonl"), JSON.stringify({ type: "session", id: sid, cwd: h.root }) + "\n", "utf8");
 		h.launched[0]!.options.onSettled?.({ ...settledFail(h.launched[0]!, "429 quota exceeded"), sessionId: sid, sessionDir: sessionsRoot });
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 
 		await assert.rejects(
 			h.controller.switchMemberModel({ name: "builder", model: "fixture/missing" }, h.ctx),
@@ -490,7 +494,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		assert.equal(switched.thinking, "low");
 
 		await h.controller.postAsCoordinator("@builder retry on fast model", "main", h.ctx);
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		const retryLaunch = h.launched[1]!;
 		assert.equal(retryLaunch.options.modelOverride, "fixture/fast");
 		assert.equal(retryLaunch.options.thinkingOverride, "low");
@@ -509,27 +513,27 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		await h.controller.addMember({ name: "builder", brief: "Implement feature" }, h.ctx);
 
 		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!));
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		const silentAlerts = h.sentMessages.filter((m) => m.customType === "swarm-stall" && /finished without posting/u.test(m.content));
 		assert.equal(silentAlerts.length, 1);
 
 		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!));
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-stall" && /finished without posting/u.test(m.content)).length, 1);
 
 		await h.controller.postAsCoordinator("@builder try again", "main", h.ctx);
-		await new Promise((r) => setTimeout(r, 20));
+		await settle();
 		const swarmDir = h.controller.getSwarmDir()!;
 		await appendBoardPost(swarmDir, { from: "builder", text: "Finished edits without tagging anyone." });
 		h.launched[1]!.options.onSettled?.(settledOk(h.launched[1]!));
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		assert.ok(h.sentMessages.some((m) => m.customType === "swarm-stall" && /unread board posts/u.test(m.content)));
 
 		await h.controller.readAsCoordinator();
 		await h.controller.postAsCoordinator("@builder run checks", "main", h.ctx);
-		await new Promise((r) => setTimeout(r, 20));
+		await settle();
 		h.launched[2]!.options.onSettled?.(settledFail(h.launched[2]!, "rate limit 429"));
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		assert.ok(h.sentMessages.some((m) => m.customType === "swarm-stall" && /@builder failed: rate limit 429.*action: "model"/u.test(m.content)));
 
 		const doneRes = await h.controller.postAsCoordinator("[done] All verified and ready.", "main", h.ctx);
@@ -537,7 +541,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		assert.equal(h.controller.getSnapshot().done, true);
 		const alertsBefore = h.sentMessages.length;
 		h.launched[2]!.options.onSettled?.(settledFail(h.launched[2]!, "late failure"));
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		assert.equal(h.sentMessages.length, alertsBefore, "no stall alerts fire after coordinator posts [done]");
 	});
 
@@ -612,7 +616,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 
 		// Wake standing verifier and check actual launch overrides.
 		await h.controller.postAsCoordinator("@verifier audit the implementation", "main", h.ctx);
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		const vLaunch = h.launched.find((l) => l.options.label === "@verifier")!;
 		assert.equal(vLaunch.agentName, "researcher");
 		assert.equal(vLaunch.options.modelOverride, "fixture/main");
@@ -655,7 +659,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		// Builder posts @verifier while still working in its worktree -> must NOT wake verifier yet.
 		await appendBoardPost(swarmDir, { from: "builder", text: "@verifier please check my patch" });
 		await h.controller.readAsCoordinator();
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		assert.equal(h.launched.length, launchesBefore, "verifier must not wake before worktree settlement");
 
 		// If worktree integration fails (retained), deferred wake is dropped and coordinator is alerted.
@@ -665,20 +669,20 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 			integrationWorktreePath: "/tmp/wt",
 			integrationPatchPath: "/tmp/wt.patch",
 		});
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		assert.equal(h.launched.length, launchesBefore, "failed worktree integration drops deferred verifier wake");
 		assert.ok(h.sentMessages.some((m) => m.customType === "swarm-stall" && /Worktree integration failed/u.test(m.content)));
 
 		// Retry succeeds cleanly -> deferred wake fires on clean settlement.
 		await h.controller.postAsCoordinator("@builder retry clean", "main", h.ctx);
-		await new Promise((r) => setTimeout(r, 20));
+		await settle();
 		const retryLaunch = h.launched.at(-1)!;
 		const beforeSecondSettle = h.launched.length;
 		await appendBoardPost(swarmDir, { from: "builder", text: "@verifier clean patch ready" });
 		await h.controller.readAsCoordinator();
 		assert.equal(h.launched.length, beforeSecondSettle, "still deferred while running");
 		retryLaunch.options.onSettled?.({ ...settledOk(retryLaunch), integrationStatus: "integrated", integrationApplied: true });
-		await new Promise((r) => setTimeout(r, 30));
+		await settle();
 		assert.equal(h.launched.at(-1)?.options.label, "@verifier", "verifier wakes once worktree applies cleanly");
 	});
 
@@ -697,7 +701,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 				content: [{ type: "text", text: "Updated src/parser.ts and fixed edge case in tokenize()." }],
 			} as any],
 		});
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 
 		const board = await readBoard(swarmDir, { since: 0 });
 		const autoPost = board.posts.find((p) => p.from === "builder");
@@ -722,7 +726,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		});
 		// Deferred while worktree requester is still working so helper never inspects unintegrated edits.
 		await h.controller.readAsCoordinator();
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		assert.equal(h.launched.find((l) => l.options.label === "@edge-audit"), undefined, "deferred until worktree worker settles");
 
 		// Once builder settles cleanly, controller spawns the depth-capped helper.
@@ -763,7 +767,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		const sessionFile = join(sessionsRoot, "2026-01-01T00-00-00Z_" + sid + ".jsonl");
 		await writeFile(sessionFile, JSON.stringify({ type: "session", id: sid, cwd: h.root }) + "\n", "utf8");
 		h.launched[0]!.options.onSettled?.({ ...settledFail(h.launched[0]!, "temporary error"), sessionId: sid, sessionDir: sessionsRoot });
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 
 		await runStorageCleanup(h.configPath, { runtime: h.runtime });
 		assert.equal(existsSync(sessionFile), true, "active swarm member session survives cleanup");
@@ -778,7 +782,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		const resumeRes = await swarmTool.execute("m1", { action: "model", name: "builder", model: "fixture/fast", resume: true }, undefined, undefined, h.ctx);
 		assert.notEqual(resumeRes.isError, true);
 		assert.match(resumeRes.content[0].text, /woke @builder to resume/u);
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		const resumedLaunch = h.launched.at(-1)!;
 		assert.equal(resumedLaunch.options.label, "@builder");
 		assert.equal(resumedLaunch.options.modelOverride, "fixture/fast");
@@ -787,7 +791,7 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		// Builder completes cleanly (with a post), so worker output exists without verifier review yet.
 		await appendBoardPost(h.controller.getSwarmDir()!, { from: "builder", text: "Done coding" });
 		resumedLaunch.options.onSettled?.(settledOk(resumedLaunch, { sessionId: sid, sessionDir: sessionsRoot }));
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 
 		// End-guard blocks unverified worker work unless force: true or verifier signs off.
 		const blockedEnd = await swarmTool.execute("e1", { action: "end", summary: "Ship it" }, undefined, undefined, h.ctx);
@@ -827,7 +831,7 @@ describe("swarm Esc clean abort regressions", () => {
 		// Settling worker finishes late -> must NOT launch @verifier, helper, or send any wake/stall.
 		const sentBefore = h.sentMessages.length;
 		builderLaunch.options.onSettled?.({ ...settledOk(builderLaunch), integrationStatus: "integrated", integrationApplied: true });
-		await new Promise((r) => setTimeout(r, 30));
+		await settle();
 		assert.equal(h.launched.length, 1, "settling worker cannot launch @verifier or helper after end()");
 		assert.equal(h.sentMessages.length, sentBefore, "zero wake/stall messages after Esc end()");
 
@@ -836,7 +840,7 @@ describe("swarm Esc clean abort regressions", () => {
 		assert.equal(restarted.active, true);
 		assert.notEqual(h.controller.getSwarmDir(), swarmDir);
 		builderLaunch.options.onSettled?.({ ...settledOk(builderLaunch), integrationStatus: "integrated", integrationApplied: true });
-		await new Promise((r) => setTimeout(r, 30));
+		await settle();
 		assert.equal(h.launched.length, 1, "stale generation-1 settlement cannot touch restarted Swarm");
 		await h.controller.end();
 	});
@@ -873,9 +877,9 @@ describe("swarm Esc clean abort regressions", () => {
 
 		// Settle turn 1 so member retains privateDir, then re-wake turn 2 and mark the underlying thread retired.
 		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!, { sessionId: sid, sessionDir: privateDir }));
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		await h.controller.postAsCoordinator("@builder second turn", "main", h.ctx);
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		const turn2RunId = h.launched[1]!.runId;
 		h.runtime.threads.set(turn2RunId, { id: turn2RunId, retired: true } as unknown as SubagentThread);
 
@@ -905,7 +909,7 @@ describe("swarm-wake reliability regressions", () => {
 
 		// Now worker-1 settles cleanly -> #3 MUST still wake coordinator even though #4 > #3 already woke it!
 		workerLaunch.options.onSettled?.({ ...settledOk(workerLaunch), integrationStatus: "integrated", integrationApplied: true });
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 
 		assert.ok(
 			h.sentMessages.some((m) => m.customType === "swarm-wake" && m.details?.seqs?.includes(p3.seq) && /worktree edits done/u.test(m.content)),
@@ -958,6 +962,48 @@ describe("swarm-wake reliability regressions", () => {
 		await h.controller.end("Ended mid-compaction");
 		await h.emit("session_compact");
 		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 2, "end() discards held compaction notices");
+	});
+
+	it("SW-6: a wake discarded by an aborted /compact stays reportable, so stall detection is not blind to that post", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Aborted compaction" });
+		await h.controller.addMember({ name: "researcher-1", role: "researcher", brief: "Audit" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+
+		// The member's result lands while a compaction is running, and the user aborts that compaction.
+		await h.emit("session_before_compact");
+		await appendBoardPost(swarmDir, { from: "researcher-1", text: "@coordinator [done] finding lost with the abort" });
+		await h.controller.reconcileBoard();
+		await h.emit("session_compact_failed", { aborted: true });
+		assert.equal(h.sentMessages.filter((m) => m.customType === "swarm-wake").length, 0, "the held wake is discarded, not delivered");
+
+		// Once every member is idle, stall detection must still see the post the discarded wake was for.
+		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!));
+		await settle();
+		assert.ok(
+			h.sentMessages.some((m) => m.customType === "swarm-stall" && /unread board posts/u.test(m.content)),
+			"the post is reported as unread instead of counting as already woken",
+		);
+	});
+
+	it("SW-6: a member failure whose alert was discarded by an aborted /compact is reported again by the next stall check", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Aborted compaction" });
+		await h.controller.addMember({ name: "researcher-1", role: "researcher", brief: "Audit one" }, h.ctx);
+		await h.controller.addMember({ name: "researcher-2", role: "researcher", brief: "Audit two" }, h.ctx);
+		const stalls = () => h.sentMessages.filter((m) => m.customType === "swarm-stall");
+
+		await h.emit("session_before_compact");
+		h.launched[0]!.options.onSettled?.(settledFail(h.launched[0]!, "rate limit 429"));
+		await settle();
+		assert.equal(stalls().length, 0, "the failure alert is held while compacting");
+		await h.emit("session_compact_failed", { aborted: true });
+		assert.equal(stalls().length, 0, "the held alert is discarded with the aborted compaction");
+
+		// Any later stall check must report the failure instead of skipping it as already announced.
+		h.launched[1]!.options.onSettled?.(settledOk(h.launched[1]!));
+		await settle();
+		assert.ok(stalls().some((m) => /@researcher-1 failed: rate limit 429/u.test(m.content)), "the next stall check reports the failure again");
 	});
 
 	it("SW-4: retries unconfirmed streaming wake once on agent_settled(aborted:false), never loops, never retries on aborted:true/message_end or during agent_settled", async (t) => {
@@ -1015,7 +1061,7 @@ describe("swarm-wake reliability regressions", () => {
 		const swarmDir = h.controller.getSwarmDir()!;
 
 		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!));
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 
 		// Queue post #1 (holds withBoardSync while posting/waking) and post #2 behind it, then end() immediately.
 		const post1 = h.controller.postAsCoordinator("@builder step 1", "main", h.ctx);
@@ -1046,7 +1092,7 @@ describe("swarm-wake reliability regressions", () => {
 
 		// Clean settlement flushes @verifier without re-waking @coordinator.
 		h.launched[0]!.options.onSettled?.({ ...settledOk(h.launched[0]!), integrationStatus: "integrated", integrationApplied: true });
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 		assert.equal(h.launched.at(-1)?.options.label, "@verifier", "@verifier wakes once worktree settles cleanly");
 		assert.equal(
 			h.sentMessages.filter((m) => m.customType === "swarm-wake" && m.details?.seqs?.includes(blocked.seq)).length,
@@ -1072,14 +1118,14 @@ describe("swarm-wake reliability regressions", () => {
 		errorHandler?.();
 		await appendBoardPost(swarmDir, { from: "researcher-1", text: "@coordinator [done] caught by poll" });
 		for (let i = 0; i < 40 && !h.sentMessages.some((m) => m.customType === "swarm-wake" && /caught by poll/u.test(m.content)); i++) {
-			await new Promise((r) => setTimeout(r, 20));
+			await settle();
 		}
 		assert.ok(h.sentMessages.some((m) => m.customType === "swarm-wake" && /caught by poll/u.test(m.content)));
 
 		await h.controller.end("Done");
 		assert.ok(closed >= 2, "watchers closed on end()");
 		const afterEnd = h.sentMessages.length;
-		await new Promise((r) => setTimeout(r, 60));
+		await settle();
 		assert.equal(h.sentMessages.length, afterEnd, "poll timer stops cleanly on end()");
 	});
 });
@@ -1101,7 +1147,7 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		// worker-1 finishes and hands off to @verifier -> worker-1's own post never makes worker-1 unread.
 		await appendBoardPost(swarmDir, { from: "worker-1", text: "@verifier [done] A ready" });
 		h.launched[0]!.options.onSettled?.({ ...settledOk(h.launched[0]!), integrationStatus: "integrated", integrationApplied: true });
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 		assert.equal(h.launched.at(-1)?.options.label, "@verifier");
 		let snap = h.controller.getSnapshot();
 		assert.equal(snap.members.find((m) => m.name === "worker-1")?.state, "waiting");
@@ -1112,7 +1158,7 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		// While verifier is working on A, worker-2 finishes and tags @verifier -> verifier shows unread: 1 while working.
 		await appendBoardPost(swarmDir, { from: "worker-2", text: "@verifier [done] B ready" });
 		h.launched[1]!.options.onSettled?.({ ...settledOk(h.launched[1]!), integrationStatus: "integrated", integrationApplied: true });
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 		snap = h.controller.getSnapshot();
 		assert.equal(snap.members.find((m) => m.name === "worker-2")?.state, "waiting");
 		assert.equal(snap.members.find((m) => m.name === "worker-2")?.unread, 0);
@@ -1123,7 +1169,7 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		const verifierTurn1 = h.launched[2]!;
 		await appendBoardPost(swarmDir, { from: "verifier", text: "@coordinator [done] A verified" });
 		verifierTurn1.options.onSettled?.(settledOk(verifierTurn1));
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 		assert.equal(h.launched.length, 4);
 		assert.equal(h.launched[3]!.options.label, "@verifier");
 		assert.match(h.launched[3]!.options.stdinText ?? "", /B ready/u);
@@ -1132,7 +1178,7 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		// Verifier finishes reviewing B and signs off to coordinator -> all members waiting with unread: 0 and zero false stall alerts.
 		const finalPost = await appendBoardPost(swarmDir, { from: "verifier", text: "@coordinator [done] B verified" });
 		h.launched[3]!.options.onSettled?.(settledOk(h.launched[3]!));
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 		snap = h.controller.getSnapshot();
 		for (const m of snap.members) {
 			assert.equal(m.state, "waiting");
@@ -1157,7 +1203,7 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		await h.controller.reconcileBoard();
 		await appendBoardPost(swarmDir, { from: "worker-2", text: "@verifier [done] worker-2 applied patch" });
 		h.launched[1]!.options.onSettled?.({ ...settledOk(h.launched[1]!), integrationStatus: "integrated", integrationApplied: true });
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 
 		const verifierTurn1 = h.launched[2]!;
 		assert.equal(verifierTurn1.options.label, "@verifier");
@@ -1166,13 +1212,13 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 
 		// Now worker-1 settles cleanly -> #3 queues in verifier's inbox even though verifier.lastReadSeq is already 4.
 		h.launched[0]!.options.onSettled?.({ ...settledOk(h.launched[0]!), integrationStatus: "integrated", integrationApplied: true });
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "verifier")?.unread, 1);
 
 		// Verifier finishes turn 1 (posting #5 > #3) -> MUST wake for #3 and receive #3 verbatim!
 		await appendBoardPost(swarmDir, { from: "verifier", text: "@coordinator [done] worker-2 ok" });
 		verifierTurn1.options.onSettled?.(settledOk(verifierTurn1));
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 
 		const verifierTurn2 = h.launched[3]!;
 		assert.equal(verifierTurn2.options.label, "@verifier");
@@ -1188,7 +1234,7 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 
 		// Finish initial turn so builder is waiting.
 		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!));
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 
 		// Append two large messages addressing @builder so only the first fits within readMaxBytes=260.
 		await appendBoardPost(swarmDir, { from: "coordinator", text: `@builder first-big-task ${"a".repeat(180)}` });
@@ -1202,7 +1248,7 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		// Case A: builder posts a reply (seq > second.seq) WITHOUT reading second-big-task -> must wake automatically for second-big-task!
 		await appendBoardPost(swarmDir, { from: "builder", text: "@verifier [done] handled first task" });
 		h.launched[1]!.options.onSettled?.(settledOk(h.launched[1]!));
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 		const builderTurn3 = h.launched.find((l, i) => i >= 2 && l.options.label === "@builder");
 		assert.ok(builderTurn3, "builder must wake again for truncated unread inbox post even after posting a newer seq");
 		assert.match(builderTurn3!.options.stdinText ?? "", /second-big-task/u);
@@ -1210,7 +1256,7 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 
 		// Finish builderTurn3 and verifier (if woken) so builder is waiting again.
 		for (const run of h.launched.slice(2)) run.options.onSettled?.(settledOk(run));
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 
 		// Case B: two large posts arrive, first fits, second overflows -> child reads second via swarm_board receipt -> NO duplicate wake!
 		const pA = await appendBoardPost(swarmDir, { from: "coordinator", text: `@builder batch-A ${"c".repeat(180)}` });
@@ -1224,7 +1270,7 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		await appendBoardPost(swarmDir, { from: "builder", text: "@coordinator [done] handled both A and B" });
 		const launchesBeforeSettle = h.launched.length;
 		turnBeforeReceipt.options.onSettled?.(settledOk(turnBeforeReceipt));
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 		assert.equal(h.launched.length, launchesBeforeSettle, "child swarm_board read receipt suppresses redundant re-wake");
 		const finalBuilder = h.controller.getSnapshot().members.find((m) => m.name === "builder")!;
 		assert.equal(finalBuilder.unread, 0);
@@ -1259,12 +1305,12 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 
 		// Settle slice-1 so it is waiting, then fail its next wake launch -> inbox message must survive for retry.
 		h.launched[0]!.options.onSettled?.(settledOk(h.launched[0]!));
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		const prevReadSeq = h.controller.getSnapshot().members.find((m) => m.name === "slice-1")!.lastReadSeq;
 
 		failMessage = "temporary provider outage";
 		await h.controller.postAsCoordinator("@slice-1 critical follow-up", "main", h.ctx);
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		const failedView = h.controller.getSnapshot().members.find((m) => m.name === "slice-1")!;
 		assert.equal(failedView.state, "failed");
 		assert.equal(failedView.unread, 1, "failed launch keeps undelivered message in pending inbox");
@@ -1272,7 +1318,7 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 
 		// Retrying delivers the preserved message and clears unread.
 		await h.controller.postAsCoordinator("@slice-1 retry now", "main", h.ctx);
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		const retriedLaunch = h.launched.at(-1)!;
 		assert.equal(retriedLaunch.options.label, "@slice-1");
 		assert.match(retriedLaunch.options.stdinText ?? "", /critical follow-up/u);
@@ -1295,14 +1341,14 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 			integrationPatchPath: "/tmp/conflict.patch",
 		});
 		await h.controller.reconcileBoard();
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 
 		assert.equal(h.launched.length, launchesBefore, "racing reconcile must never wake @verifier on failed worktree post");
 		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "verifier")?.unread, 0);
 
 		// Even when verifier is later woken for another message, the suppressed failed worktree post is excluded.
 		await h.controller.postAsCoordinator("@verifier check main branch", "main", h.ctx);
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		const vLaunch = h.launched.at(-1)!;
 		assert.equal(vLaunch.options.label, "@verifier");
 		assert.doesNotMatch(vLaunch.options.stdinText ?? "", /broken worktree patch/u, "suppressed failed worktree post stays hidden from verifier");
@@ -1320,18 +1366,18 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		await h.controller.reconcileBoard();
 		await appendBoardPost(swarmDir, { from: "worker-2", text: "@verifier [done] worker-2 applied" });
 		h.launched[1]!.options.onSettled?.({ ...settledOk(h.launched[1]!), integrationStatus: "integrated", integrationApplied: true });
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 		const verifierTurn1 = h.launched[2]!;
 		assert.equal(verifierTurn1.options.label, "@verifier");
 		// Simulate a stale child receipt that saw #3 before worker-1 settled.
 		await recordMemberBoardRead(swarmDir, "verifier", { seqs: [3], range: [0, 4] });
 		h.launched[0]!.options.onSettled?.({ ...settledOk(h.launched[0]!), integrationStatus: "integrated", integrationApplied: true });
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "verifier")?.unread, 1);
 
 		await appendBoardPost(swarmDir, { from: "verifier", text: "@coordinator [done] worker-2 ok" });
 		verifierTurn1.options.onSettled?.(settledOk(verifierTurn1));
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 		const verifierTurn2 = h.launched[3]!;
 		assert.equal(verifierTurn2.options.label, "@verifier");
 		assert.match(verifierTurn2.options.stdinText ?? "", /worker-1 deferred/u, "stale pre-flush receipt cannot drop deferred worktree post");
@@ -1342,12 +1388,12 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		await appendBoardPost(swarmDir, { from: "verifier", text: "@coordinator [done] checked worker-1 and note" });
 		const launchesBeforeVerifier2Settle = h.launched.length;
 		verifierTurn2.options.onSettled?.(settledOk(verifierTurn2));
-		await new Promise((r) => setTimeout(r, 35));
+		await settle();
 		assert.equal(h.launched.length, launchesBeforeVerifier2Settle, "child-read unreconciled post triggers zero redundant wakes");
 
 		// 3. Turn 1 auto-post + worktree helper spawnRequest must complete BEFORE Turn 2 wakes on a queued inbox message.
 		await h.controller.postAsCoordinator("@worker-1 start phase 2", "main", h.ctx);
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		const w1Turn2 = h.launched.at(-1)!;
 		assert.equal(w1Turn2.options.label, "@worker-1");
 		await h.controller.postAsCoordinator("@worker-1 queued follow-up for turn 3", "main", h.ctx);
@@ -1370,7 +1416,7 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		await appendBoardPost(swarmDir, { from: "worker-1", text: "@verifier [done] retired unapplied edits" });
 		await h.controller.retireMember("worker-1");
 		await h.controller.reconcileBoard();
-		await new Promise((r) => setTimeout(r, 25));
+		await settle();
 		assert.equal(h.launched.length, launchesBeforeRetire, "retiring active worktree worker suppresses unreconciled outbound posts");
 	});
 });

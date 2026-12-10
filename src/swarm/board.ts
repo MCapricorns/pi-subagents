@@ -63,11 +63,12 @@ export function findInvalidMentionWarnings(
 	state: { members: ReadonlyArray<{ name: string; state: SwarmMemberStatus }>; channels: Readonly<Record<string, Pick<SwarmChannelRecord, "archived">>> },
 ): string[] {
 	const warnings: string[] = [], active = state.members.filter((m) => m.state !== "retired").map((m) => m.name);
-	const retired = new Set(state.members.filter((m) => m.state === "retired").map((m) => m.name));
+	const retired = state.members.filter((m) => m.state === "retired").map((m) => m.name);
 	const openCh = Object.entries(state.channels).filter(([, rec]) => !rec.archived).map(([n]) => `#${n}`).join(", ");
 	for (const mention of post.mentions) {
 		if (mention === "coordinator" || active.some((n) => matchesMemberTarget(mention, n))) continue;
-		warnings.push(retired.has(mention) ? `@${mention} is retired and will not wake` : `unknown member @${mention}${active.length ? ` (active: ${active.map((n) => `@${n}`).join(", ")})` : ""}`);
+		// Match shard groups on the retired side too: a whole retired audit-1..N group must report "retired", not "unknown".
+		warnings.push(retired.some((n) => matchesMemberTarget(mention, n)) ? `@${mention} is retired and will not wake` : `unknown member @${mention}${active.length ? ` (active: ${active.map((n) => `@${n}`).join(", ")})` : ""}`);
 	}
 	for (const ch of post.channelMentions) {
 		const meta = state.channels[ch];
@@ -136,7 +137,8 @@ export async function appendBoardPost(swarmDir: string, input: { from: string; t
 	return withFileLock(join(swarmDir, LOCK_FILE), async () => {
 		const { head, endsWithNewline } = await readAllBoardPosts(swarmDir);
 		const post: BoardPost = { seq: head + 1, time: new Date().toISOString(), from: input.from, channel, text, ...parsed };
-		await appendFile(join(swarmDir, BOARD_FILE_NAME), `${head > 0 && !endsWithNewline ? "\n" : ""}${JSON.stringify(post)}\n`, "utf8");
+		// Start a fresh line whenever the file does not end in one — including a torn first record with head === 0.
+		await appendFile(join(swarmDir, BOARD_FILE_NAME), `${!endsWithNewline ? "\n" : ""}${JSON.stringify(post)}\n`, "utf8");
 		return post;
 	});
 }

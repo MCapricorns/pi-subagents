@@ -10,8 +10,8 @@ export interface SwarmPromptSnapshot {
 	members: readonly { name: string; role: "worker" | "researcher" | "verifier"; state: string; channels: readonly string[] }[];
 }
 interface SwarmPromptOptions {
-	codemodeMode?: CodemodeMode; codemodeActive?: boolean; scriptToolName?: string;
-	preserveDelegationLeases?: boolean; plainLeaseSources?: Iterable<PhaseLeaseSource>;
+	codemodeMode?: CodemodeMode; scriptToolName?: string;
+	plainLeaseSources?: Iterable<PhaseLeaseSource>;
 }
 export interface SwarmWorkerPromptInput {
 	memberName: string; role: "worker" | "researcher" | "verifier"; channels: readonly string[];
@@ -23,8 +23,8 @@ export const handoffTarget = (m: { role: string; requestedBy?: string }, verifie
 	m.requestedBy ? `@${m.requestedBy}` : m.role === "worker" && verifierName ? `@${verifierName}` : "@coordinator";
 
 /** Stable coordinator contract (< 2,200 chars; prefix-cache friendly) plus live status header. */
-export function buildSwarmCoordinatorSection(snapshot: SwarmPromptSnapshot, options: Pick<SwarmPromptOptions, "codemodeMode" | "codemodeActive" | "scriptToolName"> = {}): string {
-	const scriptTool = options.scriptToolName ?? "codemode", mode: CodemodeMode = options.codemodeMode ?? (options.codemodeActive || options.scriptToolName ? "on" : "off");
+export function buildSwarmCoordinatorSection(snapshot: SwarmPromptSnapshot, options: Pick<SwarmPromptOptions, "codemodeMode" | "scriptToolName"> = {}): string {
+	const scriptTool = options.scriptToolName ?? "codemode", mode: CodemodeMode = options.codemodeMode ?? (options.scriptToolName ? "on" : "off");
 	const cmRule = mode === "only"
 		? `Workspace tools run inside \`${scriptTool}\`; call \`swarm\`, \`swarm_post\`, \`swarm_board\`, and \`subagent*\` directly at top level, never inside \`${scriptTool}\`.`
 		: mode === "on" ? `Call \`swarm\`, \`swarm_post\`, \`swarm_board\`, and \`subagent*\` directly, never inside \`${scriptTool}\`.` : undefined;
@@ -51,7 +51,7 @@ export function buildSwarmCoordinatorSection(snapshot: SwarmPromptSnapshot, opti
 /** Replace `<subagents>` with `<swarm>`, preserving `<subagent_leases>` when non-Swarm plain runs remain active. */
 export function installSwarmSections(sections: Record<string, string>, snapshot: SwarmPromptSnapshot, orchestration = "", options: SwarmPromptOptions = {}): void {
 	if (options.plainLeaseSources) installDelegationSections(sections, [], options.plainLeaseSources, "");
-	else { delete sections[DELEGATION_SECTION]; if (!options.preserveDelegationLeases) delete sections[DELEGATION_LEASE_SECTION]; }
+	else { delete sections[DELEGATION_SECTION]; delete sections[DELEGATION_LEASE_SECTION]; }
 	sections[SWARM_SECTION] = buildSwarmCoordinatorSection(snapshot, options);
 	if (orchestration) sections[ORCHESTRATION_SECTION] = orchestration; else delete sections[ORCHESTRATION_SECTION];
 }

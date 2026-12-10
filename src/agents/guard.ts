@@ -54,7 +54,6 @@ const SLASH_PATH_RE = /(?<![A-Za-z0-9_@.-])(?:\.{1,2}[\\/]|[A-Za-z]:[\\/]|\/|[A-
 const BARE_EXT = "ts|tsx|mts|cts|js|jsx|mjs|cjs|json|md|txt|yml|yaml|toml|rs|go|py|css|scss|html|sh|ps1|sql|lock|c|cc|cpp|h|hpp|java|rb|php";
 const BARE_FILE_RE = new RegExp(`(?<![A-Za-z0-9_.\\\\/-])[A-Za-z0-9_-]+\\.(?:${BARE_EXT})(?![A-Za-z0-9_.(\\\\/-])`, "gu");
 const BARE_FILE_EXACT_RE = new RegExp(`^[A-Za-z0-9_-]+\\.(?:${BARE_EXT})$`, "u");
-const BROAD_TOP_DIRS = new Set(["src", "test", "tests", "lib", "dist", "docs", "scripts", "packages"]);
 const HEADER_RULES = [[EXPLICIT_WRITE_HEADER_RE, "explicit-write"], [NEGATIVE_HEADER_RE, "negative"], [NON_WRITE_HEADER_RE, "non-write"]] as const;
 const mergedWorkerHeader = (n: string, paths: string) => `One worker owns these ${n} related parts because they write the same files (${paths}). Complete every part as one coherent change.`;
 const MERGED_WORKER_HEADER_RE = new RegExp(`^${mergedWorkerHeader("\0", "\u0001").replace(/[.*+?^${}()|[\]\\]/gu, "\\$&").replace("\0", "(\\d+)").replace("\u0001", "[^\\n]+")}\\r?\\n\\r?\\n(?=## Part 1\\r?\\n)`, "u");
@@ -119,7 +118,7 @@ function collectPathsFromSegment(seg: string, cwd: string, out: ExtractedTargets
 		if (c.kind === "file") { out.files.add(c.path); continue; }
 		if (!allowDirs || c.path === root) continue;
 		const rel = relative(root, c.path), segs = rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel.split(/[\\/]/u).filter(Boolean) : [];
-		if (segs.length && (explicitWrite || (segs.length >= 2 && !(segs.length === 1 && BROAD_TOP_DIRS.has(segs[0]!.toLowerCase()))))) out.dirs.add(c.path);
+		if (segs.length && (explicitWrite || segs.length >= 2)) out.dirs.add(c.path);
 	}
 }
 const classifyHeader = (raw: string): SectionKind | undefined => { const p = splitTrim(raw.replace(/^[*_`\s]+|[*_`\s]+$/gu, ""), /\s*[/&]\s*/u); return p.length ? HEADER_RULES.find(([re]) => p.every((s) => re.test(s)))?.[1] : undefined; };
@@ -156,13 +155,12 @@ export function splitMergedWorkerParts(task: string): string[] | undefined {
 	}
 	return parts;
 }
-function extractBriefTargetsSingle(task: string, cwd: string, mode: "read" | "write"): ExtractedTargets {
-	const readOut = emptyTargets(), explicitOut = emptyTargets(), fallback: string[] = [];
-	const collect = (kind: SectionKind, text: string) => { if (kind === "negative") return; if (mode === "read") { const k = stripNegativeTail(text); if (k) collectPathsFromSegment(k, cwd, readOut, false, true); } else if (kind === "explicit-write") collectExplicitWrite(text, cwd, explicitOut); };
+function extractBriefTargetsSingle(task: string, cwd: string): ExtractedTargets {
+	const explicitOut = emptyTargets(), fallback: string[] = [];
+	const collect = (kind: SectionKind, text: string) => { if (kind === "explicit-write") collectExplicitWrite(text, cwd, explicitOut); };
 	const proc = (s: string) => {
 		const h = parseSectionHeader(s); if (h) { collect(h.kind, h.remainder); return; }
 		const kept = stripNegativeTail(s); if (!kept) return;
-		if (mode === "read") { collectPathsFromSegment(kept, cwd, readOut, false, true); return; }
 		const inline = EXPLICIT_WRITE_INLINE_RE.exec(kept); if (inline) collectExplicitWrite(kept.slice(inline.index), cwd, explicitOut); else fallback.push(kept);
 	};
 	let active: { kind: SectionKind; strict: boolean; hasItems: boolean } | undefined;
@@ -181,19 +179,18 @@ function extractBriefTargetsSingle(task: string, cwd: string, mode: "read" | "wr
 		if (active) { active.hasItems = true; collect(active.kind, trimmed); continue; }
 		for (const s of splitTrim(trimmed, SENTENCE_SPLIT_RE)) proc(s);
 	}
-	if (mode === "read") return readOut;
 	if (explicitOut.files.size || explicitOut.dirs.size) { for (const d of [...explicitOut.dirs]) if ([...explicitOut.files].some((f) => isSameOrInside(d, f)) || [...explicitOut.dirs].some((o) => o !== d && isSameOrInside(d, o))) explicitOut.dirs.delete(d); return explicitOut; }
 	const out = emptyTargets();
 	for (const s of fallback) for (const sub of s.split(FALLBACK_SUBCLAUSE_SPLIT_RE)) { const c = sub.replace(REFERENCE_TAIL_RE, "").trim(); if (c && hasWriteIntent(c, cwd)) collectPathsFromSegment(c, cwd, out, false, false); }
 	return out;
 }
-export function extractBriefTargets(task: string, cwd: string, mode: "read" | "write"): ExtractedTargets {
-	const key = `${mode}\0${comparablePath(cwd)}\0${task}`;
+export function extractBriefTargets(task: string, cwd: string): ExtractedTargets {
+	const key = `${comparablePath(cwd)}\0${task}`;
 	let hit = briefTargetCache.get(key);
 	if (!hit) {
 		const merged = splitMergedWorkerParts(task);
-		if (!merged) hit = extractBriefTargetsSingle(task, cwd, mode);
-		else { hit = emptyTargets(); for (const p of merged) { const t = extractBriefTargetsSingle(p, cwd, mode); t.files.forEach((f) => hit!.files.add(f)); t.dirs.forEach((d) => hit!.dirs.add(d)); } }
+		if (!merged) hit = extractBriefTargetsSingle(task, cwd);
+		else { hit = emptyTargets(); for (const p of merged) { const t = extractBriefTargetsSingle(p, cwd); t.files.forEach((f) => hit!.files.add(f)); t.dirs.forEach((d) => hit!.dirs.add(d)); } }
 		if (briefTargetCache.size >= BRIEF_CACHE_MAX) briefTargetCache.delete(briefTargetCache.keys().next().value!);
 		briefTargetCache.set(key, hit);
 	}
@@ -222,17 +219,17 @@ const targetsOverlap = (a: ExtractedTargets, b: ExtractedTargets): string | unde
 const dispRel = (p: string, base: string) => { const r = relative(resolve(base), resolve(p)); return r && !r.startsWith("..") && !isAbsolute(r) ? r.replaceAll(sep, "/") : p; };
 
 export function findBatchWriteOverlaps(tasks: ReadonlyArray<{ index: number; agent: string; task: string; cwd: string }>): Array<{ left: number; right: number; path: string }> {
-	const ws = tasks.filter((t) => t.agent === "worker").map((t) => ({ ...t, targets: extractBriefTargets(t.task, t.cwd, "write") })), out: Array<{ left: number; right: number; path: string }> = [];
+	const ws = tasks.filter((t) => t.agent === "worker").map((t) => ({ ...t, targets: extractBriefTargets(t.task, t.cwd) })), out: Array<{ left: number; right: number; path: string }> = [];
 	for (let i = 0; i < ws.length; i++) for (let j = i + 1; j < ws.length; j++) { const ov = targetsOverlap(ws[i]!.targets, ws[j]!.targets); if (ov) out.push({ left: ws[i]!.index, right: ws[j]!.index, path: dispRel(ov, ws[i]!.cwd) }); }
 	return out;
 }
 export function findWriteScopeOwners(rt: SubagentRuntime, agent: string, task: string, cwd: string, beforeRunId?: number): WriteOwner[] {
 	if (agent !== "worker") return [];
-	const cand = extractBriefTargets(task, cwd, "write"); if (!cand.files.size && !cand.dirs.size) return [];
+	const cand = extractBriefTargets(task, cwd); if (!cand.files.size && !cand.dirs.size) return [];
 	const state = guardStates.get(rt), owners: WriteOwner[] = [];
 	for (const t of rt.threads.values()) {
 		if ((beforeRunId !== undefined && t.id >= beforeRunId) || t.agentName !== "worker" || !isLiveThread(t)) continue;
-		const targets = extractBriefTargets(t.task, t.cwd, "write");
+		const targets = extractBriefTargets(t.task, t.cwd);
 		for (const f of state?.writtenFiles.get(t.id) ?? []) targets.files.add(f);
 		const ov = targetsOverlap(cand, targets); if (ov) owners.push({ id: t.id, path: dispRel(ov, cwd) });
 	}
@@ -277,7 +274,7 @@ export function evaluateMainToolCall(runtime: SubagentRuntime, event: ToolCallEv
 			if (!raw || typeof raw !== "object") return undefined;
 			const r = raw as Record<string, unknown>; if (typeof r.agent !== "string" || typeof r.task !== "string" || !r.task.trim()) return undefined;
 			const itemCwd = Array.isArray(input.tasks) ? resolve(baseCwd, typeof r.cwd === "string" ? r.cwd : ".") : baseCwd;
-			cands.push({ agent: r.agent, task: r.task, cwd: itemCwd, writeTargets: r.agent === "worker" ? extractBriefTargets(r.task, itemCwd, "write") : emptyTargets() });
+			cands.push({ agent: r.agent, task: r.task, cwd: itemCwd, writeTargets: r.agent === "worker" ? extractBriefTargets(r.task, itemCwd) : emptyTargets() });
 		}
 		for (const c of cands) { const tk = normalizeTaskText(c.task), ck = comparablePath(c.cwd); for (const [id, pt] of state.pendingDispatches) if (id !== event.toolCallId && pt.some((o) => comparablePath(o.cwd) === ck && normalizeTaskText(o.task) === tk)) return blk("Another subagent call in this same turn already dispatches this exact phase. Avoid duplicate dispatches."); }
 		state.pendingDispatches.set(event.toolCallId, cands); return undefined;
@@ -291,7 +288,7 @@ export function evaluateMainToolCall(runtime: SubagentRuntime, event: ToolCallEv
 		const rawPath = typeof input.path === "string" ? input.path : ""; if (!rawPath) return undefined;
 		const resolved = comparablePath(resolve(cwd, rawPath)); if (inSubagentsRoot(runtime, resolved)) return undefined;
 		let owner: string | undefined;
-		for (const t of runtime.threads.values()) if (isLiveThread(t) && t.agentName === "worker" && (state.writtenFiles.get(t.id)?.has(resolved) || targetCovers(extractBriefTargets(t.task, t.cwd, "write"), resolved))) { owner = `Run #${t.id} (${t.agentName}, ${statusDisplayState(t)})`; break; }
+		for (const t of runtime.threads.values()) if (isLiveThread(t) && t.agentName === "worker" && (state.writtenFiles.get(t.id)?.has(resolved) || targetCovers(extractBriefTargets(t.task, t.cwd), resolved))) { owner = `Run #${t.id} (${t.agentName}, ${statusDisplayState(t)})`; break; }
 		if (!owner) for (const tasks of state.pendingDispatches.values()) for (const i of tasks) if (i.agent === "worker" && targetCovers(i.writeTargets, resolved)) { owner = "A pending worker dispatch in this turn"; break; }
 		if (owner) return blk(`${owner} already owns edits to ${dispRel(resolved, cwd)}. Leave leased work to its owner; wait for its automatic result or steer it with ${runtime.swarmProjects.size > 0 ? "swarm_post" : "subagent_message"}.`);
 	}

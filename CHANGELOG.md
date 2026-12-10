@@ -1,5 +1,32 @@
 # Changelog
 
+## 7.0.28
+
+- **Interactive `Alt+S` control panel & signature diagnostics:**
+  - Add inline composer (`m`) to steer/continue plain runs or post directly to the Swarm board (with `@member ` prefill and cursor positioned at the end of the prefill) and double-press `x` confirmation to stop plain runs (notifying main with `subagent-cancelled`) or retire Swarm members.
+  - Add an inline colorized **`Recovery Patch`** unified diff preview (capped at 120 lines) in Run Detail and Member Detail whenever a worktree integration retains a patch, plus `Usage` telemetry rows.
+  - Add a **Role/Model Spend Ledger** (`summarizeRoleSpend`) surfaced in the `Alt+S` Normal list, Swarm Overview, `swarm({ action: "end" })` summary, and `/subagents-doctor`.
+- **True Verifier Sign-off Gate & live verification badges:**
+  - Track Swarm verification state (`unverified`, `verifying`, `changes_requested`, `verified`) in snapshots, `swarm({ action: "status" })`, and `Alt+S` headers: verifier critique tagging an author/worker records `changes_requested` and keeps `swarm({ action: "end" })` gated until a follow-up sign-off lands after the latest worker edits.
+- **Direct `@mention` prompt routing & `@` autocomplete:**
+  - Route leading `@member <msg>`, `@shard-prefix <msg>`, `@all <msg>`, `@#channel <msg>`, and `@#id <msg>` directly from the Pi prompt with zero main-model turn, plus `@main <msg>` passthrough stripping; stack live mention suggestions above Pi's `@file` autocomplete while keeping `/skill:swarm` hidden.
+- **`/subagents-doctor` & cross-extension `pi.events` bus:**
+  - Add `/subagents-doctor` for instant read-only diagnostics of v2 config, role/verifier model scope, Git worktree readiness, storage trust & disk usage, recovery manifest health, codemode state, slot capacity, and session spend.
+  - Emit `pi-subagents:run_started`, `pi-subagents:run_settled`, `pi-subagents:swarm_started`, and `pi-subagents:swarm_ended` on `pi.events`.
+- **Pi Package Gallery image & refreshed README:**
+  - Add `pi.image` in `package.json` plus generated showcase (`assets/preview.png`) and architecture (`assets/architecture.png`) visuals, and rewrite `README.md` to match the full feature set and hardening guarantees.
+- **Security, Git hardening, and fail-closed audit fixes:**
+  - Harden shared Git commands (`GIT_HARDENED_CONFIG`) across worktree isolation and `git_read`: neutralize `core.fsmonitor`, `core.hooksPath` (pointed through a regular file rather than empty), `diff.external`, and `merge.default=text`, skip optional locks, inject `-n` on `git_read remote show` (blocking remote network/SSH queries), enforce `--no-ext-diff --no-textconv` on `reflog`/`stash`/`blame`/`annotate`, and block `--filters`. (Defense in depth, not a sandbox — worktree checkout filters such as Git LFS remain honored.)
+  - Make worktree integration apply cleanly first via atomic `git apply --check` + `git apply`, falling back to `--3way` only when clean apply fails (with an explicit conflict-marker warning if `--3way` fails).
+  - Discard active worktrees cleanly on `session_shutdown` (`runtime.shutdown()` and `swarm.end(..., { discardActive: true })`) instead of applying partial edits or leaving orphan worktrees; shutdown cleanup always runs even if Swarm teardown or widget disposal throws.
+  - Keep recovery protection strictly fail-closed: reject non-object/array/corrupt recovery manifests (`runId`/`createdAt`) instead of dropping records, read/prune recovery records first in `runStartupCleanup` (aborting all deletions on error and protecting live Swarm dirs via `pruneInactiveProjects`), deduplicate expired groups, delete artifacts before removing records, and name the manifest path in errors.
+  - Fix default `Follow main` / Swarm `verifier` routing when `/scoped-models` excludes the main model (`allowMainModel`), while keeping explicit pins fail-closed.
+  - Fix Swarm and runtime races: preserve coalesced runner pass failures for `k >= 2` waiters and guard `addMember` across async boundaries (`isGen` + object-identity rollback), handle `wakeMember` early settlement and external-stop recovery without wiping `pendingInbox`, exclude Swarm runs from `/subagents-stop`, guard `spawn` `"error"` without `pid`, `.unref()` runner startup/idle timers, handle case-insensitive `NODE_OPTIONS` on Windows, protect newly written result artifacts during pruning, retry Windows directory lock release, wrap `withFileLock` handle close on write failure, recursively walk `dirMtimeWithFiles`, sanitize dynamic panel/tool text via `oneLine()`, release `wait: true` same-turn reservations once runs start, preserve `automaticIsolation` on `subagent_message` follow-ups, handle crash-torn first board records and retired shard mentions, and unmark wake/stall bookkeeping discarded by aborted `/compact`.
+- **Dead & duplicate code cleanup:**
+  - Remove `worktreeGroupId()`, `RunView.worktreeId`, `listProjectDirs`'s `throwOnError`, `ResultArtifactRetentionOptions.keepProject`, unused `"read"` mode & `BROAD_TOP_DIRS` in `extractBriefTargets`, redundant `storage/git.ts` exports (`overlapsAnyPath`, `isPathInside`, `GIT_COMMAND_TIMEOUT_MS`), duplicate `plural`/`ignore`/lock-retry/directory-age/widget-state helpers, unused `protectedPaths` and prompt options, and share `GIT_HARDENED_CONFIG`.
+- **Tests & Docs:**
+  - Add `test/features.test.ts` and `test/coalesce.test.ts`, harden harness temp-root isolation and timers across the suite, and update `README.md`, `skills/swarm/SKILL.md`, and tool/prompt descriptions.
+
 ## 7.0.27
 
 - Fix Swarm members showing `waiting` with unread `✉ N` envelopes and failing to wake or read queued messages:

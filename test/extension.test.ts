@@ -13,6 +13,15 @@ import { formatSubagentWidgetLines } from "../src/ui/widget.ts";
 
 type CommandHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 
+/** Poll until `predicate()` holds: cancellation paths do real file I/O, which a fixed short wait can outrun on a loaded machine. */
+async function waitFor(predicate: () => boolean, timeoutMs = 6_000, label = "condition"): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() >= deadline) throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
+		await new Promise((r) => setTimeout(r, 15));
+	}
+}
+
 it("deletes storage only for /subagents-cleanup without an unknown argument", async (t) => {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-extension-"));
 	const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, depth: process.env.PI_SUBAGENT_DEPTH };
@@ -197,10 +206,55 @@ it("ends active Swarm, clears widget, handles idle Esc, and restarts cleanly aft
 	editor.onEscape = () => { origEsc++; };
 	idle = true;
 	editor.handleInput("\x1b");
-	await new Promise((r) => setTimeout(r, 25));
-	assert.equal(origEsc, 0, "idle Esc consumes key instead of invoking /tree");
+	assert.equal(origEsc, 0, "idle Esc consumes the key instead of invoking /tree");
 	assert.deepEqual(widgetComp!.render(100), [], "widget clears immediately on idle Esc");
+	// The cancellation receipt follows once Swarm teardown (real file I/O) has finished.
+	await waitFor(() => sent.filter((s) => s.message.customType === "swarm-cancelled").length === 2, 6_000, "the idle-Esc swarm-cancelled receipt");
 	assert.equal(sent.filter((s) => s.message.customType === "swarm-cancelled").length, 2);
+	assert.equal(origEsc, 0, "the editor's own Esc handler is never invoked for the idle Esc");
 	await swarmCmd("status", ctx);
 	assert.match(notices.at(-1)!.message, /not active/u);
+});
+
+it("session_shutdown still shuts the runtime down when the TUI is already gone", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "pi-subagents-ext-shutdown-"));
+	const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, depth: process.env.PI_SUBAGENT_DEPTH };
+	process.env.PI_CODING_AGENT_DIR = root;
+	delete process.env.PI_SUBAGENT_DEPTH;
+	const shutdownHandlers: Array<(event: unknown, ctx: unknown) => Promise<void>> = [];
+	const commands = new Map<string, CommandHandler>();
+	const notices: Array<{ message: string; level: string }> = [];
+	const pi = {
+		on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void>) => { if (event === "session_shutdown") shutdownHandlers.push(handler); },
+		registerCommand: (name: string, command: { handler: CommandHandler }) => commands.set(name, command.handler),
+		registerShortcut: () => undefined,
+		registerMessageRenderer: () => undefined,
+		registerEntryRenderer: () => undefined,
+		registerTool: () => undefined,
+		getActiveTools: () => [],
+		getAllTools: () => [],
+		sendMessage: () => undefined,
+		sendUserMessage: () => undefined,
+	} as unknown as ExtensionAPI;
+	t.after(async () => {
+		monitor.clear();
+		for (const [key, value] of [["PI_CODING_AGENT_DIR", previous.agentDir], ["PI_SUBAGENT_DEPTH", previous.depth]] as const) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		await rm(getSubagentsRoot(join(root, "pi-subagents.json")), { recursive: true, force: true });
+		await rm(root, { recursive: true, force: true });
+	});
+	// A TUI context whose widget API fails, as it can once the terminal UI has been torn down ahead of the extension.
+	const ctx = {
+		cwd: root, mode: "tui", hasUI: true, isIdle: () => true, scopedModels: [], modelRegistry: { getAvailable: () => [] },
+		ui: { notify: (message: string, level: string) => notices.push({ message, level }), setWidget: () => { throw new Error("TUI is gone"); } },
+	} as unknown as ExtensionCommandContext;
+	registerExtension(pi);
+	monitor.addRun("worker", "Still registered when the session ends");
+
+	for (const handler of shutdownHandlers) await handler({}, ctx);
+	assert.deepEqual(monitor.getRuns(), [], "the runtime shut down although disposing the widget threw");
+	await commands.get("subagents-stop")!("abc", ctx);
+	assert.deepEqual(notices, [], "and it is no longer active: tools that need a live session stay silent instead of answering");
 });

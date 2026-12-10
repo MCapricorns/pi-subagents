@@ -24,7 +24,7 @@ export type RunIconStatus = RunStatus | "inactive";
 export type RunIntegrationStatus = "pending" | "finalizing" | WorktreeFinalizationStatus;
 export interface RunView {
 	id: number; agent: string; task: string; label?: string; explicitLabel?: boolean; cwd?: string;
-	model?: string; thinking?: string; isolation?: IsolationMode; integrationStatus?: RunIntegrationStatus; integrationApplied?: boolean; worktreeId?: string;
+	model?: string; thinking?: string; isolation?: IsolationMode; integrationStatus?: RunIntegrationStatus; integrationApplied?: boolean;
 	status: RunStatus; usage: UsageStats; activity?: string; recentActivity?: string[];
 	startedAt?: number; activeSince?: number; elapsedMs: number; endedAt?: number;
 }
@@ -216,6 +216,27 @@ export function formatUsageTokens(u?: UsageStats): string | undefined {
 }
 const formatUsageCompact = (u: UsageStats): string => [formatUsageTokens(u), u.cost ? `$${u.cost.toFixed(4)}` : undefined].filter(Boolean).join(" ");
 export const formatUsage = (u: UsageStats): string => [u.turns ? `${u.turns} turn${u.turns > 1 ? "s" : ""}` : undefined, formatUsageCompact(u)].filter(Boolean).join(" ");
+const hasUsage = (u?: UsageStats): boolean => Boolean(u && (u.turns > 0 || u.input > 0 || u.output > 0 || u.cacheRead > 0 || u.cacheWrite > 0 || u.cost > 0));
+interface RoleSpendRow { role: string; model?: string; runs: number; usage: UsageStats }
+export interface RoleSpendSummary { rows: RoleSpendRow[]; total: UsageStats; compact: string }
+export function summarizeRoleSpend(entries: ReadonlyArray<{ role: string; model?: string; usage?: UsageStats }>): RoleSpendSummary {
+	const byKey = new Map<string, RoleSpendRow>(), allUsage: UsageStats[] = [];
+	for (const e of entries) {
+		if (!hasUsage(e.usage)) continue;
+		const model = e.model?.trim() || undefined, key = `${e.role}\0${model ?? ""}`;
+		const cur = byKey.get(key) ?? { role: e.role, ...(model ? { model } : {}), runs: 0, usage: emptyUsage() };
+		cur.runs++;
+		cur.usage = sumUsage([cur.usage, e.usage!]);
+		byKey.set(key, cur);
+		allUsage.push(e.usage!);
+	}
+	const rows = [...byKey.values()].sort((a, b) => b.usage.cost - a.usage.cost || a.role.localeCompare(b.role));
+	const total = sumUsage(allUsage);
+	const parts = rows.map((r) => `${r.role}${r.model ? ` (${r.model})` : ""}: ${plural(r.runs, "run")}, ${formatUsage(r.usage)}`);
+	const totalStr = rows.length > 1 ? formatUsageCompact(total) : "";
+	const compact = parts.length ? `${parts.join(" · ")}${totalStr ? ` | total ${totalStr}` : ""}` : "";
+	return { rows, total, compact };
+}
 export function sumUsage(parts: readonly UsageStats[]): UsageStats {
 	const t = emptyUsage();
 	for (const p of parts) for (const k of ["input", "output", "cacheRead", "cacheWrite", "cost", "contextTokens", "turns"] as const) t[k] += p[k];
@@ -226,6 +247,7 @@ export function formatDuration(ms: number): string {
 	return s < 60 ? `${s}s` : m < 60 ? `${m}m${pad(s % 60)}s` : `${Math.floor(m / 60)}h${pad(m % 60)}m${pad(s % 60)}s`;
 }
 const elapsedMsOf = (r: RunView, now = Date.now()) => r.elapsedMs + (r.activeSince !== undefined ? Math.max(0, now - r.activeSince) : 0);
+export const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 export const formatElapsed = (r: RunView, now = Date.now()): string => (r.startedAt === undefined && r.elapsedMs <= 0 ? "" : formatDuration(elapsedMsOf(r, now)));
 export function formatRetainedWorktreeNote(failedIds: readonly string[], paths: readonly string[]): string | undefined {
 	const kept = paths.length ? ` (${paths.join(", ")})` : "";
@@ -316,11 +338,11 @@ export class MonitorStore {
 	setActivity(id: number, text: string): void { const s = sanitizeAct(text) || undefined; this.mutate(id, (r) => { if (r.activity === s) return false; r.activity = s; if (s) this.pushRecent(r, s); }); }
 	recordToolStart(id: number, toolName: string, act: string): void { const t = sanitizeAct(act) || sanitizeAct(toolName) || "tool"; this.mutate(id, (r) => { r.activity = t; this.pushRecent(r, t); }); }
 	recordToolEnd(id: number, toolName: string, isError: boolean): void { if (isError) { const t = `✗ ${sanitizeAct(toolName) || "tool"} failed`; this.mutate(id, (r) => { r.activity = t; this.pushRecent(r, t); }); } }
-	setIsolation(id: number, iso: IsolationMode, st?: RunIntegrationStatus, wtId?: string, applied?: boolean): void {
+	setIsolation(id: number, iso: IsolationMode, st?: RunIntegrationStatus, applied?: boolean): void {
 		this.mutate(id, (r) => {
-			const nid = wtId ?? r.worktreeId, na = applied || undefined;
-			if (r.isolation === iso && r.integrationStatus === st && r.worktreeId === nid && r.integrationApplied === na) return false;
-			r.isolation = iso; r.integrationStatus = st; r.worktreeId = nid; r.integrationApplied = na;
+			const na = applied || undefined;
+			if (r.isolation === iso && r.integrationStatus === st && r.integrationApplied === na) return false;
+			r.isolation = iso; r.integrationStatus = st; r.integrationApplied = na;
 		});
 	}
 	getElapsedMs(id: number): number | undefined { const r = this.findRun(id); return r ? elapsedMsOf(r) : undefined; }

@@ -22,9 +22,9 @@ const RESULT_MAX_AGE_MS = 86_400_000, RESULT_MAX_FILES = 100, RESULT_MAX_BYTES =
 export interface DirectoryOccupancyLock { readonly lockPath: string; release(): void }
 export interface TempOwner { pid: number; createdAt: number; bootId?: number }
 export interface SweepOptions { now?: number; keep?: (path: string) => boolean }
-export interface ResultArtifactRetentionOptions extends SweepOptions { keepProject?: (projectDir: string) => boolean }
 
-const ignore = () => undefined, ensureParent = (p: string) => mkdir(dirname(p), { recursive: true, mode: 0o700 });
+export const ignore = () => undefined;
+const ensureParent = (p: string) => mkdir(dirname(p), { recursive: true, mode: 0o700 });
 const keyedQueues = new Map<string, Promise<void>>();
 
 export const errorMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -58,6 +58,8 @@ async function retryWinFs<T>(fn: () => Promise<T>, opts: { maxRetries?: number; 
 	}
 }
 export const replaceManifestFile = (tmp: string, dest: string): Promise<void> => retryWinFs(() => rename(tmp, dest), { maxRetries: 5 });
+// Locks are released with retries: on Windows a just-written file can still be held briefly by antivirus or an indexer.
+const releaseFileLock = (lockPath: string): Promise<void> => retryWinFs(() => unlink(lockPath), { maxRetries: 3, delayMs: (i) => 10 * (i + 1) }).catch(ignore);
 export async function writeJsonAtomically(path: string, value: unknown): Promise<void> {
 	await ensureParent(path);
 	const tmp = `${path}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
@@ -76,7 +78,10 @@ export function hasLiveManifestLock(path: string): boolean {
 	try { const o = readdirSync(lockDir); return o.length === 0 ? Date.now() - statSync(lockDir).mtimeMs < EMPTY_LOCK_MAX_AGE_MS : o.some(isLiveOwner); }
 	catch (e) { return errnoCode(e) !== "ENOENT"; }
 }
-const releaseDirLock = async (dir: string, owner: string) => { await unlink(join(dir, owner)); await rmdir(dir).catch(ignore); };
+const releaseDirLock = async (dir: string, owner: string) => {
+	await releaseFileLock(join(dir, owner));
+	await retryWinFs(() => rmdir(dir), { maxRetries: 3, delayMs: (i) => 10 * (i + 1) }).catch(ignore);
+};
 async function runWithDirLock<T>(path: string, mutate: () => Promise<T>): Promise<T> {
 	await ensureParent(path);
 	const lockDir = `${path}.lock`, owner = `${process.pid}-${currentBootId()}-${randomUUID()}`, ownerPath = join(lockDir, owner), deadline = Date.now() + LOCK_TIMEOUT_MS;
@@ -120,7 +125,10 @@ export function withFileLock<T>(lockPath: string, fn: () => Promise<T>, opts: { 
 		for (let i = 0; ; i++) {
 			try {
 				const h = await open(lockPath, "wx", 0o600);
-				try { await h.writeFile(`${process.pid}\n${Date.now()}\n`, "utf8"); } finally { await h.close(); }
+				let closed = false;
+				try { await h.writeFile(`${process.pid}\n${Date.now()}\n`, "utf8"); await h.close(); closed = true; }
+				// A content-less or unclosed lock file must not outlive a failed init, or later acquirers wait out the stale timeout.
+				catch (e) { if (!closed) await h.close().catch(ignore); await releaseFileLock(lockPath); throw e; }
 				break;
 			} catch (e) {
 				const c = errnoCode(e);
@@ -137,7 +145,7 @@ export function withFileLock<T>(lockPath: string, fn: () => Promise<T>, opts: { 
 				await delay(Math.min(40, 8 + i * 2) + Math.floor(Math.random() * 18));
 			}
 		}
-		try { return await fn(); } finally { await retryWinFs(() => unlink(lockPath), { maxRetries: 3, delayMs: (i) => 10 * (i + 1) }).catch(ignore); }
+		try { return await fn(); } finally { await releaseFileLock(lockPath); }
 	});
 }
 
@@ -226,10 +234,10 @@ export const readPlainDirEntries = (dir: string): Dirent[] | undefined => { try 
 const hasLock = (dir: string, foreignOnly: boolean) => (readPlainDirEntries(dir) ?? []).some((e) => { const m = e.isFile() && !e.isSymbolicLink() ? ACTIVE_LOCK_RE.exec(e.name) : null; return Boolean(m && (!foreignOnly || Number(m[1]) !== process.pid) && isProcessAlive(Number(m[1]))); });
 export const hasLiveActiveLock = (dir: string): boolean => hasLock(dir, false);
 export const hasForeignLiveActiveLock = (dir: string): boolean => hasLock(dir, true);
-export function listProjectDirs(root: string, opts: { throwOnError?: boolean } = {}): string[] {
-	try { if (!probeTrustedStorageRoot(root)) return []; } catch (e) { if (opts.throwOnError) throw e; return []; }
+export function listProjectDirs(root: string): string[] {
+	try { if (!probeTrustedStorageRoot(root)) return []; } catch { return []; }
 	try { return readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.isSymbolicLink() && !e.name.endsWith(".lock")).map((e) => join(root, e.name)); }
-	catch (e) { if (!opts.throwOnError || errnoCode(e) === "ENOENT") return []; throw e; }
+	catch { return []; }
 }
 export function readTempOwnerMarker(dir: string): TempOwner | undefined {
 	try {
@@ -258,13 +266,35 @@ export function pruneEmptyProjectDirs(root: string, opts: { keepProject?: (proje
 	tryRmdir(root);
 	return removed;
 }
+/** Newest mtime of a directory tree (ignoring symlinks); undefined when any entry cannot be read/stat'ed (never treat that as idle). */
+export const dirMtimeWithFiles = (dir: string): number | undefined => {
+	let m: number;
+	try { m = statSync(dir).mtimeMs; } catch { return undefined; }
+	for (const stack = [dir]; stack.length; ) {
+		const cur = stack.pop()!, entries = readPlainDirEntries(cur);
+		if (!entries) return undefined;
+		for (const e of entries) {
+			if (e.isSymbolicLink()) continue;
+			const p = join(cur, e.name);
+			try { m = Math.max(m, statSync(p).mtimeMs); } catch { return undefined; }
+			if (e.isDirectory()) stack.push(p);
+		}
+	}
+	return m;
+};
 function sweepOrphanDirs(dir: string, prefixes: readonly string[], opts: SweepOptions = {}): void {
 	const now = opts.now ?? Date.now();
 	for (const e of readPlainDirEntries(dir) ?? []) {
 		if (!e.isDirectory() || e.isSymbolicLink() || !prefixes.some((p) => e.name.startsWith(p))) continue;
-		const p = join(dir, e.name), o = opts.keep?.(p) ? undefined : readTempOwnerMarker(p);
-		if (opts.keep?.(p) || isOwnedTempDirLive(p, o)) continue;
-		try { if (o || now - statSync(p).mtimeMs > UNMARKED_MAX_AGE_MS) rmSync(p, { recursive: true, force: true }); } catch {}
+		const p = join(dir, e.name);
+		if (opts.keep?.(p)) continue;
+		const o = readTempOwnerMarker(p);
+		if (isOwnedTempDirLive(p, o)) continue;
+		try {
+			// A dead owner's marker is enough to reclaim; only unmarked directories additionally have to look idle.
+			if (o) rmSync(p, { recursive: true, force: true });
+			else { const m = dirMtimeWithFiles(p); if (m !== undefined && now - m > UNMARKED_MAX_AGE_MS) rmSync(p, { recursive: true, force: true }); }
+		} catch {}
 	}
 }
 function sweepDeadPidFiles(dir: string, re: RegExp, opts: SweepOptions = {}): void {
@@ -297,7 +327,7 @@ export async function forkRetainedSession(configPath: string, cwd: string, sessi
 	try { await copyFile(src, join(copyDir, basename(src))); return { sessionDir: copyDir, sessionId }; }
 	catch (e) { await rm(copyDir, { recursive: true, force: true }).catch(ignore); if (isMissingPathError(e)) return undefined; throw e; }
 }
-function pruneResultArtifacts(dir: string, opts: ResultArtifactRetentionOptions = {}): number {
+function pruneResultArtifacts(dir: string, opts: SweepOptions = {}): number {
 	const now = opts.now ?? Date.now(), entries = readPlainDirEntries(dir);
 	if (!entries) return 0;
 	const list = entries.filter((e) => e.isFile() && !e.isSymbolicLink() && RESULT_NAME_RE.test(e.name))
@@ -310,11 +340,11 @@ function pruneResultArtifacts(dir: string, opts: ResultArtifactRetentionOptions 
 	}
 	return freed;
 }
-export const sweepProjectResultArtifacts = (root: string, opts: ResultArtifactRetentionOptions = {}): number =>
-	listProjectDirs(root).reduce((s, d) => s + (opts.keepProject?.(d) ? 0 : pruneResultArtifacts(join(d, "results"), opts)), 0);
+export const sweepProjectResultArtifacts = (root: string, opts: SweepOptions = {}): number =>
+	listProjectDirs(root).reduce((s, d) => s + pruneResultArtifacts(join(d, "results"), opts), 0);
 export function writeResultArtifact(output: string, agentName: string, resultsRoot: string, opts?: { keep?: (path: string) => boolean }): string {
 	const p = join(resultsRoot, `pi-subagent-${Date.now()}-${randomUUID().replaceAll("-", "").slice(0, 12)}-${agentName.replace(/[^\w.-]+/g, "_") || "agent"}.md`);
 	for (let i = 0; ; i++) { mkdirSync(resultsRoot, { recursive: true, mode: 0o700 }); try { writeFileSync(p, output, "utf8"); break; } catch (e) { if (errnoCode(e) === "ENOENT" && i === 0) continue; throw e; } }
-	pruneResultArtifacts(resultsRoot, opts);
+	pruneResultArtifacts(resultsRoot, { keep: (candidate) => samePath(candidate, p) || opts?.keep?.(candidate) === true });
 	return p;
 }

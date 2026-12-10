@@ -27,7 +27,10 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 	return { promise, resolve };
 }
 
-function harness(configPath = join(tmpdir(), `pi-subagents-control-${process.pid}.json`), dispatchCore?: DispatchCore) {
+// Unique config dir per harness call: getSubagentsRoot hashes dirname(configPath), and a shared dir would let
+// concurrent test files' teardowns delete each other's storage.
+let harnessSeq = 0;
+function harness(configPath = join(tmpdir(), `pi-subagents-control-${process.pid}-${++harnessSeq}`, "config.json"), dispatchCore?: DispatchCore) {
 	const tools = new Map<string, RegisteredTool>();
 	const sent: unknown[] = [];
 	const pi = {
@@ -327,6 +330,7 @@ describe("subagent_message", () => {
 		const { runtime, tools } = harness(join(root, "config.json"), core);
 		const source = makeThread(63, "completed");
 		source.agentName = "researcher";
+		source.automaticIsolation = true;
 		source.sessionId = "test-session";
 		source.sessionDir = join(root, "source");
 		await mkdir(source.sessionDir);
@@ -339,6 +343,8 @@ describe("subagent_message", () => {
 			assert.equal(captured[0], "researcher");
 			assert.equal(captured[1], "Follow-up to run #63:\nFind the missing evidence", "a deterministic objective keeps duplicate admission");
 			assert.equal(captured[2], source.cwd);
+			assert.equal(captured[3], source.isolation, "the follow-up keeps the source run's isolation mode");
+			assert.equal(captured[4].automaticIsolation, true, "a follow-up keeps the source run's automatic-isolation fallback");
 			assert.notEqual(captured[4].resumeSession.sessionDir, source.sessionDir);
 			assert.equal(await readFile(join(captured[4].resumeSession.sessionDir, "2026_test-session.jsonl"), "utf8"), "original context");
 		} finally { await shutdown(runtime); await rm(root, { recursive: true, force: true }); }

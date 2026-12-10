@@ -7,7 +7,7 @@ import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { acquireDirectoryOccupancyLock, createOwnedTempDir, createSerialQueue, ensureSafeSubagentsRoot, errorMessage, findSessionFile, forkRetainedSession, getProjectRoot, getSubagentsRoot, isPathInside, probeTrustedStorageRoot, removeSessionArtifact, resolveSessionArtifactPath, SWARM_DIR_PREFIX, type DirectoryOccupancyLock } from "../storage/fs.ts";
 import { availableModelsInScope, currentModelRef, findModelByRef, loadConfig, resolveVerifierModel, strongestThinkingLevel, supportedThinkingLevels, unavailableModelHint, type SubagentsConfig, type ThinkingLevel } from "../core/config.ts";
-import { formatDuration, formatTaskSummary, formatTokens, formatWorktreeStatus, getFinalOutput, getResultError, isFailedResult, monitor, type SingleResult } from "../core/monitor.ts";
+import { formatDuration, formatTaskSummary, formatTokens, formatWorktreeStatus, getFinalOutput, getResultError, isFailedResult, monitor, summarizeRoleSpend, type RoleSpendSummary, type SingleResult } from "../core/monitor.ts";
 import { loadBuiltinAgents, MAX_CONCURRENT_SUBAGENTS } from "../agents/roles.ts";
 import { stopThreads, type SubagentRuntime } from "../agents/runtime.ts";
 import type { DispatchCore, StartBackgroundOptions } from "../agents/dispatcher.ts";
@@ -17,18 +17,20 @@ import { buildSwarmWorkerPrompt, handoffTarget } from "./prompt.ts";
 const SWARM_MEMBER_EXTENSION_PATH = fileURLToPath(new URL("./member-extension.ts", import.meta.url));
 const WATCH_DEBOUNCE_MS = 60, DEFAULT_POLL_INTERVAL_MS = 1_500;
 const STANDING_VERIFIER_BRIEF = "You are the swarm's nitpicking verifier. Stay read-only: never edit files or run mutating commands.\nReview each author's delivered work against its brief: hunt for defects, unverified claims, missing checks, and edge cases.\nCite evidence (paths, #seq posts, command output) and tag the author with the exact fix required; approve only when the evidence holds.";
-export const SWARM_INACTIVE_HINT = 'Swarm mode is not active. A `subagent` fan-out of 3+ runs starts it automatically; call swarm({ action: "start", title, goal }) to set up the board first, or ask the user to run /swarm <goal>.';
+export const SWARM_INACTIVE_HINT = 'Swarm mode is not active. In interactive sessions a `subagent` fan-out of 3+ runs starts it automatically; call swarm({ action: "start", title, goal }) to set up the board first, or ask the user to run /swarm <goal>.';
 
+export type SwarmVerificationState = "none" | "unverified" | "changes_requested" | "verifying" | "verified";
 interface SwarmMemberInternal extends SwarmMemberRecord {
 	modelOverride?: string; effectiveModel?: string; explicitIsolation: boolean; sessionId?: string; sessionDir?: string; trackedSessionPath?: string;
 	pendingInbox: Set<number>; deliveredSeqs: Set<number>; seenReadCounts: Map<number, number>; lastMentionedSeq: number; lastWakePostSeq: number; silentCheckSuppressed?: boolean; deferredWakePosts: BoardPost[];
-	activeRunId?: number; failureAlertedRunId?: number; autoVerifier?: boolean; isHelper?: boolean; requestedBy?: string;
+	activeRunId?: number; runIds: number[]; failureAlertedRunId?: number; autoVerifier?: boolean; isHelper?: boolean; requestedBy?: string;
 }
 interface SwarmMemberView extends Omit<SwarmMemberRecord, "createdAt"> { unread: number; activity?: string; deferredPosts?: number; isHelper?: boolean; requestedBy?: string }
-interface SwarmEndSummary { stoppedMembers: string[]; retainedIntegration: string[]; pendingIntegration: string[]; recoveryPaths: string[] }
+interface SwarmEndSummary { stoppedMembers: string[]; retainedIntegration: string[]; pendingIntegration: string[]; recoveryPaths: string[]; spendSummary?: string }
 export interface SwarmSnapshot {
 	active: boolean; swarmDir?: string; title: string; goal?: string; done: boolean; head: number;
 	coordinatorLastReadSeq: number; unreadByCoordinator: number; channels: Record<string, SwarmChannelRecord>; members: SwarmMemberView[]; threads: SwarmPlanThread[];
+	verificationState?: SwarmVerificationState; spend?: RoleSpendSummary;
 }
 interface SwarmTitlePlanInput { title?: string; goal?: string; threads?: SwarmPlanThread[] }
 interface SwarmAddMemberInput { name: string; role?: SwarmMemberRole; brief: string; tasks?: string[]; cwd?: string; isolation?: "shared" | "worktree"; channels?: string[]; fork?: string; model?: string; thinking?: ThinkingLevel; isHelper?: boolean; requestedBy?: string }
@@ -52,19 +54,44 @@ function buildWakeupPrompt(o: { member: SwarmMemberInternal; initialPost?: Board
 			: `Complete your step and post your result or handoff via swarm_post before ending your turn. Prefix final deliverables with [done] and tag ${target}.`;
 	return [...lead, ...(resuming || forkedFrom ? ["", "Workspace files and worktree paths may have changed since your previous turn; re-read files before editing and use relative paths or the current cwd (never reuse an earlier temporary worktree path)."] : []), "", handoff].join("\n");
 }
-function createCoalesced(fn: () => Promise<void>, canRun: () => boolean) {
-	let activeRun: Promise<void> | undefined, pending = false;
+/**
+ * Trailing-edge coalescer for the persist/reconcile loops. Callers arriving mid-run share the next pass, and every `run()`
+ * settles only once a pass that began after that request has finished — including requests that raced the loop's exit.
+ * A caller that joined an already-failing pass is served by a replacement pass; a caller whose own coalesced pass fails
+ * rejects with that pass's error instead of silently resolving.
+ */
+export function createCoalesced(fn: () => Promise<void>, canRun: () => boolean) {
+	let activeRun: Promise<void> | undefined, pending = false, started = 0, completed = 0;
+	const start = (): Promise<void> => {
+		const p = (async () => { do { pending = false; started++; await fn(); completed = started; } while (pending && canRun()); })()
+			.finally(() => { if (activeRun === p) activeRun = undefined; });
+		activeRun = p; return p;
+	};
 	return {
 		inFlight: () => activeRun,
 		async run(): Promise<void> {
 			if (!canRun()) return;
-			if (activeRun) { pending = true; await activeRun; return; }
-			const p = (async () => { do { pending = false; await fn(); } while (pending && canRun()); })();
-			activeRun = p; try { await p; } finally { if (activeRun === p) activeRun = undefined; }
+			const joined = activeRun;
+			if (!joined) return start();
+			pending = true;
+			const seen = started;
+			let failed = false, err: unknown;
+			await joined.catch((e) => { failed = true; err = e; });
+			if (!canRun()) return;
+			// A pass started after this request succeeded -> this caller was served.
+			if (completed > seen) return;
+			// A pass started after this request threw -> propagate that failure to the waiters it was serving.
+			if (failed && started > seen) throw err;
+			// Otherwise the joined run exited (or threw on an earlier pass) before starting a pass for this caller:
+			// join any replacement run another waiter already started, or start one now.
+			if (activeRun && activeRun !== joined) return activeRun;
+			return start();
 		},
 	};
 }
-const freshState = () => ({ active: false, swarmDir: undefined as string | undefined, occupancyLock: undefined as DirectoryOccupancyLock | undefined, title: "Swarm", autoTitle: true, goal: undefined as string | undefined, done: false, channels: {} as Record<string, SwarmChannelRecord>, threads: [] as SwarmPlanThread[], boardHead: 0, coordinatorLastReadSeq: 0, processedBoardSeq: 0, lastStallAlertKey: undefined as string | undefined });
+const freshState = () => ({ active: false, swarmDir: undefined as string | undefined, occupancyLock: undefined as DirectoryOccupancyLock | undefined, title: "Swarm", autoTitle: true, goal: undefined as string | undefined, done: false, channels: {} as Record<string, SwarmChannelRecord>, threads: [] as SwarmPlanThread[], boardHead: 0, coordinatorLastReadSeq: 0, processedBoardSeq: 0, lastStallAlertKey: undefined as string | undefined, lastVerifierApprovalSeq: 0, lastVerifierCritiqueSeq: 0 });
+const VERIFIER_APPROVAL_RE = /\[\s*(?:done|approved|pass(?:ed)?)\s*\]|\b(?:lgtm|approved|sign(?:ed)?\s*off)\b/iu;
+const VERIFIER_REJECT_RE = /\[\s*(?:blocked|changes?\s*requested|reject(?:ed)?|fail(?:ed)?)\s*\]|\b(?:not\s+(?:approved|signed\s+off|done|verified)|changes?\s+requested|rejected|fix\s+required|must\s+fix|needs?\s+fix)\b/iu;
 
 export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime, dispatchCore: Pick<DispatchCore, "setEnvironment" | "startBackground">, options: { pollIntervalMs?: number; watchFn?: typeof watch; readMaxBytes?: number } = {}) {
 	const pollIntervalMs = Math.max(20, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS), watchDir = options.watchFn ?? watch, readMaxBytes = options.readMaxBytes;
@@ -99,7 +126,7 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		const run = m.activeRunId !== undefined ? monitor.findRun(m.activeRunId) : undefined;
 		return { ...baseFields(m), unread: m.pendingInbox.size, ...(m.modelOverride ?? m.effectiveModel ? { model: m.modelOverride ?? m.effectiveModel } : {}), ...(run?.activity ? { activity: run.activity } : {}), ...(m.deferredWakePosts.length ? { deferredPosts: m.deferredWakePosts.length } : {}), ...(m.isHelper ? { isHelper: true } : {}), ...(m.requestedBy ? { requestedBy: m.requestedBy } : {}) };
 	};
-	const makeMember = (init: Omit<SwarmMemberInternal, "lastReadSeq" | "lastPostSeq" | "lastMentionedSeq" | "lastWakePostSeq" | "deferredWakePosts" | "pendingInbox" | "deliveredSeqs" | "seenReadCounts">): SwarmMemberInternal => ({ lastReadSeq: 0, lastPostSeq: 0, lastMentionedSeq: 0, lastWakePostSeq: 0, deferredWakePosts: [], pendingInbox: new Set(), deliveredSeqs: new Set(), seenReadCounts: new Map(), ...init });
+	const makeMember = (init: Omit<SwarmMemberInternal, "lastReadSeq" | "lastPostSeq" | "lastMentionedSeq" | "lastWakePostSeq" | "deferredWakePosts" | "pendingInbox" | "deliveredSeqs" | "seenReadCounts" | "runIds">): SwarmMemberInternal => ({ lastReadSeq: 0, lastPostSeq: 0, lastMentionedSeq: 0, lastWakePostSeq: 0, deferredWakePosts: [], pendingInbox: new Set(), deliveredSeqs: new Set(), seenReadCounts: new Map(), runIds: [], ...init });
 	const persist = createCoalesced(async () => {
 		if (!s.active || !s.swarmDir) return;
 		const state: SwarmMembersState = { title: s.title, ...(s.goal ? { goal: s.goal } : {}), ...(s.done ? { done: s.done } : {}), channels: { ...s.channels }, members: Object.fromEntries([...members].map(([n, m]) => [n, toMemberRecord(m)])) };
@@ -169,15 +196,57 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		if (opts.clearAfterSync) member.seenReadCounts.clear();
 		return changed;
 	};
+	const computeSwarmSpend = (): RoleSpendSummary => {
+		const entries: Array<{ role: string; model?: string; usage?: SingleResult["usage"] }> = [];
+		for (const m of members.values()) {
+			const seen = new Set<number>();
+			for (const id of [...m.runIds, ...(m.runId !== undefined ? [m.runId] : [])]) {
+				if (seen.has(id)) continue; seen.add(id);
+				const live = monitor.findRun(id), settled = runtime.settledRuns.get(id) ?? runtime.threads.get(id)?.lastResult;
+				const usage = live?.usage ?? settled?.usage, model = live?.model ?? settled?.model ?? m.effectiveModel ?? m.modelOverride;
+				if (usage) entries.push({ role: m.role, model, usage });
+			}
+		}
+		return summarizeRoleSpend(entries);
+	};
+	const getVerificationState = (): SwarmVerificationState => {
+		const workers = [...members.values()].filter((m) => m.role === "worker" && (m.runId !== undefined || m.lastPostSeq > 0));
+		if (!workers.length) return "none";
+		if (liveMembers().some((m) => isVerifier(m) && isActiveState(m.state))) return "verifying";
+		const latestW = Math.max(0, ...workers.map((w) => w.lastPostSeq));
+		if (s.lastVerifierCritiqueSeq > s.lastVerifierApprovalSeq && s.lastVerifierCritiqueSeq >= latestW) return "changes_requested";
+		if (workers.some((w) => isActiveState(w.state) || w.state === "failed")) return "unverified";
+		if (s.lastVerifierApprovalSeq > 0 && s.lastVerifierApprovalSeq >= latestW && s.lastVerifierApprovalSeq >= s.lastVerifierCritiqueSeq) return "verified";
+		return "unverified";
+	};
 	const commitState = async () => { syncPollTimer(); await persist.run(); notifyListeners(); };
-	const getSnapshot = (): SwarmSnapshot => ({
-		active: s.active, ...(s.swarmDir ? { swarmDir: s.swarmDir } : {}), title: s.title, ...(s.goal ? { goal: s.goal } : {}), done: s.done, head: s.boardHead,
-		coordinatorLastReadSeq: s.coordinatorLastReadSeq, unreadByCoordinator: Math.max(0, s.boardHead - s.coordinatorLastReadSeq),
-		channels: Object.fromEntries(Object.entries(s.channels).map(([n, r]) => [n, { ...r }])), members: [...members.values()].map(toMemberView), threads: s.threads.map((t) => ({ ...t, members: [...t.members] })),
-	});
+	const getSnapshot = (): SwarmSnapshot => {
+		const spend = computeSwarmSpend();
+		return {
+			active: s.active, ...(s.swarmDir ? { swarmDir: s.swarmDir } : {}), title: s.title, ...(s.goal ? { goal: s.goal } : {}), done: s.done, head: s.boardHead,
+			coordinatorLastReadSeq: s.coordinatorLastReadSeq, unreadByCoordinator: Math.max(0, s.boardHead - s.coordinatorLastReadSeq),
+			channels: Object.fromEntries(Object.entries(s.channels).map(([n, r]) => [n, { ...r }])), members: [...members.values()].map(toMemberView), threads: s.threads.map((t) => ({ ...t, members: [...t.members] })),
+			verificationState: getVerificationState(), ...(spend.rows.length ? { spend } : {}),
+		};
+	};
 	const emitNotice = (n: HeldNotice) => { if (canNotify()) pi.sendMessage({ customType: n.customType, content: n.content, display: true, details: n.details }, { deliverAs: "steer", triggerTurn: true }); };
+	// A notice dropped with an aborted /compact was never shown: unmark its posts so the next stall check can report them again
+	// instead of staying blind to them, and release the per-run latch of a dropped member-failure alert for the same reason.
+	const discardHeldNotices = () => {
+		for (const n of heldNotices) {
+			const seqs = (n.details as { seqs?: unknown }).seqs;
+			if (Array.isArray(seqs)) for (const seq of seqs) if (typeof seq === "number") { wokenSeqs.delete(seq); inFlightWakes.delete(seq); }
+			if (n.customType !== "swarm-stall") continue;
+			s.lastStallAlertKey = undefined;
+			if (n.details.kind === "failed" && typeof n.details.member === "string") {
+				const m = members.get(normalizeMemberName(n.details.member));
+				if (m && m.failureAlertedRunId === (m.runId ?? -1)) m.failureAlertedRunId = undefined;
+			}
+		}
+		heldNotices.length = 0;
+	};
 	const sendCoordinatorNotice = (customType: "swarm-wake" | "swarm-stall", content: string, details: Record<string, unknown>) => { if (!canNotify()) return; const n: HeldNotice = { customType, content, details }; if (isCompacting()) heldNotices.push(n); else emitNotice(n); };
-	const flushHeldNotices = () => { const batch = heldNotices.splice(0); if (batch.length && canNotify()) for (const n of batch) emitNotice(n); };
+	const flushHeldNotices = () => { if (!canNotify()) return discardHeldNotices(); for (const n of heldNotices.splice(0)) emitNotice(n); };
 	const sendStallOnce = (key: string, content: string, details: Record<string, unknown>) => { if (s.lastStallAlertKey === key || !canNotify()) return false; s.lastStallAlertKey = key; sendCoordinatorNotice("swarm-stall", content, details); return true; };
 
 	const notifyMemberFailure = (member: SwarmMemberInternal, settled?: SingleResult) => {
@@ -281,16 +350,18 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		if (opts.signal?.aborted) return abortCancel();
 		dispatchCore.setEnvironment({ ctx: effectiveCtx, config, agents: loadBuiltinAgents() });
 
-		let modelOverride = member.modelOverride, thinkingOverride = member.thinking;
+		let modelOverride = member.modelOverride, thinkingOverride = member.thinking, allowMainModelOverride = false;
 		if (member.role === "verifier") {
 			const models = availableModelsInScope(effectiveCtx);
 			if (!modelOverride) {
 				const v = resolveVerifierModel(config, effectiveCtx, models);
 				if (v.unavailableSelectedRef) return failMember(member, verifierUnavailableMsg(v.unavailableSelectedRef, v.unavailableReason, effectiveCtx));
 				modelOverride = v.ref; thinkingOverride = thinkingOverride ? (v.model ? (clampThinkingLevel(v.model, thinkingOverride) as ThinkingLevel) : thinkingOverride) : v.thinkingLevel;
+				allowMainModelOverride = v.modelSource === "main" || (v.modelSource === "worker" && !config.worker.model);
 			} else { const f = findModelByRef(models, modelOverride), pref = thinkingOverride ?? config.verifier?.thinking ?? strongestThinkingLevel(f); thinkingOverride = f ? (clampThinkingLevel(f, pref) as ThinkingLevel) : pref; }
 		}
 		const resumeFile = member.sessionDir && member.sessionId ? findSessionFile(member.sessionDir, member.sessionId) : undefined, verifierName = activeVerifiers()[0], allowHelpers = member.role === "worker" && !member.isHelper;
+		let settledEarly = false;
 		const launchOptions: StartBackgroundOptions = {
 			deliveryRoute: "background", automaticIsolation: member.role === "worker" && !member.explicitIsolation,
 			...(resumeFile && member.sessionId && member.sessionDir ? { resumeSession: { sessionId: member.sessionId, sessionDir: member.sessionDir } } : {}),
@@ -298,8 +369,8 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			systemPromptSuffix: buildSwarmWorkerPrompt({ memberName: member.name, role: member.role, channels: member.channels, primaryChannel: primaryChannelFor(member.channels, s.channels), title: s.title, verifierName, allowHelpers, requestedBy: member.requestedBy }),
 			extraExtensions: [SWARM_MEMBER_EXTENSION_PATH], extraToolNames: allowHelpers ? [...SWARM_CHILD_TOOL_NAMES, SWARM_HELPER_TOOL_NAME] : [...SWARM_CHILD_TOOL_NAMES],
 			env: { PI_SWARM_DIR: wakeDir, PI_SWARM_MEMBER: member.name, PI_SWARM_CHANNELS: member.channels.join(","), ...(allowHelpers ? { PI_SWARM_ALLOW_HELPERS: "1" } : {}) },
-			...(modelOverride ? { modelOverride } : {}), ...(thinkingOverride ? { thinkingOverride } : {}), skipDuplicateCheck: true, suppressParentDelivery: true, label: `@${member.name}`,
-			onSettled: (settled) => { void handleMemberSettled(member, settled, wakeGen).catch(() => undefined); },
+			...(modelOverride ? { modelOverride } : {}), ...(thinkingOverride ? { thinkingOverride } : {}), ...(allowMainModelOverride ? { allowMainModelOverride: true } : {}), skipDuplicateCheck: true, suppressParentDelivery: true, label: `@${member.name}`,
+			onSettled: (settled) => { settledEarly = true; void handleMemberSettled(member, settled, wakeGen).catch(() => undefined); },
 		};
 		let result: SingleResult;
 		try { result = await dispatchCore.startBackground(member.role === "worker" ? "worker" : "researcher", member.brief, member.cwd, member.role === "worker" ? member.isolation : "shared", launchOptions); }
@@ -310,19 +381,24 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		for (const seq of prunedMissingInbox) member.pendingInbox.delete(seq);
 		member.lastReadSeq = Math.max(member.lastReadSeq, nextLastReadSeq);
 		swarmRunIds.add(result.runId);
-		Object.assign(member, { activeRunId: result.runId, runId: result.runId, ...(result.model ? { effectiveModel: result.model } : {}), ...(result.isolation ? { isolation: result.isolation } : {}) });
+		if (!member.runIds.includes(result.runId)) member.runIds.push(result.runId);
+		if (member.role === "worker") s.lastVerifierApprovalSeq = 0;
+		const alreadySettled = settledEarly || runtime.settledRuns.has(result.runId);
+		Object.assign(member, { runId: result.runId, ...(!alreadySettled ? { activeRunId: result.runId, ...(result.model ? { effectiveModel: result.model } : {}), ...(result.isolation ? { isolation: result.isolation } : {}) } : {}) });
 		await commitState();
 		const thread = runtime.threads.get(result.runId), launchedRunId = result.runId;
-		if (thread) void thread.generationCompletion.finally(() => {
+		if (thread && !alreadySettled) void (async () => {
+			let cur = thread.generationCompletion;
+			while (true) { await cur.catch(() => undefined); if (thread.generationCompletion === cur) break; cur = thread.generationCompletion; }
 			if (!isGen(wakeGen, wakeDir) || member.state === "retired" || member.activeRunId !== launchedRunId) return;
-			const holdWorktree = member.isolation === "worktree";
+			const holdWorktree = member.isolation === "worktree" && thread.lastResult?.integrationStatus !== "integrated";
 			if (holdWorktree) { suppressingWorktreeSenders.add(member.name); for (const p of member.deferredWakePosts) suppressedSeqs.add(p.seq); }
-			member.pendingInbox.clear(); member.seenReadCounts.clear();
+			member.seenReadCounts.clear();
 			Object.assign(member, { activeRunId: undefined, deferredWakePosts: [], silentCheckSuppressed: true, state: "waiting", lastError: thread.lastResult?.errorMessage ?? "Run stopped externally." });
 			if (thread.retired && !thread.sessionDir) { member.sessionDir = member.sessionId = undefined; syncSessionTrack(member); }
 			syncPollTimer(); void persist.run(); notifyListeners();
 			if (holdWorktree) void withBoardSync(async () => { try { if (isGen(wakeGen, wakeDir)) await reconcileBoardInternal({ suppressWakeFrom: member.name }); } finally { suppressingWorktreeSenders.delete(member.name); } }).catch(() => { suppressingWorktreeSenders.delete(member.name); });
-		});
+		})();
 		return { started: true };
 	};
 	const wakeWaitingInboxMembers = async (deferWakeMembers?: ReadonlySet<string>): Promise<void> => {
@@ -374,6 +450,12 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			const fromName = normalizeMemberName(post.from), sender = members.get(fromName);
 			if (fromName === "coordinator") coordinatorSeenSeqs.add(post.seq);
 			if (sender && post.seq > sender.lastPostSeq) { sender.lastPostSeq = post.seq; stateChanged = true; }
+			if (sender && isVerifier(sender)) {
+				const tagsWorker = [...members.values()].some((m) => m.role === "worker" && post.mentions.some((ref) => matchesMemberTarget(ref, m.name)));
+				const rejected = VERIFIER_REJECT_RE.test(post.text), approved = !rejected && VERIFIER_APPROVAL_RE.test(post.text);
+				if (rejected || tagsWorker) s.lastVerifierCritiqueSeq = Math.max(s.lastVerifierCritiqueSeq, post.seq);
+				else if (approved) s.lastVerifierApprovalSeq = Math.max(s.lastVerifierApprovalSeq, post.seq);
+			}
 			if ((opts.suppressWakeFrom && fromName === normalizeMemberName(opts.suppressWakeFrom)) || suppressingWorktreeSenders.has(fromName)) { if (sender?.isolation === "worktree" || suppressingWorktreeSenders.has(fromName)) suppressedSeqs.add(post.seq); continue; }
 			if (sender && sender.name !== opts.flushSender && sender.isolation === "worktree" && isActiveState(sender.state)) {
 				const urgentCoord = /\[blocked\]/iu.test(post.text) && (post.all || post.mentions.includes("coordinator"));
@@ -446,7 +528,7 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 	const scheduleReconcile = () => { if (!s.active) return; if (reconcileTimer) clearTimeout(reconcileTimer); reconcileTimer = setTimeout(() => { reconcileTimer = undefined; void reconcile.run().catch(() => undefined); }, WATCH_DEBOUNCE_MS); reconcileTimer.unref?.(); };
 	const applyTitlePlan = (i: SwarmTitlePlanInput) => { if (i.title?.trim()) { s.title = i.title.trim(); s.autoTitle = false; } if (i.goal !== undefined) s.goal = i.goal.trim() || undefined; if (i.threads !== undefined) s.threads = i.threads.map(normalizePlanThread); if (s.autoTitle) s.title = deriveTitle(s.goal, s.threads); };
 
-	const end = async (reason = "Swarm ended."): Promise<SwarmEndSummary> => {
+	const end = async (reason = "Swarm ended.", opts?: { discardActive?: boolean }): Promise<SwarmEndSummary> => {
 		const empty = (): SwarmEndSummary => ({ stoppedMembers: [], retainedIntegration: [], pendingIntegration: [], recoveryPaths: [] });
 		if (endingPromise) return endingPromise;
 		if (!s.active && !startInFlight) return empty();
@@ -455,28 +537,35 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			if (pendingStart) await pendingStart.catch(() => undefined);
 			if (!s.active || endedGeneration === generation) return empty();
 			endedGeneration = ++generation; s.active = false;
-			const { swarmDir: dirToRemove, occupancyLock: lockToRelease } = s, activeRunIds: number[] = [], stoppedMembers: string[] = [], idleSessions: Array<{ sessionDir: string; sessionId?: string }> = [], allRunIds = [...swarmRunIds];
+			const { swarmDir: dirToRemove, occupancyLock: lockToRelease, title: endedTitle, boardHead: endedHead } = s, spendSummary = computeSwarmSpend().compact || undefined, activeRunIds: number[] = [], stoppedMembers: string[] = [], idleSessions: Array<{ sessionDir: string; sessionId?: string }> = [], allRunIds = [...swarmRunIds];
 			for (const m of members.values()) { const t = m.activeRunId !== undefined ? runtime.threads.get(m.activeRunId) : undefined; if (t && !t.retired) { activeRunIds.push(m.activeRunId!); stoppedMembers.push(`@${m.name}`); } else if (m.sessionDir) idleSessions.push({ sessionDir: m.sessionDir, sessionId: m.sessionId }); }
 			if (reconcileTimer) { clearTimeout(reconcileTimer); reconcileTimer = undefined; }
 			stopPollTimer(); closeWatcher(); for (const id of allRunIds) monitor.removeRun(id);
 			swarmRunIds.clear(); clearTracking(); clearWakeState(); notifyListeners();
 			await Promise.allSettled([persist.inFlight(), reconcile.inFlight(), spawnRequests.inFlight()].filter((p): p is Promise<void> => p !== undefined));
 			s = freshState(); members.clear();
-			const stopped = activeRunIds.length && runtime.sessionActive ? await stopThreads(runtime, activeRunIds, reason).catch(() => undefined) : undefined;
+			let stopped: Awaited<ReturnType<typeof stopThreads>> | undefined;
+			if (opts?.discardActive) {
+				// On session shutdown, stop unfinished Swarm children and discard active worktrees without integrating partial edits.
+				const activeThreads = activeRunIds.map((id) => runtime.threads.get(id)).filter((t): t is NonNullable<typeof t> => Boolean(t && !t.retired && t.lifecycleOperation !== "settle"));
+				for (const t of activeThreads) { t.lifecycleVersion++; t.lifecycleOperation = "stop"; t.retired = true; t.state = "stopped"; runtime.releaseRunDelivery(t.id); runtime.backgroundQueue.cancel(t.queueController); }
+				await Promise.all(activeThreads.map(async (t) => { await t.control.stop(reason).catch(() => undefined); await t.generationCompletion.catch(() => undefined); if (t.worktree && t.worktree.state === "active") await t.worktree.discard().catch(() => undefined); runtime.retireThreadSession(t); runtime.releaseRunLock(t.id); }));
+			} else if (activeRunIds.length && runtime.sessionActive) stopped = await stopThreads(runtime, activeRunIds, reason).catch(() => undefined);
 			const recoveryPaths = stopped?.completionResults.filter((r) => r.integrationStatus === "retained").flatMap((r) => [r.integrationPatchPath, r.integrationWorktreePath].filter((v): v is string => Boolean(v))) ?? [];
 			for (const id of allRunIds) monitor.removeRun(id);
 			for (const sess of idleSessions) cleanupSessionDir(sess.sessionDir, sess.sessionId);
 			lockToRelease?.release();
 			if (dirToRemove) try { const root = getSubagentsRoot(runtime.configPath); if (isPathInside(root, dirToRemove) && probeTrustedStorageRoot(root)) await rm(dirToRemove, { recursive: true, force: true }).catch(() => undefined); } catch {}
 			notifyListeners();
-			return { stoppedMembers, retainedIntegration: stopped?.retainedIntegration ?? [], pendingIntegration: stopped?.pendingIntegration ?? [], recoveryPaths };
+			runtime.emitEvent("pi-subagents:swarm_ended", { title: endedTitle, reason, head: endedHead, stoppedMembers });
+			return { stoppedMembers, retainedIntegration: stopped?.retainedIntegration ?? [], pendingIntegration: stopped?.pendingIntegration ?? [], recoveryPaths, ...(spendSummary ? { spendSummary } : {}) };
 		})();
 		endingPromise = run; try { return await run; } finally { if (endingPromise === run) endingPromise = undefined; }
 	};
-	runtime.shutdownHooks.push(async () => { await end("Parent session shut down."); });
+	runtime.shutdownHooks.push(async () => { await end("Parent session shut down.", { discardActive: true }); });
 	pi.on("session_before_compact", () => { compacting = true; });
 	pi.on("session_compact", () => { compacting = false; flushHeldNotices(); });
-	pi.on("session_compact_failed", (e) => { compacting = false; if (e?.aborted) heldNotices.length = 0; else flushHeldNotices(); });
+	pi.on("session_compact_failed", (e) => { compacting = false; if (e?.aborted) discardHeldNotices(); else flushHeldNotices(); });
 	pi.on("agent_start", () => { agentRunActive = true; agentRunEpoch++; }); pi.on("agent_end", () => { agentRunActive = false; });
 	pi.on("message_end", (e) => { const msg = e.message as { role?: string; customType?: string; details?: { seqs?: unknown } } | undefined; if (msg?.role === "custom" && msg.customType === "swarm-wake" && Array.isArray(msg.details?.seqs)) { for (const seq of msg.details.seqs) if (typeof seq === "number") { deliveredSeqs.add(seq); inFlightWakes.delete(seq); } advanceCoordinatorCursor(); } });
 	pi.on("agent_settled", (e) => {
@@ -491,7 +580,8 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 	const start = async (ctx: ExtensionContext, opts: SwarmTitlePlanInput = {}, signal?: AbortSignal): Promise<SwarmSnapshot> => {
 		if (signal?.aborted) throw new Error("Swarm start cancelled.");
 		lastCtx = ctx;
-		if (s.active && s.swarmDir) return opts.title !== undefined || opts.goal !== undefined || opts.threads !== undefined ? setTitleAndPlan(opts) : getSnapshot();
+		const hasPlanUpdate = opts.title !== undefined || opts.goal !== undefined || opts.threads !== undefined;
+		if (s.active && s.swarmDir) return hasPlanUpdate ? setTitleAndPlan(opts) : getSnapshot();
 		if (startInFlight) return startInFlight;
 		const run = (async (): Promise<SwarmSnapshot> => {
 			if (endingPromise) await endingPromise;
@@ -509,7 +599,10 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 				for (const [target, matches] of [[dir, (f: string | null) => !f || f === BOARD_FILE_NAME || f === SPAWN_REQUESTS_DIR], [join(dir, SPAWN_REQUESTS_DIR), () => true]] as const) {
 					try { const w = watchDir(target, (_e, file) => { if (matches(file)) scheduleReconcile(); }); w.on("error", () => { watcherErrored = true; syncPollTimer(); }); w.unref?.(); watchers.push(w); } catch { watcherErrored = true; }
 				}
-				generation++; started = true; trackProjectCwd(ctx.cwd); notifyListeners(); return getSnapshot();
+				generation++; started = true; trackProjectCwd(ctx.cwd); notifyListeners();
+				const snap = getSnapshot();
+				runtime.emitEvent("pi-subagents:swarm_started", { title: snap.title, goal: snap.goal, swarmDir: dir });
+				return snap;
 			} finally { if (!started) { stopPollTimer(); closeWatcher(); clearWakeState(); s = freshState(); members.clear(); clearTracking(); lock.release(); await rm(dir, { recursive: true, force: true }).catch(() => undefined); } }
 		})();
 		startInFlight = run; try { return await run; } finally { if (startInFlight === run) startInFlight = undefined; }
@@ -548,6 +641,7 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		let validatedModel: string | undefined, validatedThinking: ThinkingLevel | undefined = input.thinking;
 		const loadedConfig = await loadConfig(runtime.configPath).catch(() => undefined);
 		if (signal?.aborted) throw new Error("Swarm add cancelled.");
+		if (!isGen(addGen, dir)) throw new Error("Swarm ended before member could be added.");
 		if (input.model?.trim()) { const f = requireModel(ctx, input.model.trim()); validatedModel = `${f.provider}/${f.id}`; if (validatedThinking) validatedThinking = clampThinkingLevel(f, validatedThinking) as ThinkingLevel; }
 		else if (role === "verifier" && loadedConfig) { const v = resolveVerifierModel(loadedConfig, ctx); if (v.unavailableSelectedRef) throw new Error(verifierUnavailableMsg(v.unavailableSelectedRef, v.unavailableReason, ctx)); }
 		const memberCwd = resolve(ctx.cwd, input.cwd ?? "."), fork = input.fork?.trim() ? resolveForkSource(input.fork) : undefined, postAuthor = input.requestedBy ? normalizeMemberName(input.requestedBy) : "coordinator";
@@ -557,8 +651,15 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			const nowIso = new Date().toISOString();
 			for (const spec of specs) {
 				if (signal?.aborted) throw new Error("Swarm add cancelled.");
+				if (!isGen(addGen, dir)) throw new Error("Swarm ended before member could be added.");
 				let session: { sessionDir: string; sessionId: string } | undefined;
-				if (fork) { const forked = await forkRetainedSession(runtime.configPath, memberCwd, fork.sessionDir, fork.sessionId); if (!forked) throw new Error(`Retained session file for "@${fork.name}" is no longer available on disk.`); copiedDirs.push(forked.sessionDir); session = forked; runtime.retainSession(session); }
+				if (fork) {
+					const forked = await forkRetainedSession(runtime.configPath, memberCwd, fork.sessionDir, fork.sessionId);
+					if (!forked) throw new Error(`Retained session file for "@${fork.name}" is no longer available on disk.`);
+					copiedDirs.push(forked.sessionDir); session = forked; runtime.retainSession(session);
+					if (signal?.aborted) throw new Error("Swarm add cancelled.");
+					if (!isGen(addGen, dir)) throw new Error("Swarm ended before member could be added.");
+				}
 				assertNameFree(spec.name);
 				const existing = members.get(spec.name); if (isIdleStandingVerifier(existing)) replacedStanding.set(spec.name, existing!);
 				const member = makeMember({ name: spec.name, role, state: "queued", cwd: memberCwd, isolation, explicitIsolation, channels: [...memberChannels], brief: spec.briefText, createdAt: existing?.createdAt ?? nowIso, modelOverride: validatedModel, effectiveModel: validatedModel, thinking: validatedThinking, autoVerifier: false, ...(input.isHelper ? { isHelper: true } : {}), ...(input.requestedBy ? { requestedBy: postAuthor } : {}), ...(session ?? {}) });
@@ -567,10 +668,12 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			if (role !== "verifier" && !liveMembers().some(isVerifier)) { createdStandingVerifier = createStandingVerifier(ctx, loadedConfig); members.set(createdStandingVerifier.name, createdStandingVerifier); }
 			trackProjectCwd(memberCwd); s.done = false; await persist.run();
 			await withBoardSync(async () => {
-				if (!isGen(addGen, dir)) return;
+				if (!isGen(addGen, dir)) throw new Error("Swarm ended before member could be added.");
 				await reconcileBoardInternal();
+				if (!isGen(addGen, dir)) throw new Error("Swarm ended before member could be added.");
 				for (const m of created) {
 					const post = await appendBoardPost(dir, { from: postAuthor, text: `@${m.name} ${m.brief}`, channel: primaryChannel }); posts.push(post);
+					if (!isGen(addGen, dir)) throw new Error("Swarm ended before member could be added.");
 					await reconcileGapBefore(dir, post.seq);
 					if (postAuthor === "coordinator") { coordinatorSeenSeqs.add(post.seq); s.coordinatorLastReadSeq = Math.max(s.coordinatorLastReadSeq, post.seq); }
 					else { const req = members.get(postAuthor); if (req && post.seq > req.lastPostSeq) req.lastPostSeq = post.seq; }
@@ -579,10 +682,14 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			});
 			await commitState();
 		} catch (error) {
-			for (const m of created) { const prior = replacedStanding.get(m.name); if (prior) members.set(m.name, prior); else members.delete(m.name); if (m.trackedSessionPath) runtime.swarmSessions.delete(m.trackedSessionPath); }
-			if (createdStandingVerifier) members.delete(createdStandingVerifier.name);
+			for (const m of created) {
+				if (members.get(m.name) === m) { const prior = replacedStanding.get(m.name); if (prior) members.set(m.name, prior); else members.delete(m.name); }
+				if (m.trackedSessionPath) runtime.swarmSessions.delete(m.trackedSessionPath);
+			}
+			if (createdStandingVerifier && members.get(createdStandingVerifier.name) === createdStandingVerifier) members.delete(createdStandingVerifier.name);
 			for (const copyDir of copiedDirs) { runtime.sessionDirs.delete(copyDir); await rm(copyDir, { recursive: true, force: true }).catch(() => undefined); }
-			await persist.run(); throw error;
+			if (isGen(addGen, dir)) await persist.run();
+			throw error;
 		}
 		for (let i = 0; i < created.length && isGen(addGen, dir); i++) {
 			if (signal?.aborted) { for (const rem of created.slice(i)) { if (rem.state === "queued") { rem.state = "failed"; rem.lastError = "Cancelled before launch."; } failures.push(`@${rem.name}: Cancelled before launch.`); } break; }
@@ -654,10 +761,12 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		return lines.join("\n");
 	};
 	const getUnverifiedWorkerReason = (): string | undefined => {
-		const live = liveMembers(), workers = live.filter((m) => m.role === "worker" && (m.runId !== undefined || m.lastPostSeq > 0));
-		if (!workers.length) return undefined;
-		const latestW = Math.max(0, ...workers.map((w) => w.lastPostSeq)), verifiers = live.filter(isVerifier), latestV = Math.max(0, ...verifiers.map((v) => v.lastPostSeq));
-		return latestV > 0 && (latestW === 0 || latestV >= latestW) ? undefined : `Worker deliverables have not been reviewed by ${verifiers[0] ? `@${verifiers[0].name}` : "@verifier"} yet. Tag ${verifiers[0] ? `@${verifiers[0].name}` : "@verifier"} via swarm_post to verify inside the Swarm before ending, or pass force: true to end without verification.`;
+		const state = getVerificationState();
+		if (state === "none" || state === "verified") return undefined;
+		const vName = activeVerifiers()[0] ? `@${activeVerifiers()[0]}` : "@verifier";
+		if (state === "changes_requested") return `${vName} requested changes on the latest worker deliverable (post #${s.lastVerifierCritiqueSeq}) and has not signed off yet. Address the critique and re-verify before ending, or pass force: true.`;
+		if (state === "verifying") return `${vName} is currently verifying worker deliverables. Wait for sign-off before ending, or pass force: true.`;
+		return `Worker deliverables have not been reviewed by ${vName} yet. Tag ${vName} via swarm_post to verify inside the Swarm before ending, or pass force: true to end without verification.`;
 	};
 	const postAsCoordinator = async (text: string, channel?: string, ctx?: ExtensionContext, opts?: { noWake?: boolean; signal?: AbortSignal }) => {
 		if (opts?.signal?.aborted) throw new Error("Swarm post cancelled.");
@@ -688,7 +797,8 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		const { working, waiting, failed } = countSwarmMemberStates(snap.members);
 		const threadLines = snap.threads.length ? ["Threads:", ...snap.threads.map((t) => `- ${t.id}${t.status ? ` [${t.status}]` : ""} ${formatTaskSummary(t.title, 80, false)}${t.members.length ? ` (${t.members.map((m) => `@${m}`).join(", ")})` : ""}`)] : [];
 		const roster = snap.members.map((m) => { const lr = m.runId !== undefined ? runtime.threads.get(m.runId)?.lastResult : undefined; const wt = m.isolation === "worktree" && lr ? formatWorktreeStatus(lr.integrationStatus, lr.integrationApplied) : undefined; return `- ${[`@${m.name} [${m.role}] ${m.state}`, m.model, m.thinking && `think:${m.thinking}`, wt, m.channels.map((c) => `#${c}`).join(","), `read:#${m.lastReadSeq} post:#${m.lastPostSeq}`, m.unread > 0 && `unread:${m.unread}`, m.deferredPosts && `${m.deferredPosts} held`, m.activity && `(${m.activity})`, m.lastError && `err: ${formatTaskSummary(m.lastError, 80, false)}`].filter(Boolean).join(" · ")}`; });
-		return [`Swarm: ${snap.title}${snap.done ? " [done]" : ""} | board #${snap.head} (${snap.unreadByCoordinator} unread) | ${working} working · ${waiting} waiting${failed ? ` · ${failed} failed` : ""}`, ...(snap.goal ? [`Goal: ${formatTaskSummary(snap.goal, 200, false)}`] : []), ...threadLines, `Channels: ${Object.entries(snap.channels).map(([c, meta]) => `#${c}${meta.archived ? " (archived)" : ""}`).join(", ")}`, ...(roster.length ? roster : ["- (no members yet)"])].join("\n");
+		const verBadge = snap.verificationState && snap.verificationState !== "none" ? ` | verify: ${snap.verificationState.replace("_", " ")}` : "";
+		return [`Swarm: ${snap.title}${snap.done ? " [done]" : ""} | board #${snap.head} (${snap.unreadByCoordinator} unread) | ${working} working · ${waiting} waiting${failed ? ` · ${failed} failed` : ""}${verBadge}`, ...(snap.goal ? [`Goal: ${formatTaskSummary(snap.goal, 200, false)}`] : []), ...threadLines, `Channels: ${Object.entries(snap.channels).map(([c, meta]) => `#${c}${meta.archived ? " (archived)" : ""}`).join(", ")}`, ...(snap.spend?.compact ? [`Spend: ${snap.spend.compact}`] : []), ...(roster.length ? roster : ["- (no members yet)"])].join("\n");
 	};
 	const formatMemberStatus = async (memberName: string): Promise<string> => {
 		const m = requireMember(memberName), v = toMemberView(m), t = m.runId !== undefined ? runtime.threads.get(m.runId) : undefined, rv = m.runId !== undefined ? monitor.findRun(m.runId) : undefined;

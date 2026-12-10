@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getSubagentsRoot } from "../src/storage/fs.ts";
@@ -10,6 +12,11 @@ import { buildResumePrompt } from "../src/agents/runner.ts";
 import { createRuntime, type SubagentThread } from "../src/agents/runtime.ts";
 import { createBackgroundDispatcher } from "../src/agents/dispatcher.ts";
 import { registerSubagentTool } from "../src/agents/tools.ts";
+
+// Unique config dir per runtime: getSubagentsRoot hashes dirname(configPath), and shared dirs make concurrent
+// test files' teardowns delete each other's storage.
+let configSeq = 0;
+const uniqueConfigPath = () => join(tmpdir(), `pi-subagents-dispatch-${process.pid}-${++configSeq}`, "config.json");
 
 function source(partial: Partial<PhaseLeaseSource> = {}): PhaseLeaseSource {
 	return {
@@ -33,7 +40,7 @@ function dispatcher(t: TestContext, threads: PhaseLeaseSource[]) {
 		getAllTools: () => [],
 		sendMessage: () => undefined,
 	} as unknown as ExtensionAPI;
-	const runtime = createRuntime(pi, `${process.cwd()}/.pi-test/config.json`);
+	const runtime = createRuntime(pi, uniqueConfigPath());
 	t.after(async () => {
 		runtime.threads.clear();
 		await runtime.shutdown();
@@ -69,7 +76,7 @@ describe("fresh write capability", () => {
 			getAllTools: () => [],
 			sendMessage: () => undefined,
 		} as unknown as ExtensionAPI;
-		const runtime = createRuntime(pi, `${process.cwd()}/.pi-test/config.json`);
+		const runtime = createRuntime(pi, uniqueConfigPath());
 		const start = createBackgroundDispatcher({
 			runtime,
 			getEnvironment: () => ({
@@ -186,7 +193,7 @@ describe("duplicate dispatch", () => {
 			registerTool: (value: any) => { tool = value; },
 			sendMessage: () => undefined,
 		} as unknown as ExtensionAPI;
-		const runtime = createRuntime(pi, `${process.cwd()}/.pi-test/config.json`);
+		const runtime = createRuntime(pi, uniqueConfigPath());
 		registerSubagentTool(pi, runtime);
 		try {
 			await assert.rejects(
@@ -219,7 +226,7 @@ describe("duplicate dispatch", () => {
 			registerTool: (value: any) => { tool = value; },
 			sendMessage: () => undefined,
 		} as unknown as ExtensionAPI;
-		const runtime = createRuntime(pi, `${process.cwd()}/.pi-test/config.json`);
+		const runtime = createRuntime(pi, uniqueConfigPath());
 		runtime.threads.set(41, settledSource() as unknown as SubagentThread);
 		registerSubagentTool(pi, runtime);
 		try {
@@ -258,7 +265,7 @@ describe("duplicate dispatch", () => {
 			registerTool: (value: any) => { tool = value; },
 			sendMessage: () => undefined,
 		} as unknown as ExtensionAPI;
-		const runtime = createRuntime(pi, `${process.cwd()}/.pi-test/config.json`);
+		const runtime = createRuntime(pi, uniqueConfigPath());
 		registerSubagentTool(pi, runtime);
 		try {
 			// A read-only role cannot take worktree isolation, so the rejection
@@ -291,7 +298,7 @@ describe("duplicate dispatch", () => {
 			registerTool: (value: any) => { tool = value; },
 			sendMessage: () => undefined,
 		} as unknown as ExtensionAPI;
-		const runtime = createRuntime(pi, `${process.cwd()}/.pi-test/config.json`);
+		const runtime = createRuntime(pi, uniqueConfigPath());
 		// 3 live runs + non-active settling/completed/stopped threads => 2 free slots.
 		runtime.threads.set(1, source({ id: 1, task: "Active 1", state: "running" }) as unknown as SubagentThread);
 		runtime.threads.set(2, source({ id: 2, task: "Active 2", state: "queued" }) as unknown as SubagentThread);

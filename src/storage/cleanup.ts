@@ -4,8 +4,8 @@ import { rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import {
-	ensureSafeSubagentsRoot, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, hasForeignLiveActiveLock,
-	hasLiveActiveLock, hasLiveManifestLock, isCanonicalAbsolute, isMissingPathError, isOwnedTempDirLive, isPathInside,
+	ensureSafeSubagentsRoot, dirMtimeWithFiles, errorMessage, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, hasForeignLiveActiveLock,
+	hasLiveActiveLock, hasLiveManifestLock, ignore, isCanonicalAbsolute, isMissingPathError, isOwnedTempDirLive, isPathInside,
 	isTempOwnerAlive, listProjectDirs, managedRecoveryGroup, overlapsAnyPath, probeTrustedStorageRoot, PROJECT_SUBDIR_SET,
 	pruneEmptyProjectDirs, readPlainDirEntries, readTempOwnerMarker, readVersionedManifest, removeSessionArtifact,
 	resolveSessionArtifactPath, samePath, SESSION_DIR_PREFIX, SWARM_DIR_PREFIX, sweepProjectDurableDirs,
@@ -27,7 +27,7 @@ export interface CleanupResult { before: CleanupUsage; after: CleanupUsage; free
 interface CleanupThreadLike { cwd: string; state: string; lifecycleOperation?: string; sessionDir?: string; sessionId?: string; lastResult?: { resultFile?: string } }
 export interface CleanupRuntime { threads: ReadonlyMap<unknown, CleanupThreadLike>; resultFiles?: Set<string>; sessionDirs?: ReadonlySet<string>; swarmSessions?: ReadonlySet<string>; swarmProjects?: ReadonlySet<string> }
 
-const ignore = () => undefined, bestEffort = (fn: () => void) => { try { fn(); } catch {} };
+const bestEffort = (fn: () => void) => { try { fn(); } catch {} };
 const isActive = (t: CleanupThreadLike) => t.lifecycleOperation !== undefined || t.state === "queued" || t.state === "running" || t.state === "interrupting";
 const isSettled = (t: CleanupThreadLike) => (t.state === "completed" || t.state === "failed" || t.state === "stopped") && t.lifecycleOperation === undefined;
 const pathExistsFailClosed = (p: string) => { try { lstatSync(p); return true; } catch (e) { return !isMissingPathError(e); } };
@@ -40,11 +40,16 @@ const rmGroup = (r: RecoveryRecord, dir: string) => removeWorktreeGroup({ origin
 const resolveGroups = (cfg: string, recs: readonly RecoveryRecord[]) => Promise.all(recs.map((r) => managedRecoveryGroup(cfg, r)));
 const validRecs = async (cfg: string, recs: readonly RecoveryRecord[]) => { const g = await resolveGroups(cfg, recs); return recs.filter((_r, i) => g[i] !== undefined); };
 
-function normalizeRecovery(v: unknown): RecoveryRecord | undefined {
-	if (!v || typeof v !== "object") return undefined;
+// Fail closed on records we do not understand: dropping one would silently remove the protection its artifacts live under.
+// Every recovery read/write (and with it cleanup) then stays paused until the user repairs or removes the record, so name
+// the manifest and say what unblocks it.
+const unsupportedRecovery = (path: string, problem: string): Error =>
+	new Error(`Unsupported recovery record in ${path}: ${problem}. Cleanup stays paused and recovery artifacts were left untouched until the record is repaired or removed.`);
+function normalizeRecovery(v: unknown, path: string): RecoveryRecord {
+	if (!v || typeof v !== "object" || Array.isArray(v)) throw unsupportedRecovery(path, "record must be an object");
 	const r = v as Record<string, unknown>;
-	if (typeof r.durableId !== "string" || !r.durableId) throw new Error("Unsupported recovery record: durableId is required. Recovery artifacts were left untouched.");
-	if (typeof r.runId !== "number" || !Number.isInteger(r.runId) || r.runId < 1 || typeof r.createdAt !== "number" || !Number.isFinite(r.createdAt)) return undefined;
+	if (typeof r.durableId !== "string" || !r.durableId) throw unsupportedRecovery(path, "durableId is required");
+	if (typeof r.runId !== "number" || !Number.isInteger(r.runId) || r.runId < 1 || typeof r.createdAt !== "number" || !Number.isFinite(r.createdAt)) throw unsupportedRecovery(path, "runId and createdAt must be valid numbers");
 	return {
 		durableId: r.durableId, runId: r.runId, createdAt: r.createdAt, integrated: r.integrated === true,
 		...(typeof r.originalRoot === "string" && isCanonicalAbsolute(r.originalRoot) ? { originalRoot: r.originalRoot } : {}),
@@ -55,7 +60,7 @@ function normalizeRecovery(v: unknown): RecoveryRecord | undefined {
 }
 function mutateRecovery<T>(cfg: string, existingOnly: boolean, fallback: T, fn: (m: { sourceCount: number; records: RecoveryRecord[] }) => Promise<{ next?: RecoveryRecord[]; out: T }>): Promise<T> {
 	const path = getRecoveryManifestPath(cfg);
-	const body = async () => { const m = await readVersionedManifest(path, RECOVERY_VER, normalizeRecovery, "recovery"), { next, out } = await fn(m); if (next) await writeVersionedManifest(path, RECOVERY_VER, next); return out; };
+	const body = async () => { const m = await readVersionedManifest(path, RECOVERY_VER, (v) => normalizeRecovery(v, path), "recovery"), { next, out } = await fn(m); if (next) await writeVersionedManifest(path, RECOVERY_VER, next); return out; };
 	return existingOnly ? withExistingManifestMutation(path, fallback, body) : withManifestMutation(path, body);
 }
 
@@ -71,22 +76,41 @@ export async function persistRecoveryRecords(cfg: string, records: readonly Reco
 		return { next: [...merged.values()], out: undefined };
 	});
 }
-export async function pruneRecoveryRecords(cfg: string, now = Date.now(), opts: { protectedPaths?: ReadonlySet<string> } = {}): Promise<RecoveryRecord[]> {
+export async function pruneRecoveryRecords(cfg: string, now = Date.now()): Promise<RecoveryRecord[]> {
 	if (!probeTrustedStorageRoot(getSubagentsRoot(cfg))) return [];
-	const expired: Array<{ r: RecoveryRecord; g: string }> = [], keptGroups = new Set<string>();
-	const kept = await mutateRecovery(cfg, true, [] as RecoveryRecord[], async (m) => {
+	const expiredByGroup = new Map<string, RecoveryRecord>(), keptGroups = new Set<string>();
+	// Keep expired records in the manifest until their artifacts are actually deleted so a concurrent sweep or crash
+	// never sees unprotected artifacts; deduplicate by group so each directory is removed once.
+	const initial = await mutateRecovery(cfg, true, [] as RecoveryRecord[], async (m) => {
 		if (!m.sourceCount) return { out: [] };
-		const groups = await resolveGroups(cfg, m.records), surviving: RecoveryRecord[] = [];
-		let changed = m.sourceCount !== m.records.length;
+		const groups = await resolveGroups(cfg, m.records), valid: RecoveryRecord[] = [];
 		for (const [i, r] of m.records.entries()) {
 			const g = groups[i];
-			if (!g) { changed = true; continue; }
-			if (now - r.createdAt <= RECOVERY_RECORD_MAX_AGE_MS) { surviving.push(r); keptGroups.add(g); } else { changed = true; expired.push({ r, g }); }
+			if (!g) continue;
+			valid.push(r);
+			if (now - r.createdAt <= RECOVERY_RECORD_MAX_AGE_MS) keptGroups.add(g);
+			else if (!expiredByGroup.has(g)) expiredByGroup.set(g, r);
 		}
-		return { next: changed ? surviving : undefined, out: surviving };
+		return { next: valid.length !== m.sourceCount ? valid : undefined, out: valid };
 	});
-	await Promise.all(expired.filter(({ g }) => !keptGroups.has(g) && (!opts.protectedPaths || !overlapsAnyPath(g, opts.protectedPaths))).map(({ r, g }) => rmGroup(r, g).catch(ignore)));
-	return kept;
+	const candidates = [...expiredByGroup.entries()].filter(([g]) => !keptGroups.has(g));
+	if (!candidates.length) return initial;
+	const removedGroups = new Set<string>();
+	await Promise.all(candidates.map(async ([g, r]) => {
+		const err = await rmGroup(r, g).catch((e) => errorMessage(e));
+		if (!err) removedGroups.add(g);
+	}));
+	if (!removedGroups.size) return initial;
+	return mutateRecovery(cfg, true, [] as RecoveryRecord[], async (m) => {
+		const groups = await resolveGroups(cfg, m.records), surviving: RecoveryRecord[] = [];
+		for (const [i, r] of m.records.entries()) {
+			const g = groups[i];
+			if (!g) continue;
+			if (removedGroups.has(g) && now - r.createdAt > RECOVERY_RECORD_MAX_AGE_MS) continue;
+			surviving.push(r);
+		}
+		return { next: surviving.length !== m.sourceCount ? surviving : undefined, out: surviving };
+	});
 }
 export const removeRecoveryRecord = (cfg: string, durableId: string, matchingError?: string): Promise<void> =>
 	mutateRecovery(cfg, true, undefined, async (m) => { const next = m.records.filter((r) => r.durableId !== durableId || (matchingError !== undefined && r.error !== matchingError)); return { next: next.length !== m.records.length ? next : undefined, out: undefined }; });
@@ -106,7 +130,7 @@ export async function announceRecoveryRecords(cfg: string, ctx: { hasUI?: boolea
 		if (r.integrated && hasArtifact(r)) jobs.push(rmGroup(r, g));
 	}
 	if (jobs.length) await Promise.all(jobs);
-	const live = await mutateRecovery(cfg, false, [] as RecoveryRecord[], async (m) => { const rem = (await validRecs(cfg, m.records)).filter(hasArtifact); return { next: rem.length !== m.sourceCount ? rem : undefined, out: rem }; });
+	const live = await mutateRecovery(cfg, true, [] as RecoveryRecord[], async (m) => { const rem = (await validRecs(cfg, m.records)).filter(hasArtifact); return { next: rem.length !== m.sourceCount ? rem : undefined, out: rem }; });
 	for (const r of live) {
 		if (!local.has(recKey(r))) continue;
 		const wt = r.worktreePath && stripVTControlCharacters(r.worktreePath), patch = r.patchPath && stripVTControlCharacters(r.patchPath);
@@ -218,7 +242,7 @@ async function reclaimWithinBudgets(root: string, keep: (p: string) => boolean, 
 			const p = join(dir, e.name);
 			if (e.isDirectory() && e.name.startsWith(SESSION_DIR_PREFIX)) {
 				const o = readTempOwnerMarker(p); if (o && o.pid !== process.pid && isTempOwnerAlive(o)) continue;
-				try { let m = statSync(p).mtimeMs; for (const k of readdirSync(p, { withFileTypes: true })) if (k.isFile()) m = Math.max(m, statSync(join(p, k.name)).mtimeMs); cands.push({ path: p, mtimeMs: m, isFile: false }); } catch {}
+				const m = dirMtimeWithFiles(p); if (m !== undefined) cands.push({ path: p, mtimeMs: m, isFile: false });
 			} else if (e.isFile() && e.name.endsWith(".jsonl") && !foreign) try { cands.push({ path: p, mtimeMs: statSync(p).mtimeMs, isFile: true }); } catch {}
 		}
 		const filtered = cands.filter((s) => now - s.mtimeMs >= SESSION_FLOOR_MS && !keep(s.path)).sort((a, b) => a.mtimeMs - b.mtimeMs);
@@ -245,9 +269,11 @@ async function pruneInactiveProjects(cfg: string, root: string, claimed: Readonl
 }
 async function collectClaimed(cfg: string, now: number): Promise<Set<string>> {
 	const root = getSubagentsRoot(cfg);
-	probeTrustedStorageRoot(root); removeLegacyThreadManifests(root);
+	// Read the manifest before touching anything: an unreadable record must abort the round without a single deletion.
+	probeTrustedStorageRoot(root);
 	let recs = await readRecoveryRecords(cfg);
 	if (recs.some((r) => now - r.createdAt > RECOVERY_RECORD_MAX_AGE_MS)) recs = await pruneRecoveryRecords(cfg, now);
+	removeLegacyThreadManifests(root);
 	return referencedRecoveryPaths(cfg, recs);
 }
 
@@ -291,15 +317,15 @@ export async function runStartupCleanup(rt: { configPath: string } & Pick<Cleanu
 	noteAutomaticCleanupRun();
 	const root = getSubagentsRoot(rt.configPath);
 	try { if (!probeTrustedStorageRoot(root)) { cleanupLegacySubagentsRoot(rt.configPath); return; } } catch { return; }
+	// Fail closed: read/prune recovery records before touching anything so an unreadable manifest aborts all deletions.
+	let ref: Set<string>;
+	try { ref = await referencedRecoveryPaths(rt.configPath, await pruneRecoveryRecords(rt.configPath)); } catch { return; }
 	removeLegacyThreadManifests(root);
-	let ref: Set<string> | undefined;
-	try { ref = await referencedRecoveryPaths(rt.configPath, await pruneRecoveryRecords(rt.configPath)); } catch {}
 	bestEffort(() => sweepProjectTempDirs(root));
-	if (ref) { const claims = [...ref]; bestEffort(() => sweepProjectDurableDirs(root, { keep: (p) => claims.some((c) => isPathInside(p, c)) })); }
+	const claims = [...ref];
+	bestEffort(() => sweepProjectDurableDirs(root, { keep: (p) => claims.some((c) => isPathInside(p, c)) }));
 	bestEffort(() => sweepProjectResultArtifacts(root, { keep: (p) => rt.resultFiles?.has(p) === true }));
-	const active = activeProjectDirs(rt.configPath, rt);
-	if (ref) await pruneStaleProjectRoots(rt.configPath, { referenced: new Set([...ref, ...active]) }).catch(ignore);
-	bestEffort(() => pruneEmptyProjectDirs(root, { keepProject: (d) => active.has(d) }));
+	await pruneInactiveProjects(rt.configPath, root, rt.resultFiles?.size ? new Set([...ref, ...rt.resultFiles]) : ref, activeProjectDirs(rt.configPath, rt), Date.now());
 	bestEffort(() => cleanupLegacySubagentsRoot(rt.configPath));
 }
 export function noteAutomaticCleanupRun(now = Date.now()): void { lastAutomaticCleanupAt = now; }

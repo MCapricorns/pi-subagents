@@ -35,7 +35,7 @@ type RunControlPhase = "queued" | "starting" | "running" | "interrupting" | "set
 export interface SteeringReceipt { requestId?: string; disposition: "queued" | "handled"; acknowledgedAt: number }
 export interface AttemptControl { stop(reason?: string): Promise<void>; steer?(message: string): Promise<SteeringReceipt> }
 
-/** Bounded background task scheduler: up to MAX_CONCURRENT_SUBAGENTS tasks run concurrently. */
+/** Bounded background task scheduler: up to `concurrency` tasks (default MAX_CONCURRENT_SUBAGENTS) run concurrently. */
 interface PendingTask { task: (signal: AbortSignal, releaseSlot: () => void) => Promise<void>; controller: AbortController; complete: () => void; onError?: (error: unknown) => void | Promise<void> }
 export class BackgroundTaskQueue {
 	private readonly concurrency: number;
@@ -146,8 +146,13 @@ function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessE
 	const childEnv: NodeJS.ProcessEnv = { ...env, [DEPTH_ENV_VAR]: String(currentSubagentDepth(env) + 1) };
 	delete childEnv[PROGRAM_RESUME_TOKEN_ENV];
 	if (process.platform === "win32") {
-		for (const k of Object.keys(childEnv)) if (k.toUpperCase() === PROGRAM_RESUME_TOKEN_ENV) delete childEnv[k];
-		childEnv.NODE_OPTIONS = [env.NODE_OPTIONS, `--require ${JSON.stringify(HIDDEN_CONSOLE_PATH.replaceAll("\\", "/"))}`].filter(Boolean).join(" ");
+		let prevNodeOpts: string | undefined;
+		for (const k of Object.keys(childEnv)) {
+			const upper = k.toUpperCase();
+			if (upper === PROGRAM_RESUME_TOKEN_ENV) delete childEnv[k];
+			else if (upper === "NODE_OPTIONS") { prevNodeOpts = childEnv[k]; if (k !== "NODE_OPTIONS") delete childEnv[k]; }
+		}
+		childEnv.NODE_OPTIONS = [prevNodeOpts, `--require ${JSON.stringify(HIDDEN_CONSOLE_PATH.replaceAll("\\", "/"))}`].filter(Boolean).join(" ");
 	}
 	return childEnv;
 }
@@ -359,7 +364,7 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 			result.exitCode = result.dispatchFailed || result.stopReason === "error" || result.stopReason === "aborted" || result.stopReason === "length" ? 1 : 0;
 			resolveClosed();
 		};
-		proc.once("error", (err) => { result.dispatchFailed = true; result.errorMessage ??= "Failed to start the sub-agent process: " + err.message; });
+		proc.once("error", (err) => { result.dispatchFailed = true; result.errorMessage ??= "Failed to start the sub-agent process: " + err.message; if (proc.pid === undefined) finishClose(null, null); });
 		proc.once("exit", (code, exitSignal) => { if (!closed && !timers.exitDrain) timers.exitDrain = unref(setTimeout(() => { if (!closed) { proc.stdout?.destroy(); proc.stderr?.destroy(); finishClose(code, exitSignal); } }, EXIT_CLOSE_GRACE_MS)); });
 		proc.once("close", finishClose);
 		proc.stdout?.on("data", (chunk: Buffer) => {
@@ -374,13 +379,13 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 		});
 		proc.stderr?.on("data", (chunk: Buffer) => appendStderr(stderrDecoder.write(chunk)));
 		proc.stdin?.on("error", (err) => failDispatch("Subagent stdin failed: " + err.message, true));
-		timers.startup = setTimeout(() => failDispatch("Subagent startup timeout before agent activity."), options.startupTimeoutMs ?? CLI_STARTUP_TIMEOUT_MS);
+		timers.startup = unref(setTimeout(() => failDispatch("Subagent startup timeout before agent activity."), options.startupTimeoutMs ?? CLI_STARTUP_TIMEOUT_MS));
 		if (options.idleTimeoutMs > 0) {
-			timers.idle = setInterval(() => {
+			timers.idle = unref(setInterval(() => {
 				if (settled || stopping || closed || timers.forceKill || Date.now() - lastActivityAt < options.idleTimeoutMs) return;
 				result.idleTimedOut = true; result.errorMessage = `Subagent idle timeout: no activity for ${Math.ceil(options.idleTimeoutMs / 1000)} seconds.`;
 				result.stopReason = "error"; terminate();
-			}, Math.max(1, Math.min(10_000, Math.floor(options.idleTimeoutMs / 3))));
+			}, Math.max(1, Math.min(10_000, Math.floor(options.idleTimeoutMs / 3)))));
 		}
 		signal?.addEventListener("abort", onAbort, { once: true });
 		try {

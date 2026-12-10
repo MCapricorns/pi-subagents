@@ -84,7 +84,7 @@ it("resets old settings and installs live orchestration without changing the sta
 	assert.deepEqual(await loadConfig(configPath), DEFAULT_CONFIG);
 	assert.ok(notices.some((message) => /replaced your older-format settings with defaults.*subagents-setup/u.test(message)));
 	assert.equal(await readFile(evidence, "utf8"), "preserved evidence");
-	assert.deepEqual(commands, ["subagents-setup", "subagents-cleanup", "subagents-stop", "swarm"]);
+	assert.deepEqual(commands, ["subagents-setup", "subagents-doctor", "subagents-cleanup", "subagents-stop", "swarm"]);
 	assert.deepEqual(shortcuts, ["alt+s"]);
 
 	// The swarm skill stays loadable, but Pi's generated `/skill:swarm` never competes

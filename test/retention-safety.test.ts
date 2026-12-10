@@ -83,6 +83,59 @@ describe("retention preserves uncertain recovery references", () => {
 		});
 	});
 
+	it("fails closed on a corrupt runId/createdAt record instead of dropping its protection", async () => {
+		await fixture(async (configPath, cwd) => {
+			const group = join(getProjectRoot(configPath, cwd), "worktrees", "pi-subagent-worktree-retained");
+			await mkdir(join(group, "worktree"), { recursive: true });
+			// A dead owner makes the group reclaimable at once, so its survival below proves the record still protects it.
+			await writeFile(join(group, "owner.json"), JSON.stringify({ pid: 2_147_483_647, createdAt: 1 }));
+			await writeFile(join(group, "changes.patch"), "retained edits\n");
+			const path = getRecoveryManifestPath(configPath);
+			const records: unknown[] = [
+				{ durableId: "fixture-71", runId: 0, createdAt: Date.now(), integrated: false, worktreePath: join(group, "worktree"), patchPath: join(group, "changes.patch") },
+				{ durableId: "fixture-71", runId: "71", createdAt: Date.now(), integrated: false, worktreePath: join(group, "worktree"), patchPath: join(group, "changes.patch") },
+				{ durableId: "fixture-71", runId: 71, createdAt: "yesterday", integrated: false, worktreePath: join(group, "worktree"), patchPath: join(group, "changes.patch") },
+			];
+			for (const record of records) {
+				const bytes = JSON.stringify({ version: 1, records: [record] });
+				await writeFile(path, bytes);
+				assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true, budgetBytes: 0 })).skipped, true);
+				await assert.rejects(runStorageCleanup(configPath), (error: Error) => {
+					assert.match(error.message, /runId and createdAt must be valid numbers/u);
+					assert.ok(error.message.includes(path), "names the manifest the user must repair");
+					return true;
+				});
+				await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
+				assert.equal(await readFile(path, "utf8"), bytes, "a corrupt record is never rewritten away");
+				assert.equal(existsSync(join(group, "changes.patch")), true, "the record's artifacts stay protected");
+			}
+		});
+	});
+
+	it("keeps artifacts of a failed expired-group deletion protected within the same cleanup round", async (t) => {
+		await fixture(async (configPath, cwd) => {
+			const group = join(getProjectRoot(configPath, cwd), "worktrees", "pi-subagent-worktree-expired");
+			await mkdir(join(group, "worktree"), { recursive: true });
+			await writeFile(join(group, "owner.json"), JSON.stringify({ pid: 2_147_483_647, createdAt: 1 }));
+			await writeFile(join(group, "changes.patch"), "expired edits\n");
+			await persistRecoveryRecords(configPath, [{
+				durableId: "fixture-71", runId: 71, createdAt: Date.now() - RECOVERY_RECORD_MAX_AGE_MS - 60_000, integrated: false,
+				worktreePath: join(group, "worktree"), patchPath: join(group, "changes.patch"),
+			}]);
+			const originalRm = fsPromises.rm;
+			t.mock.method(fsPromises, "rm", async (...args: any[]) => {
+				if (String(args[0]) === group) throw Object.assign(new Error("Directory is busy"), { code: "EBUSY" });
+				return (originalRm as any)(...args);
+			});
+			syncBuiltinESMExports();
+			try {
+				await runStorageCleanup(configPath);
+				assert.equal(existsSync(join(group, "changes.patch")), true, "a failed deletion keeps its artifacts protected in the same round");
+				assert.equal((await readRecoveryRecords(configPath)).length, 1, "the failed deletion stays in the manifest");
+			} finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+		});
+	});
+
 	it("does not drop a valid reference when filesystem validation is temporarily denied", async (t) => {
 		await fixture(async (configPath, cwd) => {
 			const group = join(getProjectRoot(configPath, cwd), "worktrees", "pi-subagent-worktree-retained");
@@ -141,6 +194,22 @@ describe("retention and live ownership", () => {
 			await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
 			assert.deepEqual(await readRecoveryRecords(configPath), []);
 			assert.equal(existsSync(group), false);
+		});
+	});
+
+	it("fails closed on non-object recovery records and aborts startup cleanup without deleting anything", async () => {
+		await fixture(async (configPath, cwd) => {
+			const group = join(getProjectRoot(configPath, cwd), "worktrees", "pi-subagent-worktree-protected");
+			const staleTmp = join(getProjectRoot(configPath, cwd), "tmp", "prompt-999999-abc-worker.md");
+			await mkdir(join(group, "worktree"), { recursive: true });
+			await mkdir(join(getProjectRoot(configPath, cwd), "tmp"), { recursive: true });
+			await writeFile(staleTmp, "stale");
+			const path = getRecoveryManifestPath(configPath);
+			await writeFile(path, JSON.stringify({ version: 1, records: [null] }), "utf8");
+			await assert.rejects(readRecoveryRecords(configPath), /record must be an object/u);
+			await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
+			assert.equal(existsSync(group), true, "protected worktree stays untouched");
+			assert.equal(existsSync(staleTmp), true, "startup cleanup aborts before deleting temp files when manifest is unreadable");
 		});
 	});
 });

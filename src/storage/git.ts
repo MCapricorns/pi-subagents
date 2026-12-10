@@ -3,12 +3,12 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, symlinkSync } from "node:fs";
 import { copyFile, mkdir, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
-	acquireDirectoryOccupancyLock, comparablePath, createOwnedTempDir, errorMessage, isPathInside,
-	overlapsAnyPath, replaceManifestFile, withKeyedQueue, WORKTREE_DIR_PREFIX, type DirectoryOccupancyLock,
+	acquireDirectoryOccupancyLock, comparablePath, createOwnedTempDir, errorMessage, ignore, isPathInside,
+	replaceManifestFile, withKeyedQueue, WORKTREE_DIR_PREFIX, type DirectoryOccupancyLock,
 } from "./fs.ts";
 
-export { isPathInside, overlapsAnyPath };
 export type IsolationMode = "shared" | "worktree";
 export type WorktreeFinalizationStatus = "integrated" | "no_changes" | "retained";
 export interface CommandRunOptions { cwd: string; timeoutMs?: number; maxOutputBytes?: number; env?: Record<string, string | undefined>; signal?: AbortSignal }
@@ -26,7 +26,7 @@ export class WorktreeUnavailableError extends Error {
 	constructor(reason: "not a Git repository" | "no committed HEAD") { super(`Worktree isolation unavailable: ${reason}.`); this.name = "WorktreeUnavailableError"; this.reason = reason; }
 }
 
-export const GIT_COMMAND_TIMEOUT_MS = 120_000, GIT_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
+const GIT_COMMAND_TIMEOUT_MS = 120_000, GIT_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
 export const PLATFORM_GIT_CONFIG: readonly string[] = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
 export const SANITIZED_GIT_ENV: Readonly<Record<string, string | undefined>> = {
 	GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined, GIT_COMMON_DIR: undefined,
@@ -34,7 +34,6 @@ export const SANITIZED_GIT_ENV: Readonly<Record<string, string | undefined>> = {
 	GIT_DIFF_OPTS: undefined, GIT_EXTERNAL_DIFF: undefined, GIT_TERMINAL_PROMPT: "0",
 };
 const activeWorktreeLocks = new Map<string, DirectoryOccupancyLock>();
-const ignore = () => undefined;
 
 export function terminateProcessTree(proc: ChildProcess, force: boolean, processGroup = false): void {
 	if (proc.exitCode != null || proc.signalCode != null) return;
@@ -79,14 +78,15 @@ export const runCommand: CommandRunner = (command, args, options) => new Promise
 	const onAbort = () => fail(new Error("Command aborted"));
 	options.signal?.addEventListener("abort", onAbort, { once: true });
 	if (options.timeoutMs && options.timeoutMs > 0) { timeout = setTimeout(() => fail(new Error(`Command timed out after ${options.timeoutMs}ms: ${command}`)), options.timeoutMs); timeout.unref(); }
-	child.stdout?.on("data", (c: Buffer | string) => push(stdout, c));
-	child.stderr?.on("data", (c: Buffer | string) => push(stderr, c));
-	child.once("error", fail);
-	child.once("close", (code) => {
+	const finish = (code: number | null) => {
 		if (done) return;
 		done = true; options.signal?.removeEventListener("abort", onAbort); clearTimeout(timeout); clearTimeout(forceKill);
 		if (failure) reject(failure); else resolveRes({ code: code ?? 1, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
-	});
+	};
+	child.stdout?.on("data", (c: Buffer | string) => push(stdout, c));
+	child.stderr?.on("data", (c: Buffer | string) => push(stderr, c));
+	child.once("error", (err) => { fail(err); if (child.pid === undefined) finish(null); });
+	child.once("close", finish);
 	child.stdin?.once("error", ignore); child.stdin?.end();
 });
 
@@ -94,13 +94,22 @@ export function releaseWorktreeLock(tempDir: string): void {
 	const k = comparablePath(tempDir), l = activeWorktreeLocks.get(k);
 	if (l) { activeWorktreeLocks.delete(k); l.release(); }
 }
-export function worktreeGroupId(wt: Pick<WorktreeIsolation, "tempDir">): string {
-	const base = wt.tempDir.split(/[\\/]/).filter(Boolean).pop() ?? wt.tempDir;
-	return base.startsWith(WORKTREE_DIR_PREFIX) ? base.slice(WORKTREE_DIR_PREFIX.length) : base;
-}
 const withRepoLock = <T>(root: string, op: () => Promise<T>): Promise<T> => withKeyedQueue(`repo:${comparablePath(root)}`, op);
+// Linked worktrees share the main repo's .git/config, so a child agent can plant core.fsmonitor / core.hooksPath /
+// diff.external / merge.default there to make OUR later git calls run its commands in the parent process. Neutralize all
+// four on every invocation (and skip optional locks), shared with researcher's read-only git_read in core/git-read.ts:
+// - Hooks resolve to `<core.hooksPath>/<name>`. An empty value is not "off": Git then probes `<filesystem root>/<name>`
+//   (its own install root on Windows), which a same-user process can plant in root containers or user-local Git installs.
+//   Pointing the lookup through this module — a regular file — leaves no hook path that can ever exist.
+// - An empty diff.external is not "off" either (Git 2.56 still tries to spawn the empty driver and fails), so every diff
+//   here must keep passing --no-ext-diff, which is the real guard.
+// - `merge.default=text` neutralizes planted default merge drivers during `git apply --3way`.
+// - Deliberately not covered: filter.<name>.* clean/smudge drivers (e.g. Git LFS) and explicit `.gitattributes` merge
+//   drivers stay honored, because disabling them would corrupt checkouts that rely on them.
+const NO_HOOKS_PATH = fileURLToPath(import.meta.url);
+export const GIT_HARDENED_CONFIG = ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${NO_HOOKS_PATH}`, "-c", "diff.external=", "-c", "merge.default=text"] as const;
 const invokeGit = (runner: CommandRunner, cwd: string, args: readonly string[], env?: Record<string, string>) =>
-	runner("git", PLATFORM_GIT_CONFIG.length ? [...PLATFORM_GIT_CONFIG, ...args] : args, {
+	runner("git", [...PLATFORM_GIT_CONFIG, ...GIT_HARDENED_CONFIG, "--no-optional-locks", ...args], {
 		cwd, env: { ...SANITIZED_GIT_ENV, ...env }, timeoutMs: GIT_COMMAND_TIMEOUT_MS, maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
 	});
 async function runGit(runner: CommandRunner, cwd: string, args: readonly string[], action: string, env?: Record<string, string>): Promise<CommandResult> {
@@ -205,8 +214,13 @@ export async function createWorktreeIsolation(cwd: string, options: { runner?: C
 				const err = await withRepoLock(t.originalRoot, async () => {
 					if (hadChanges) {
 						const idx = resolve(t.originalRoot, (await runGit(runner, t.originalRoot, ["rev-parse", "--git-path", "index"], `Resolving index path for ${t.originalRoot}`)).stdout.toString("utf8").trim());
-						if (!existsSync(idx)) await runGit(runner, t.originalRoot, ["-c", "apply.ignoreWhitespace=no", "apply", "--binary", "--whitespace=nowarn", patchPath], `Applying isolated patch to ${t.originalRoot}`);
-						else await withStagedIndex(runner, t.originalRoot, join(tempDir, "apply-index"), () => copyFile(idx, join(tempDir, "apply-index")), `Staging checkout state for isolated merge in ${t.originalRoot}`, (env) => runGit(runner, t.originalRoot, ["-c", "apply.ignoreWhitespace=no", "apply", "--binary", "--3way", "--whitespace=nowarn", patchPath], `Three-way applying isolated patch to ${t.originalRoot}`, env));
+						const directArgs = ["-c", "apply.ignoreWhitespace=no", "apply", "--binary", "--whitespace=nowarn", patchPath];
+						const check = existsSync(idx) ? await invokeGit(runner, t.originalRoot, ["-c", "apply.ignoreWhitespace=no", "apply", "--check", "--binary", "--whitespace=nowarn", patchPath]) : undefined;
+						if (!existsSync(idx) || check?.code === 0) await runGit(runner, t.originalRoot, directArgs, `Applying isolated patch to ${t.originalRoot}`);
+						else await withStagedIndex(runner, t.originalRoot, join(tempDir, "apply-index"), () => copyFile(idx, join(tempDir, "apply-index")), `Staging checkout state for isolated merge in ${t.originalRoot}`, async (env) => {
+							try { await runGit(runner, t.originalRoot, ["-c", "apply.ignoreWhitespace=no", "apply", "--binary", "--3way", "--whitespace=nowarn", patchPath], `Three-way applying isolated patch to ${t.originalRoot}`, env); }
+							catch (e) { throw new Error(`${errorMessage(e)} (conflict markers or partial hunks may remain in the working tree; inspect \`git status\` before applying the retained patch)`); }
+						});
 						integrated = true;
 					}
 					return removeGroupUnlocked({ originalRoot: t.originalRoot, worktreePath, tempDir }, runner);

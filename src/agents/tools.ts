@@ -50,7 +50,7 @@ const SubagentParams = Type.Object({
 	cwd: optStr("Working directory (or batch base directory), relative to session cwd."),
 	isolation: optEnum(["shared", "worktree"] as const, "Usually omit. Workers default to a temporary Git worktree (applied back to your checkout on finish; falls back to checkout if no commit yet); researchers always read the checkout. worktree = require isolation (worker only); shared = edit checkout directly. Not a sandbox. Default for tasks in a batch."),
 	wait: optBool("Wait in-turn for a result (default: false in interactive sessions, true in print/JSON). Omit for concurrent runs; use true only for one blocking run when no other work remains. In interactive mode, wait: true returns on the first finished run and leaves remaining runs in the background; cancelling the parent stops unfinished runs."),
-	swarm: optBool("false keeps plain subagent runs even when the call would leave 3+ runs live; the default (and true) escalates such a fan-out to Swarm automatically."),
+	swarm: optBool("false keeps plain subagent runs even when the call would leave 3+ runs live; the default (and true) escalates such a fan-out to Swarm automatically in interactive sessions."),
 });
 
 interface PreparedDispatchTask { index: number; agent: string; task: string; cwd: string; isolation?: IsolationMode }
@@ -102,7 +102,7 @@ export function registerSubagentTool(
 	const { startBackground, makeDetails } = core, escalation = options.escalate;
 	pi.registerTool({
 		name: "subagent", label: "Subagent", exposure: "model-only", executionMode: "parallel",
-		description: `Start background \`researcher\` or \`worker\` runs on their own models. Pass \`{ agent, task }\` for one run (default) or \`{ tasks }\` for up to ${MAX_CONCURRENT_SUBAGENTS} independent runs. In interactive sessions this returns a receipt immediately and delivers each result as it finishes. A call that would leave 3+ runs live escalates to Swarm automatically; pass \`swarm: false\` to keep plain runs.`,
+		description: `Start background \`researcher\` or \`worker\` runs on their own models. Pass \`{ agent, task }\` for one run (default) or \`{ tasks }\` for up to ${MAX_CONCURRENT_SUBAGENTS} independent runs. In interactive sessions this returns a receipt immediately and delivers each result as it finishes. A call that would leave 3+ runs live escalates to Swarm automatically in interactive sessions; pass \`swarm: false\` to keep plain runs.`,
 		promptSnippet: "Delegate research (researcher) or bounded edits/checks (worker, auto worktree) to background subagents",
 		promptGuidelines: [
 			"Prefer subagent over main-agent tools for multi-file exploration, bounded implementation, tests/docs, or check fixes; default to a single { agent, task } run.",
@@ -138,7 +138,9 @@ export function registerSubagentTool(
 				}
 				const baselineCache = launch.tasks.length > 1 ? new Map<string, string>() : undefined;
 				const results = await Promise.all(launch.tasks.map((i) => startBackground(i.agent, i.task, i.cwd, defaultIsolationMode(i.agent, i.isolation), { deliveryRoute: wait ? "await" : "background", automaticIsolation: i.isolation === undefined, baselineCache })));
-				releasePendingDispatch(runtime, toolCallId);
+				// Release this call's reservation before a wait-mode await: the runs are live threads now, and keeping the
+				// reservation would double-count them toward Swarm escalation for the whole wait. The finally covers the rest.
+				if (wait) releasePendingDispatch(runtime, toolCallId);
 				const ids = results.flatMap((r) => (r.exitCode === -1 && r.runId !== undefined ? [r.runId] : []));
 				const failures = results.flatMap((r, i) => (r.exitCode === -1 ? [] : [`- tasks[${launch.tasks[i]!.index}] (${r.agent}) failed to start: ${(getResultOutput(r).trim() || "Unknown startup failure.").replace(/\n/g, "\n  ")}`]));
 				if (!ids.length) throw new Error(mode === "single" ? getResultOutput(results[0]!) : `No subagents started.\n${failures.join("\n")}`);
@@ -181,6 +183,66 @@ function buildSummaryFollowUp(t: SubagentThread, message: string): string {
 	const bounded = prior.length > 4_000 ? prior.slice(0, 4_000) + "\n…(truncated; read the files for detail)" : prior;
 	return [`Current objective for this follow-up to run #${t.id}:\n${message}`, "Use the earlier findings as evidence. Verify relevant files in the current workspace before editing.", `Earlier objective:\n${formatTaskSummary(t.task, 1_200, false)}`, `Earlier result:\n${bounded}${rf && existsSync(rf) ? `\nFull result: ${rf}` : ""}`, ...(files.length ? [`Files referenced in earlier tool calls:\n${files.map((p) => `- ${p}`).join("\n")}`] : [])].join("\n\n");
 }
+interface SubagentMessageResult {
+	ok: boolean; text: string;
+	details: Record<string, unknown>;
+}
+/** Shared steer/follow-up handler used by `subagent_message`, direct `@#id` mentions, and the Alt+S panel. */
+export async function sendSubagentMessage(
+	runtime: SubagentRuntime, dispatchCore: DispatchCore | undefined, ctx: ExtensionContext,
+	params: { id: number; message: string; context?: "auto" | "session" | "summary"; wait?: boolean },
+	opts: { signal?: AbortSignal; onProgress?: (text: string) => void } = {},
+): Promise<SubagentMessageResult> {
+	const thread = runtime.threads.get(params.id), fail = (text: string): SubagentMessageResult => ({ ok: false, text, details: {} });
+	if (opts.signal?.aborted) return fail("Subagent message cancelled before delivery.");
+	if (!thread || thread.retired) return fail(`No available run matches #${params.id} in this session.`);
+	if (thread.state === "running" && !thread.lifecycleOperation) {
+		try {
+			const receipt = await thread.control.steer(params.message), queued = receipt.disposition === "queued";
+			thread.lastSteering = { ...receipt, message: formatTaskSummary(params.message, 160, false) };
+			monitor.setActivity(thread.id, queued ? "message queued" : "message handled");
+			return {
+				ok: true,
+				text: `Received by #${thread.id} · ${queued ? "queued for the next steering boundary. Model execution is not yet confirmed." : "handled by an input hook. Delivery to the model is not confirmed."}\nLeave the run's owned work to the child; end your turn if no disjoint work remains.`,
+				details: { id: thread.id, steering: thread.lastSteering },
+			};
+		} catch (error) { return fail(`Steering to #${thread.id} was not confirmed: ${errorMessage(error)}`); }
+	}
+	if (thread.state !== "completed" || thread.lifecycleOperation) {
+		const terminal = !thread.lifecycleOperation && (thread.state === "failed" || thread.state === "stopped");
+		return fail(`Run #${thread.id} is ${statusDisplayState(thread)}; ${terminal ? "this run cannot be continued with subagent_message. Inspect retained results with subagent_status, then dispatch a corrected brief with subagent or finish the unfinished work in main." : "messages require a running or successfully completed run. Results arrive automatically."}`);
+	}
+	if (!dispatchCore) return fail("Follow-up dispatch is unavailable in this process.");
+	const task = `Follow-up to run #${thread.id}:\n${params.message}`, dup = duplicatePhaseConflict(runtime.threads.values(), task, thread.cwd);
+	if (dup) return fail(dup);
+	const context = params.context ?? "auto", srcFile = context !== "summary" && thread.sessionDir && thread.sessionId ? findSessionFile(thread.sessionDir, thread.sessionId) : undefined;
+	if (context === "session" && !srcFile) return fail(`Run #${thread.id} has no available session to continue; use context: "auto" or "summary" for a bounded summary without the earlier history.`);
+	let fallbackReason = context === "auto" && !srcFile ? "Retained session is unavailable." : undefined, copyDir: string | undefined;
+	try {
+		const config = await loadConfig(runtime.configPath);
+		if (srcFile) {
+			const forked = await forkRetainedSession(runtime.configPath, thread.cwd, thread.sessionDir!, thread.sessionId!);
+			if (forked) copyDir = forked.sessionDir;
+			else if (context === "session") throw new Error("Retained session became unavailable before it could be copied.");
+			else fallbackReason = "Retained session became unavailable before it could be copied.";
+		}
+		dispatchCore.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
+		if (opts.signal?.aborted) throw new Error("Follow-up cancelled before dispatch.");
+		if (runtime.threads.get(thread.id) !== thread || thread.retired || thread.lifecycleOperation || thread.state !== "completed") throw new Error("The source run changed while the follow-up was prepared.");
+		const selectedContext = copyDir ? "session" : "summary", wait = params.wait ?? (ctx.hasUI === false);
+		const result = await dispatchCore.startBackground(thread.agentName, task, thread.cwd, thread.isolation, { deliveryRoute: wait ? "await" : "background", automaticIsolation: thread.automaticIsolation, ...(copyDir ? { resumeSession: { sessionId: thread.sessionId!, sessionDir: copyDir } } : { stdinText: buildSummaryFollowUp(thread, params.message) }) });
+		if (result.runId === undefined) throw new Error(result.errorMessage || "Follow-up dispatch failed.");
+		copyDir = undefined;
+		const receipt = `Follow-up #${result.runId} from #${thread.id} with ${selectedContext === "session" ? "its retained session" : "a summary only"}${fallbackReason ? ` (${fallbackReason})` : ""}`;
+		const details = { id: result.runId, sourceId: thread.id, context: selectedContext, ...(fallbackReason ? { fallbackReason } : {}) };
+		if (!wait) return { ok: true, text: `${receipt} ${runtime.threads.get(result.runId)?.waitingFor ? `queued after ${runtime.threads.get(result.runId)!.waitingFor}` : "started"}.\n${formatDispatchSlots(dispatchCapacity(runtime.threads.values()).available)} ${BACKGROUND_RECEIPT_TAIL}`, details };
+		const awaited = await awaitRunResultsAndFinalize(runtime, [result.runId], opts.signal, thread.cwd, ctx, { mode: ctx.hasUI === false ? "all" : "first", onProgress: opts.onProgress });
+		const settled = runtime.settledRuns.get(result.runId);
+		const isError = Boolean(opts.signal?.aborted) || (!awaited.backgroundIds.includes(result.runId) && (!settled || isFailedResult(settled)));
+		return { ok: !isError, text: `${receipt}\n\n${awaited.text}`, details };
+	} catch (error) { if (copyDir) await rm(copyDir, { recursive: true, force: true }).catch(() => undefined); return fail(`Could not continue #${thread.id}: ${errorMessage(error)}`); }
+}
+
 export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, dispatchCore?: DispatchCore): void {
 	const meta = { exposure: "model-only" as const, executionMode: "parallel" as const };
 	pi.registerTool({
@@ -230,49 +292,11 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			wait: optBool("Wait in-turn for a completed-run follow-up (default: false in interactive sessions, true in print/JSON). Ignored when steering a running child; cancelling the parent stops an unfinished follow-up."),
 		}),
 		async execute(_id, params, signal, onUpdate, ctx) {
-			const thread = runtime.threads.get(params.id), fail = (text: string) => toolReply(text, {}, true);
-			if (signal?.aborted) return fail("Subagent message cancelled before delivery.");
-			if (!thread || thread.retired) return fail(`No available run matches #${params.id} in this session.`);
-			if (thread.state === "running" && !thread.lifecycleOperation) {
-				try {
-					const receipt = await thread.control.steer(params.message), queued = receipt.disposition === "queued";
-					thread.lastSteering = { ...receipt, message: formatTaskSummary(params.message, 160, false) };
-					monitor.setActivity(thread.id, queued ? "message queued" : "message handled");
-					return toolReply(`Received by #${thread.id} · ${queued ? "queued for the next steering boundary. Model execution is not yet confirmed." : "handled by an input hook. Delivery to the model is not confirmed."}\nLeave the run's owned work to the child; end your turn if no disjoint work remains.`, { id: thread.id, steering: thread.lastSteering });
-				} catch (error) { return fail(`Steering to #${thread.id} was not confirmed: ${errorMessage(error)}`); }
-			}
-			if (thread.state !== "completed" || thread.lifecycleOperation) {
-				const terminal = !thread.lifecycleOperation && (thread.state === "failed" || thread.state === "stopped");
-				return fail(`Run #${thread.id} is ${statusDisplayState(thread)}; ${terminal ? "this run cannot be continued with subagent_message. Inspect retained results with subagent_status, then dispatch a corrected brief with subagent or finish the unfinished work in main." : "messages require a running or successfully completed run. Results arrive automatically."}`);
-			}
-			if (!dispatchCore) return fail("Follow-up dispatch is unavailable in this process.");
-			const task = `Follow-up to run #${thread.id}:\n${params.message}`, dup = duplicatePhaseConflict(runtime.threads.values(), task, thread.cwd);
-			if (dup) return fail(dup);
-			const context = params.context ?? "auto", srcFile = context !== "summary" && thread.sessionDir && thread.sessionId ? findSessionFile(thread.sessionDir, thread.sessionId) : undefined;
-			if (context === "session" && !srcFile) return fail(`Run #${thread.id} has no available session to continue; use context: "auto" or "summary" for a bounded summary without the earlier history.`);
-			let fallbackReason = context === "auto" && !srcFile ? "Retained session is unavailable." : undefined, copyDir: string | undefined;
-			try {
-				const config = await loadConfig(runtime.configPath);
-				if (srcFile) {
-					const forked = await forkRetainedSession(runtime.configPath, thread.cwd, thread.sessionDir!, thread.sessionId!);
-					if (forked) copyDir = forked.sessionDir;
-					else if (context === "session") throw new Error("Retained session became unavailable before it could be copied.");
-					else fallbackReason = "Retained session became unavailable before it could be copied.";
-				}
-				dispatchCore.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
-				if (signal?.aborted) throw new Error("Follow-up cancelled before dispatch.");
-				if (runtime.threads.get(thread.id) !== thread || thread.retired || thread.lifecycleOperation || thread.state !== "completed") throw new Error("The source run changed while the follow-up was prepared.");
-				const selectedContext = copyDir ? "session" : "summary", wait = params.wait ?? (ctx.hasUI === false);
-				const result = await dispatchCore.startBackground(thread.agentName, task, thread.cwd, thread.isolation, { deliveryRoute: wait ? "await" : "background", ...(copyDir ? { resumeSession: { sessionId: thread.sessionId!, sessionDir: copyDir } } : { stdinText: buildSummaryFollowUp(thread, params.message) }) });
-				if (result.runId === undefined) throw new Error(result.errorMessage || "Follow-up dispatch failed.");
-				copyDir = undefined;
-				const receipt = `Follow-up #${result.runId} from #${thread.id} with ${selectedContext === "session" ? "its retained session" : "a summary only"}${fallbackReason ? ` (${fallbackReason})` : ""}`;
-				const details = { id: result.runId, sourceId: thread.id, context: selectedContext, ...(fallbackReason ? { fallbackReason } : {}) };
-				if (!wait) return toolReply(`${receipt} ${runtime.threads.get(result.runId)?.waitingFor ? `queued after ${runtime.threads.get(result.runId)!.waitingFor}` : "started"}.\n${formatDispatchSlots(dispatchCapacity(runtime.threads.values()).available)} ${BACKGROUND_RECEIPT_TAIL}`, details);
-				const awaited = await awaitRunResultsAndFinalize(runtime, [result.runId], signal, thread.cwd, ctx, { mode: ctx.hasUI === false ? "all" : "first", onProgress: onUpdate ? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined });
-				const settled = runtime.settledRuns.get(result.runId);
-				return toolReply(`${receipt}\n\n${awaited.text}`, details, Boolean(signal?.aborted) || (!awaited.backgroundIds.includes(result.runId) && (!settled || isFailedResult(settled))));
-			} catch (error) { if (copyDir) await rm(copyDir, { recursive: true, force: true }).catch(() => undefined); return fail(`Could not continue #${thread.id}: ${errorMessage(error)}`); }
+			const res = await sendSubagentMessage(runtime, dispatchCore, ctx, params, {
+				signal,
+				onProgress: onUpdate ? (text) => onUpdate({ content: [{ type: "text", text }], details: {} }) : undefined,
+			});
+			return toolReply(res.text, res.details, !res.ok);
 		},
 		renderCall: (args, theme, { expanded }) => { const h = renderTitle(theme, "subagent_message ", `#${args.id ?? "?"}`), m = typeof args.message === "string" ? args.message : ""; return expanded ? new Text(m ? h + "\n" + formatExpandedBrief(m) : h, 0, 0) : new TruncatedText(h + " " + theme.fg("dim", formatTaskSummary(m, 80, false))); },
 		renderResult: renderToolResult("subagent_message "),

@@ -126,16 +126,16 @@ export function formatPhaseLeaseReceipt(runIds: readonly number[], threads: Read
 	return accepted.length ? [`Accepted ${accepted.length} subagent ${accepted.length === 1 ? "run" : "runs"}`, ...accepted.map(leaseLine), formatDispatchSlots(dispatchCapacity(threads.values()).available), BACKGROUND_RECEIPT_TAIL].join("\n") : "";
 }
 
-function delegationBody(agents: AgentConfig[], o: { codemodeMode?: CodemodeMode; codemodeActive?: boolean; scriptToolName?: string; swarmAvailable?: boolean } = {}): string {
+function delegationBody(agents: AgentConfig[], o: { codemodeMode?: CodemodeMode; scriptToolName?: string; swarmAvailable?: boolean } = {}): string {
 	const hasR = agents.some((a) => a.name === "researcher"), hasW = agents.some((a) => a.name === "worker"), scriptTool = o.scriptToolName ?? "codemode";
-	const mode: CodemodeMode = o.codemodeMode ?? (o.codemodeActive ? "on" : "off"), direct = o.swarmAvailable ? "`subagent*` and `swarm*`" : "`subagent*`";
+	const mode: CodemodeMode = o.codemodeMode ?? "off", direct = o.swarmAvailable ? "`subagent*` and `swarm*`" : "`subagent*`";
 	const cmBullet = mode === "only" ? `Workspace tools run inside \`${scriptTool}\`; call ${direct} tools directly at top level, never inside \`${scriptTool}\`.`
 		: mode === "on" ? `Use \`${scriptTool}\` only for small main-side lookups or batches; call ${direct} tools directly, never inside \`${scriptTool}\`.` : undefined;
 	const when = [
 		hasR && hasW ? "Stay on planning, judgment, and review in main; dispatch `researcher` before planning on unfamiliar code, and `worker` once paths and acceptance criteria are clear." : "Stay on planning, judgment, and review in main; delegate substantive legwork.",
 		...agents.flatMap((a) => (TYPICAL_WORK[a.name] ? [`Typical ${a.name} work: ${TYPICAL_WORK[a.name]}`] : [])),
 		`Also stay in main for user-facing design choices, explicit "do it yourself" requests, or steps cheaper to do than brief. ${hasW ? "Keep related edits with their tests in one worker; questions" : "Questions"} and review-only requests authorize research, not edits.`,
-		...(o.swarmAvailable ? ['A `subagent` call that would leave 3+ runs live escalates to Swarm automatically: the tasks become named members and a verifier joins. Pass `swarm: false` only when plain runs are clearly better, or call `swarm({ action: "start" })` to set up the board first.'] : []),
+		...(o.swarmAvailable ? ['A `subagent` call that would leave 3+ runs live escalates to Swarm automatically in interactive sessions: the tasks become named members and a verifier joins. Pass `swarm: false` only when plain runs are clearly better, or call `swarm({ action: "start" })` to set up the board first.'] : []),
 		...(cmBullet ? [cmBullet] : []),
 	];
 	const execution = [
@@ -155,7 +155,7 @@ function delegationBody(agents: AgentConfig[], o: { codemodeMode?: CodemodeMode;
 
 export function installDelegationSections(
 	sections: Record<string, string>, agents: AgentConfig[], activeLeaseSources: Iterable<PhaseLeaseSource>,
-	orchestration = "", options: { codemodeMode?: CodemodeMode; codemodeActive?: boolean; scriptToolName?: string; swarmAvailable?: boolean } = {},
+	orchestration = "", options: { codemodeMode?: CodemodeMode; scriptToolName?: string; swarmAvailable?: boolean } = {},
 ): void {
 	const all = [...activeLeaseSources], { activeIds, available } = dispatchCapacity(all);
 	const active = all.filter(isActiveThread).sort((a, b) => (activeIds.has(a.id) ? 0 : 1) - (activeIds.has(b.id) ? 0 : 1));
