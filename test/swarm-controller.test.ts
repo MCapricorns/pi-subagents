@@ -19,6 +19,7 @@ import {
 } from "../src/storage/fs.ts";
 import { PROJECT_ROOT_MAX_AGE_MS, pruneStaleProjectRoots, runStorageCleanup } from "../src/storage/cleanup.ts";
 import { DELEGATION_LEASE_SECTION, DELEGATION_SECTION, ORCHESTRATION_SECTION } from "../src/agents/roles.ts";
+import { RunControl } from "../src/agents/runner.ts";
 import { createRuntime, type SubagentThread } from "../src/agents/runtime.ts";
 import type { StartBackgroundOptions } from "../src/agents/dispatcher.ts";
 import { formatSubagentWidgetLines } from "../src/ui/widget.ts";
@@ -269,7 +270,9 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 			assert.ok(body.length < 2_200, "swarm prompt section was " + body.length + " chars");
 			assert.doesNotMatch(body, /Non-Swarm tools .* are blocked/u);
 			assert.match(body, /All main tools stay usable/u);
+			assert.match(body, /Members cannot see your text replies.*swarm_post.*steered live/u);
 		}
+		assert.ok(Array.isArray(postTool.promptGuidelines) && postTool.promptGuidelines.some((g: string) => /cannot see your text replies.*swarm_post/u.test(g)));
 		assert.doesNotMatch(bodyOff, /never inside/u);
 		assert.match(bodyOn, /never inside `codemode`/u);
 		assert.match(bodyOnly, /Workspace tools run inside `codemode`.*never inside `codemode`/u);
@@ -1418,5 +1421,86 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		await h.controller.reconcileBoard();
 		await settle();
 		assert.equal(h.launched.length, launchesBeforeRetire, "retiring active worktree worker suppresses unreconciled outbound posts");
+	});
+
+	it("steers a working Swarm member live via its RunControl, suppresses redundant re-wake, and falls back to queued on steer failure", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Live steering" });
+		await h.controller.addMember({ name: "worker-1", brief: "Implement feature", isolation: "shared" }, h.ctx);
+		const w1Run = h.launched[0]!;
+		const steeredPayloads: string[] = [];
+		let shouldFailSteer = false;
+		const control = new RunControl("Implement feature");
+		const token = control.beginAttempt();
+		control.attach(token, {
+			stop: async () => {},
+			steer: async (msg) => {
+				if (shouldFailSteer) throw new Error("RPC channel closed");
+				steeredPayloads.push(msg);
+				return { disposition: "queued", acknowledgedAt: Date.now() };
+			},
+		});
+		control.updateAttemptPhase(token, "running");
+		h.runtime.threads.set(w1Run.runId, {
+			id: w1Run.runId, durableId: "w1", agentName: "worker", task: "Implement feature",
+			cwd: h.ctx.cwd, executionCwd: h.ctx.cwd, isolation: "shared", state: "running",
+			control, generationCompletion: Promise.resolve(), lifecycleVersion: 0, elapsedMs: 0,
+			finalizeIsolation: async () => undefined,
+		} as SubagentThread);
+
+		// 1. Live steer succeeds -> steeredMembers contains worker-1, queuedMembers is empty, and swarm_post surfaces it.
+		const postTool = h.registeredTools.get("swarm_post")!;
+		const toolRes = await postTool.execute("sp-1", { text: "@worker-1 also handle empty arrays" }, undefined, undefined, h.ctx);
+		assert.notEqual(toolRes.isError, true);
+		assert.match(toolRes.content[0].text, /steered @worker-1/u);
+		assert.deepEqual(toolRes.details.steeredMembers, ["worker-1"]);
+		assert.deepEqual(toolRes.details.queuedMembers, []);
+		assert.equal(steeredPayloads.length, 1);
+		assert.match(steeredPayloads[0]!, /also handle empty arrays/u);
+
+		// Settling after live steer must NOT trigger a redundant re-wake because the post was marked delivered.
+		const launchesBeforeSettle = h.launched.length;
+		await appendBoardPost(h.controller.getSwarmDir()!, { from: "worker-1", text: "@verifier [done] handled empty arrays" });
+		w1Run.options.onSettled?.(settledOk(w1Run));
+		await settle();
+		assert.equal(h.launched.filter((l) => l.options.label === "@worker-1").length, 1, "no redundant re-wake for already-steered post");
+
+		// 2. When steer fails, controller falls back to queuedMembers and wakes on next settlement.
+		await h.controller.postAsCoordinator("@worker-1 start phase 2", "main", h.ctx);
+		const w1Turn2 = h.launched.filter((l) => l.options.label === "@worker-1").at(-1)!;
+		shouldFailSteer = true;
+		h.runtime.threads.set(w1Turn2.runId, {
+			id: w1Turn2.runId, durableId: "w1-2", agentName: "worker", task: "Phase 2",
+			cwd: h.ctx.cwd, executionCwd: h.ctx.cwd, isolation: "shared", state: "running",
+			control, generationCompletion: Promise.resolve(), lifecycleVersion: 0, elapsedMs: 0,
+			finalizeIsolation: async () => undefined,
+		} as SubagentThread);
+		const fallbackRes = await h.controller.postAsCoordinator("@worker-1 fallback instruction", "main", h.ctx);
+		assert.deepEqual(fallbackRes.steeredMembers, []);
+		assert.deepEqual(fallbackRes.queuedMembers, ["worker-1"]);
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "worker-1")?.unread, 1);
+
+		// Settling phase 2 wakes phase 3 with the queued fallback instruction.
+		assert.ok(launchesBeforeSettle >= 1);
+		w1Turn2.options.onSettled?.(settledOk(w1Turn2));
+		await settle();
+		const w1Turn3 = h.launched.filter((l) => l.options.label === "@worker-1").at(-1)!;
+		assert.notEqual(w1Turn3.runId, w1Turn2.runId);
+		assert.match(w1Turn3.options.stdinText ?? "", /fallback instruction/u);
+
+		// 3. If a steered turn fails before completing, steered seqs are restored to pendingInbox so they are never lost.
+		shouldFailSteer = false;
+		h.runtime.threads.set(w1Turn3.runId, {
+			id: w1Turn3.runId, durableId: "w1-3", agentName: "worker", task: "Phase 3",
+			cwd: h.ctx.cwd, executionCwd: h.ctx.cwd, isolation: "shared", state: "running",
+			control, generationCompletion: Promise.resolve(), lifecycleVersion: 0, elapsedMs: 0,
+			finalizeIsolation: async () => undefined,
+		} as SubagentThread);
+		const failTurnSteer = await h.controller.postAsCoordinator("@worker-1 preserve on crash", "main", h.ctx);
+		assert.deepEqual(failTurnSteer.steeredMembers, ["worker-1"]);
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "worker-1")?.unread, 0);
+		w1Turn3.options.onSettled?.(settledFail(w1Turn3, "process crashed"));
+		await settle();
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "worker-1")?.unread, 1, "failed steered turn restores steered post to pendingInbox");
 	});
 });

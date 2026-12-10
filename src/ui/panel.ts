@@ -5,7 +5,7 @@ import { Input, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi
 import { isLiveThread, statusDisplayState } from "../agents/roles.ts";
 import type { SubagentThread } from "../agents/runtime.ts";
 import { cleanDisplayText, createTickTimer, formatDuration, formatElapsed, formatTaskSummary, formatUsage, formatWorktreeStatus, getResultError, getResultOutput, isRunActiveStatus, monitor, oneLine, plural, resolveRunLabels, retainedBadge, RUN_STATE_ORDER, runIconStatus, runPriority, splitRow, statusIcon, statusLabel, summarizeRoleSpend, type MonitorStore, type RunIconStatus, type RunView, type SingleResult, type UsageStats } from "../core/monitor.ts";
-import { errorMessage } from "../storage/fs.ts";
+import { errorMessage, truncateUtf8Bytes } from "../storage/fs.ts";
 import type { IsolationMode } from "../storage/git.ts";
 import { countSwarmMemberStates, readAllBoardPostsSince, type BoardPost } from "../swarm/board.ts";
 import type { SwarmController, SwarmSnapshot, SwarmVerificationState } from "../swarm/controller.ts";
@@ -49,9 +49,8 @@ interface PanelRunEntry { id: number; agent: string; task: string; label: string
 export function readResultPreview(path: string): string {
 	try {
 		const raw = cleanDisplayText(readFileSync(path, "utf8")).trimEnd(); if (!raw) return "(empty result file)";
-		const buf = Buffer.from(raw, "utf8"); if (buf.length <= 64 * 1024) return raw;
-		let end = 64 * 1024; while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
-		return `${buf.subarray(0, end).toString("utf8")}\n… (truncated at 64 KiB; open ${path} for full output)`;
+		const clipped = truncateUtf8Bytes(raw, 64 * 1024);
+		return clipped.truncated ? `${clipped.text}\n… (truncated at 64 KiB; open ${path} for full output)` : clipped.text;
 	} catch { return `(result file no longer on disk: ${path})`; }
 }
 

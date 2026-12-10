@@ -3,10 +3,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { detectCodemodeState, type CodemodeDetectionSource } from "../agents/guard.ts";
 import { dispatchCapacity, MAX_CONCURRENT_SUBAGENTS } from "../agents/roles.ts";
 import type { SubagentRuntime } from "../agents/runtime.ts";
-import {
-	availableModelsInScope, BUILTIN_AGENT_NAMES, currentModelRef, loadConfig, resolveRoleModel,
-	resolveVerifierModel, unavailableModelHint, type SubagentsConfig,
-} from "../core/config.ts";
+import { availableModelsInScope, currentModelRef, describeRoleModels, loadConfig, type SubagentsConfig } from "../core/config.ts";
 import { monitor, plural, summarizeRoleSpend } from "../core/monitor.ts";
 import { formatBytes, getRecoveryManifestPath, measureStorageUsage, readRecoveryRecords } from "../storage/cleanup.ts";
 import { errorMessage, getSubagentsRoot, probeTrustedStorageRoot } from "../storage/fs.ts";
@@ -36,20 +33,9 @@ export async function runDoctor(
 	if (config) {
 		const models = availableModelsInScope(ctx), mainRef = currentModelRef(ctx) ?? "Pi default";
 		lines.push(`  Main model: ${mainRef}${ctx.scopedModels.length ? ` (${plural(models.length, "model")} in /scoped-models)` : ` (${plural(models.length, "available model")})`}`);
-		for (const role of BUILTIN_AGENT_NAMES) {
-			const r = resolveRoleModel(config, role, ctx, models);
-			if (r.unavailableSelectedRef) {
-				hasWarning = true;
-				lines.push(`⚠ ${role}: ${r.unavailableSelectedRef} [unavailable] — ${unavailableModelHint(r.unavailableSelectedRef, ctx)}`);
-			} else lines.push(`✓ ${role}: ${r.ref ?? "Pi default"}${config[role].model ? "" : " (follows main)"} · thinking ${r.thinkingLevel}`);
-		}
-		const v = resolveVerifierModel(config, ctx, models);
-		if (v.unavailableSelectedRef) {
-			hasWarning = true;
-			lines.push(`⚠ verifier (Swarm): ${v.unavailableSelectedRef} [unavailable${v.unavailableReason === "worker" ? ", follows worker" : ""}] — ${unavailableModelHint(v.unavailableSelectedRef, ctx)}`);
-		} else {
-			const src = v.modelSource === "worker" ? " (follows worker)" : v.modelSource === "main" ? " (follows main)" : "";
-			lines.push(`✓ verifier (Swarm): ${v.ref ?? "Pi default"}${src} · thinking ${v.thinkingLevel}${v.thinkingSource === "strongest" ? " (strongest)" : ""}`);
+		for (const entry of describeRoleModels(config, ctx, models)) {
+			if (entry.unavailable) hasWarning = true;
+			lines.push(`${entry.unavailable ? "⚠" : "✓"} ${entry.label}: ${entry.text}`);
 		}
 	}
 

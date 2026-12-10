@@ -556,4 +556,61 @@ describe("RunControl stop synchronization", () => {
 		assert.equal(stopCalls, 1);
 		assert.equal(control.getStopMessage(), "First reason");
 	});
+
+	it("buffers steers while queued (folded into initial-prompt) and while starting (flushed via RPC steer on agent_start)", async () => {
+		const root = await mkdtemp(join(tmpdir(), "pi-subagents-cli-buf-"));
+		const child = join(root, "child.mjs");
+		const previousScript = process.argv[1];
+		// Child holds before emitting agent_start until 80ms so a steer arriving during "starting" is buffered and flushed on agent_start.
+		const script = `
+const send = (e) => process.stdout.write(JSON.stringify(e) + "\\n");
+let initialPrompt = "";
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+	buffer += chunk;
+	let idx;
+	while ((idx = buffer.indexOf("\\n")) >= 0) {
+		const cmd = JSON.parse(buffer.slice(0, idx));
+		buffer = buffer.slice(idx + 1);
+		if (cmd.type === "prompt") {
+			initialPrompt = cmd.message;
+			send({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } });
+			setTimeout(() => send({ type: "agent_start" }), 80);
+		} else if (cmd.type === "steer") {
+			send({ type: "response", id: cmd.id, command: "steer", success: true, data: { disposition: "queued" } });
+			send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "PROMPT:" + initialPrompt + " | STEER:" + cmd.message }], stopReason: "stop" } });
+			send({ type: "agent_settled" });
+		}
+	}
+});
+`;
+		await writeFile(child, script, "utf8");
+		try {
+			process.argv[1] = child;
+			const control = new RunControl("Buffered steer test", (phase) => {
+				if (phase === "starting") {
+					// Queue a steer right after initial-prompt was written (phase is still "starting", before agent_start).
+					setTimeout(() => { void control.steer("Steer while starting"); }, 15);
+				}
+			});
+			// Buffer a steer while still in "queued" phase before launch.
+			const queuedReceipt = await control.steer("Steer while queued");
+			assert.equal(queuedReceipt.disposition, "buffered");
+
+			const result = await runCliAgentAttempt({
+				defaultCwd: root, agent: { name: "worker", description: "test", systemPrompt: "" },
+				agentName: "worker", task: "Initial task", thinkingLevel: "off", idleTimeoutMs: 0,
+				scratchRoot: join(root, "tmp"), prompt: "Initial task", control,
+				signal: AbortSignal.timeout(10_000), startupTimeoutMs: 5_000,
+			});
+			assert.equal(isFailedResult(result), false, result.errorMessage ?? result.stderr);
+			const out = getResultOutput(result);
+			assert.match(out, /PROMPT:Initial task[\s\S]*Mid-run steering updates[\s\S]*Steer while queued/u);
+			assert.match(out, /\| STEER:Steer while starting/u);
+		} finally {
+			process.argv[1] = previousScript;
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 });

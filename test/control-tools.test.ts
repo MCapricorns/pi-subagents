@@ -107,6 +107,8 @@ describe("subagent_status", () => {
 			assert.equal(message.executionMode, "parallel");
 			assert.doesNotMatch((message as any).promptSnippet ?? "", /outside codemode/u);
 			assert.doesNotMatch((message as any).description ?? "", /codemode/u);
+			assert.ok(Array.isArray((message as any).promptGuidelines) && (message as any).promptGuidelines.some((g: string) => /cannot see your text replies.*subagent_message/u.test(g)));
+			assert.match((message as any).description ?? "", /running or queued\/starting child/u);
 			const waitDescription = (message as any).parameters?.properties?.wait?.description ?? "";
 			assert.match(waitDescription, /completed-run follow-up.*Ignored when steering a running child/u);
 			assert.doesNotMatch(waitDescription, /concurrent runs|remaining runs/u);
@@ -305,6 +307,25 @@ describe("subagent_message", () => {
 			assert.doesNotMatch(resultText(result), /queued/u);
 			assert.equal(runtime.threads.get(62)?.lastSteering?.disposition, "handled");
 		} finally { acknowledge.resolve(); await shutdown(runtime); }
+	});
+
+	it("buffers steering for a queued run, records lastSteering, and preserves waiting-for activity", async () => {
+		const { runtime, tools } = harness();
+		const queued = makeThread(610, "queued");
+		runtime.threads.set(610, queued);
+		seedRun({ id: 610, agent: "worker", task: queued.task, status: "queued" });
+		monitor.setActivity(610, "waiting for #1 (src/a.ts)");
+		try {
+			const response = await execute(tools.get("subagent_message")!, { id: 610, message: "Include edge cases" });
+			assert.equal(response.isError, undefined);
+			assert.match(resultText(response), /Received by #610 · buffered while starting\/queued; will be delivered automatically as soon as the child starts\./u);
+			assert.match(resultText(response), /Leave the run's owned work to the child/u);
+			assert.equal(response.details.steering.disposition, "buffered");
+			assert.equal(queued.lastSteering?.disposition, "buffered");
+			assert.equal(queued.lastSteering?.message, "Include edge cases");
+			assert.equal(monitor.findRun(610)?.activity, "waiting for #1 (src/a.ts)");
+			assert.deepEqual(queued.control.drainBufferedSteers(), ["Include edge cases"]);
+		} finally { await shutdown(runtime); }
 	});
 
 	it("preserves the last acknowledged message when later steering is rejected", async () => {

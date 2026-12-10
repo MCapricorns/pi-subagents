@@ -15,7 +15,7 @@ import { createSwarmController, type SwarmController } from "./src/swarm/control
 import { installSwarmSections, SWARM_SECTION } from "./src/swarm/prompt.ts";
 import { createSwarmEscalator, registerSwarmTools } from "./src/swarm/tools.ts";
 import { runDoctor } from "./src/ui/doctor.ts";
-import { buildMentionSuggestions, parseDirectMention } from "./src/ui/mentions.ts";
+import { buildMentionSuggestions, LEADING_TOKEN_RE, parseDirectMention } from "./src/ui/mentions.ts";
 import { openSubagentsPanel, openSwarmBoardOverlay, readResultPreview, type SubagentsPanelActions } from "./src/ui/panel.ts";
 import { runSetup } from "./src/ui/setup.ts";
 import { clearActiveRunsWidget, registerAnnouncements, setSwarmWidgetSource } from "./src/ui/widget.ts";
@@ -32,13 +32,13 @@ function installAutocompleteProvider(ctx: ExtensionContext, runtime: { threads: 
 				const s = await cur.getSuggestions(lines, l, c, opts);
 				const baseItems = s ? s.items.filter((i) => !HIDDEN_SKILL_COMMANDS.has(i.value)) : [];
 				const line = lines[l] ?? "", before = line.slice(0, c);
-				const m = l === 0 ? /^(@#?[a-zA-Z0-9-]{0,32})$/u.exec(before) : null;
+				const m = l === 0 ? LEADING_TOKEN_RE.exec(before) : null;
 				if (m) {
-					const mentions = buildMentionSuggestions(m[1]!, { swarm: swarm.isActive() ? swarm.getSnapshot() : undefined, isSwarmRun: swarm.isSwarmRun, threads: runtime.threads });
+					const mentions = buildMentionSuggestions(m[0], { swarm: swarm.isActive() ? swarm.getSnapshot() : undefined, isSwarmRun: swarm.isSwarmRun, threads: runtime.threads });
 					if (mentions.length) {
 						const seen = new Set(mentions.map((x) => x.value));
 						const rest = baseItems.filter((x) => !seen.has(x.value));
-						return { items: [...mentions, ...rest], prefix: m[1]! };
+						return { items: [...mentions, ...rest], prefix: m[0] };
 					}
 				}
 				return !s ? s : baseItems.length === s.items.length ? s : { ...s, items: baseItems };
@@ -94,7 +94,7 @@ export default function (pi: ExtensionAPI): void {
 			if (mention?.kind === "swarm") {
 				try {
 					const res = await swarm.postAsCoordinator(mention.text, mention.channel, ctx);
-					const notes = [res.wokeMembers.length && `woke ${res.wokeMembers.map((m) => `@${m}`).join(", ")}`, res.queuedMembers.length && `queued ${res.queuedMembers.map((m) => `@${m}`).join(", ")}`].filter(Boolean);
+					const notes = [res.steeredMembers.length && `steered ${res.steeredMembers.map((m) => `@${m}`).join(", ")}`, res.wokeMembers.length && `woke ${res.wokeMembers.map((m) => `@${m}`).join(", ")}`, res.queuedMembers.length && `queued ${res.queuedMembers.map((m) => `@${m}`).join(", ")}`].filter(Boolean);
 					ctx.ui.notify(`Posted #${res.post.seq} to ${mention.targetLabel}${notes.length ? ` (${notes.join("; ")})` : ""}.`, "info");
 				} catch (error) { ctx.ui.notify(`Could not post to ${mention.targetLabel}: ${errorMessage(error)}`, "error"); }
 				return { action: "handled" };
@@ -189,12 +189,11 @@ export default function (pi: ExtensionAPI): void {
 				if (!stoppable(t)) return void ctx.ui.notify(`Run #${id} is already ${statusDisplayState(t)}.`, "info");
 				targets = [id];
 			}
-			const { stopped, stoppedIds, retainedIntegration, pendingIntegration, completionResults } = await stopThreads(runtime, targets, "Stopped by /subagents-stop.");
+			const { stopped, stoppedIds, retainedIntegration, pendingIntegration, completionResults, recoveryPaths } = await stopThreads(runtime, targets, "Stopped by /subagents-stop.");
 			if (!runtime.sessionActive) return;
 			if (!stopped.length) return void ctx.ui.notify("No active subagent runs remained to stop.", "info");
 			pi.sendMessage({ customType: "subagent-cancelled", content: [`User ran /subagents-stop and stopped ${stopped.join(", ")}. Those runs were retired; do not restart them unless requested.`, ...completionResults.map((r) => formatRuntimeCompletionBlock(runtime, r, ctx.cwd))].join("\n\n"), display: false, details: { runIds: stoppedIds } }, { deliverAs: "nextTurn", triggerTurn: false });
-			const recovery = completionResults.filter((r) => r.integrationStatus === "retained").flatMap((r) => [r.integrationPatchPath, r.integrationWorktreePath].filter((v): v is string => Boolean(v)));
-			const retainedNote = formatRetainedWorktreeNote(retainedIntegration, recovery);
+			const retainedNote = formatRetainedWorktreeNote(retainedIntegration, recoveryPaths);
 			ctx.ui.notify([`Stopped ${plural(stopped.length, "subagent run")}: ${stopped.join(", ")}.`, ...(retainedNote ? [retainedNote] : []), ...(pendingIntegration.length ? [`Integration is still finalizing in the background for ${pendingIntegration.join(", ")}.`] : [])].join(" "), retainedNote ? "warning" : "info");
 		},
 	});
@@ -220,8 +219,8 @@ export default function (pi: ExtensionAPI): void {
 	});
 	registerAnnouncements(pi, runtime, {
 		waitForStartup: () => startupSweep,
-		onIdleInterrupt: (ctx, editor) => {
-			if (!runtime.sessionActive || !ctx.isIdle() || (editor.getText?.() ?? "").trimStart().startsWith("!")) return false;
+		onIdleInterrupt: (ctx) => {
+			if (!runtime.sessionActive) return false;
 			if (!swarm.isActive() && ![...runtime.threads.values()].some((t) => isLiveThread(t) && !isSettlingThread(t))) return false;
 			void cancelUser("Cancelled by user (Escape).", { context: ctx, notifyParent: true }).catch(() => undefined);
 			return true;

@@ -94,6 +94,9 @@ describe("direct @mention routing and autocomplete", () => {
 			[3, makeThread({ id: 3, agentName: "worker", task: "Fix cache", state: "running" })],
 			[4, makeThread({ id: 4, agentName: "researcher", task: "Map auth", state: "completed" })],
 			[5, makeThread({ id: 5, agentName: "worker", task: "Swarm run", state: "running" })],
+			[6, makeThread({ id: 6, agentName: "worker", task: "Queued run", state: "queued" })],
+			[7, makeThread({ id: 7, agentName: "worker", task: "Failed run", state: "failed" })],
+			[8, makeThread({ id: 8, agentName: "worker", task: "Stopped run", state: "stopped" })],
 		]);
 		const state = { swarm: activeSwarm, isSwarmRun: (id: number) => id === 5, threads };
 
@@ -104,14 +107,17 @@ describe("direct @mention routing and autocomplete", () => {
 		assert.deepEqual(parseDirectMention("@#api check timeout", state), { kind: "swarm", channel: "api", text: "@#api check timeout", targetLabel: "#api" });
 		assert.deepEqual(parseDirectMention("@#3 focus on git.ts", state), { kind: "run", runId: 3, message: "focus on git.ts" });
 		assert.deepEqual(parseDirectMention("@#4 check callers too", state), { kind: "run", runId: 4, message: "check callers too" });
+		assert.deepEqual(parseDirectMention("@#6 steer before start", state), { kind: "run", runId: 6, message: "steer before start" });
 
-		// Must NOT intercept files, bare mentions, retired members, archived channels, Swarm-owned run IDs, or mid-sentence mentions.
+		// Must NOT intercept files, bare mentions, retired members, archived channels, Swarm-owned run IDs, failed/stopped runs, or mid-sentence mentions.
 		for (const passthrough of [
 			"@src/index.ts explain this",
 			"@parser",
 			"@retired-one hello",
 			"@#old hello",
 			"@#5 hello",
+			"@#7 retry failed",
+			"@#8 retry stopped",
 			"@unknown hello",
 			"hey @parser check this",
 		]) {

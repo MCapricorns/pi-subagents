@@ -3,10 +3,10 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { createSerialQueue, errorMessage } from "../storage/fs.ts";
-import { boardReadParams, optBool, optEnum, optStr, reqStr, stringEnum } from "../core/config.ts";
+import { boardReadParams, optBool, optEnum, optStr, reqStr, stringEnum, THINKING_LEVELS, toolReply } from "../core/config.ts";
 import { formatRetainedWorktreeNote, formatTaskSummary, oneLine, resolveRunLabels } from "../core/monitor.ts";
 import { MAX_CONCURRENT_SUBAGENTS } from "../agents/roles.ts";
-import { renderToolResult, toolReply, type EscalationTask, type SwarmEscalation, type SwarmEscalationResult } from "../agents/tools.ts";
+import { renderToolResult, type EscalationTask, type SwarmEscalation, type SwarmEscalationResult } from "../agents/tools.ts";
 import { formatBoardPage, normalizeChannelName, normalizeMemberName } from "./board.ts";
 import { SWARM_INACTIVE_HINT, type SwarmController } from "./controller.ts";
 
@@ -24,7 +24,7 @@ const SwarmParams = Type.Object({
 	channels: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: 'Existing channels to subscribe the new member to (action: "add").' })),
 	fork: optStr('Copy a waiting/failed member\'s retained session into the new member (action: "add").'),
 	model: optStr('Model ref provider/model-id (action: "add" or "model"; pass "" in "model" to clear override).'),
-	thinking: optEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const, 'Thinking level override (action: "add" or "model").'),
+	thinking: optEnum(THINKING_LEVELS, 'Thinking level override (action: "add" or "model").'),
 	resume: optBool('For action: "model": immediately post a wake message on the board to resume the member on the new model.'),
 	all: optBool('For action: "models": include registry models outside /scoped-models.'),
 	summary: optStr('For action: "end": post a final [done] summary before ending Swarm.'),
@@ -122,13 +122,14 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 		name: "swarm_post", label: "Swarm Post", defaultActive: true, exposure: "model-only", executionMode: "sequential",
 		description: "Post a message to the Swarm board as coordinator. Mention @name, @#channel, or @all to wake target members. Post [done] <summary> without @ mentions to mark the swarm complete and silence stall alerts.",
 		promptSnippet: "Post a message to the Swarm board as coordinator",
+		promptGuidelines: ["Swarm members cannot see your text replies: when the user adds or changes requirements during an active Swarm, call swarm_post tagging @name in that turn instead of only replying in text."],
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		parameters: Type.Object({ text: reqStr("Message to post on the board."), channel: optStr('Target channel name (default: "main").') }),
 		async execute(_id, params, signal, _upd, ctx) {
 			if (!controller.isActive()) return fail(SWARM_INACTIVE_HINT);
 			try {
 				const res = await controller.postAsCoordinator(params.text, params.channel, ctx, { signal });
-				const notes = [res.wokeMembers.length && `woke ${res.wokeMembers.map((m) => `@${m}`).join(", ")}`, res.queuedMembers.length && `queued ${res.queuedMembers.map((m) => `@${m}`).join(", ")}`, res.markedDone && 'swarm marked [done] — call swarm({ action: "end" }) to close the board'].filter(Boolean);
+				const notes = [res.steeredMembers.length && `steered ${res.steeredMembers.map((m) => `@${m}`).join(", ")}`, res.wokeMembers.length && `woke ${res.wokeMembers.map((m) => `@${m}`).join(", ")}`, res.queuedMembers.length && `queued ${res.queuedMembers.map((m) => `@${m}`).join(", ")}`, res.markedDone && 'swarm marked [done] — call swarm({ action: "end" }) to close the board'].filter(Boolean);
 				return toolReply(`Posted #${res.post.seq} in #${res.post.channel}${notes.length ? ` (${notes.join("; ")})` : ""}${res.warnings.length ? `\nWarning: ${res.warnings.join("; ")}` : ""}`, res);
 			} catch (error) { return fail(errorMessage(error)); }
 		},

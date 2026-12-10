@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { errnoCode, isPathInside, withFileLock, writeJsonAtomically } from "../storage/fs.ts";
+import { errnoCode, isPathInside, truncateUtf8Bytes, withFileLock, writeJsonAtomically } from "../storage/fs.ts";
 import type { ThinkingLevel } from "../core/config.ts";
 
 export const SWARM_CHILD_TOOL_NAMES = ["swarm_post", "swarm_board"] as const;
@@ -151,10 +151,9 @@ export async function readAllBoardPostsSince(swarmDir: string, since = 0): Promi
 const formatPostTime = (iso: string): string => /T(\d{2}:\d{2})/u.exec(iso)?.[1] ?? "00:00";
 export const formatBoardPost = (post: BoardPost): string => `[#${post.seq} #${post.channel} ${post.from} ${formatPostTime(post.time)}] ${post.text}`;
 function truncateSinglePost(post: BoardPost, maxBytes: number): BoardPost {
-	const suffix = "… (truncated)", buf = Buffer.from(post.text, "utf8");
-	let end = Math.min(buf.length, Math.max(16, maxBytes - Buffer.byteLength(`[#${post.seq} #${post.channel} ${post.from} ${formatPostTime(post.time)}] ${suffix}\n`, "utf8")));
-	while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) end--;
-	return { ...post, text: buf.subarray(0, end).toString("utf8") + suffix };
+	const suffix = "… (truncated)";
+	const budget = Math.max(16, maxBytes - Buffer.byteLength(`[#${post.seq} #${post.channel} ${post.from} ${formatPostTime(post.time)}] ${suffix}\n`, "utf8"));
+	return { ...post, text: truncateUtf8Bytes(post.text, budget).text + suffix };
 }
 
 /** Paginated, byte-bounded board read; callers must advance cursors only to `lastReturnedSeq`. */

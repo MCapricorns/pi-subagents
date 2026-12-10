@@ -64,6 +64,7 @@ describe("renderSections", () => {
 		assert.match(directive, /Main owns the plan, review, final checks, and the answer\. Read each result file as soon as it arrives \(don't wait for siblings\); treat worker "done" as a handoff, not approval — verify the diff, callers, acceptance criteria, and check evidence\./u);
 		assert.match(directive, /Reuse child findings and passing checks while code is unchanged; never redo or re-delegate finished work\./u);
 		assert.match(directive, /Prefer `subagent_message` to steer a running child or send fixes to a completed run/u);
+		assert.match(directive, /Children cannot see your text replies: whenever the user adds, changes, or corrects instructions for a live run, call `subagent_message` in that turn instead of acknowledging in text alone\./u);
 		assert.doesNotMatch(directive, /codemode/iu);
 		assert.doesNotMatch(directive, /Before an authorized push/u);
 		assert.doesNotMatch(directive, /workflow/iu);
@@ -127,6 +128,7 @@ describe("renderSections", () => {
 		const stable = sections[DELEGATION_SECTION];
 		assert.match(stable ?? "", /- researcher: /u);
 		assert.doesNotMatch(stable ?? "", /Running subagents|Active phase leases/u);
+		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /Running subagents \(leave their files alone; they cannot see your text replies — relay mid-run user changes via subagent_message\):/u);
 		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /#3 researcher \(running\)/u);
 		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /4\/5 free/u);
 
@@ -204,6 +206,6 @@ describe("duplicateDispatchRemedy", () => {
 		assert.match(duplicateDispatchRemedy(lease({ id: 7, state: "completed", retired: true })), /still stopping/u);
 		assert.match(duplicateDispatchRemedy(lease({ id: 8 })), /let it finish or steer it/u);
 		assert.match(duplicateDispatchRemedy(lease({ id: 9, lifecycleOperation: "settle" })), /after integration/u);
-		assert.match(duplicateDispatchRemedy(lease({ id: 10, state: "queued" })), /still starting/u);
+		assert.match(duplicateDispatchRemedy(lease({ id: 10, state: "queued" })), /still starting.*subagent_message/u);
 	});
 });

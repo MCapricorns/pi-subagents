@@ -7,7 +7,7 @@ import { Container, Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { comparablePath, errorMessage, findSessionFile, forkRetainedSession, sessionExists } from "../storage/fs.ts";
 import { isWorktreeAvailable, type IsolationMode } from "../storage/git.ts";
-import { BUILTIN_AGENT_NAMES, loadConfig, optBool, optEnum, optStr, reqStr, stringEnum } from "../core/config.ts";
+import { BUILTIN_AGENT_NAMES, loadConfig, optBool, optEnum, optStr, reqStr, stringEnum, toolReply } from "../core/config.ts";
 import { cleanDisplayText, emptyUsage, formatDuration, formatExpandedBrief, formatTaskSummary, formatUsage, formatWorktreeStatus, getResultError, getResultOutput, isFailedResult, monitor, resolveRunLabels, statusIcon, type SingleResult, type SubagentDetails } from "../core/monitor.ts";
 import { BACKGROUND_RECEIPT_TAIL, dispatchCapacity, duplicateDispatchRemedy, duplicatePhaseConflict, findDuplicateDispatch, formatDispatchSlots, formatPhaseLeaseReceipt, loadBuiltinAgents, MAX_CONCURRENT_SUBAGENTS, statusDisplayState } from "./roles.ts";
 import { findBatchWriteOverlaps, formatMergedWorkerTask, pendingDispatchTaskCount, releasePendingDispatch } from "./guard.ts";
@@ -32,7 +32,6 @@ export function formatEscalationReceipt(result: SwarmEscalationResult, notes: re
 	].join("\n");
 }
 
-export const toolReply = <T>(text: string, details: T, isError = false) => ({ content: [{ type: "text" as const, text }], details, ...(isError ? { isError: true as const } : {}) });
 export const renderToolResult = (label: string, maxWidth = 60) => (result: { content?: unknown }, options: { expanded?: boolean }, theme: Theme): Text => {
 	const parts = (result.content ?? []) as Array<{ type: string; text?: string }>;
 	if (options.expanded) return new Text(cleanDisplayText(parts.map((p) => (p.type === "text" && typeof p.text === "string" ? p.text : "")).join("\n")), 0, 0);
@@ -196,14 +195,18 @@ export async function sendSubagentMessage(
 	const thread = runtime.threads.get(params.id), fail = (text: string): SubagentMessageResult => ({ ok: false, text, details: {} });
 	if (opts.signal?.aborted) return fail("Subagent message cancelled before delivery.");
 	if (!thread || thread.retired) return fail(`No available run matches #${params.id} in this session.`);
-	if (thread.state === "running" && !thread.lifecycleOperation) {
+	if ((thread.state === "running" || thread.state === "queued") && !thread.lifecycleOperation) {
 		try {
-			const receipt = await thread.control.steer(params.message), queued = receipt.disposition === "queued";
+			const receipt = await thread.control.steer(params.message), buffered = receipt.disposition === "buffered", queued = receipt.disposition === "queued";
 			thread.lastSteering = { ...receipt, message: formatTaskSummary(params.message, 160, false) };
-			monitor.setActivity(thread.id, queued ? "message queued" : "message handled");
+			if (!buffered || !monitor.findRun(thread.id)?.activity?.startsWith("waiting for ")) {
+				monitor.setActivity(thread.id, buffered ? "message buffered" : queued ? "message queued" : "message handled");
+			}
 			return {
 				ok: true,
-				text: `Received by #${thread.id} · ${queued ? "queued for the next steering boundary. Model execution is not yet confirmed." : "handled by an input hook. Delivery to the model is not confirmed."}\nLeave the run's owned work to the child; end your turn if no disjoint work remains.`,
+				text: buffered
+					? `Received by #${thread.id} · buffered while starting/queued; will be delivered automatically as soon as the child starts.\nLeave the run's owned work to the child; end your turn if no disjoint work remains.`
+					: `Received by #${thread.id} · ${queued ? "queued for the next steering boundary. Model execution is not yet confirmed." : "handled by an input hook. Delivery to the model is not confirmed."}\nLeave the run's owned work to the child; end your turn if no disjoint work remains.`,
 				details: { id: thread.id, steering: thread.lastSteering },
 			};
 		} catch (error) { return fail(`Steering to #${thread.id} was not confirmed: ${errorMessage(error)}`); }
@@ -283,8 +286,9 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 	});
 	pi.registerTool({
 		...meta, name: "subagent_message", label: "Subagent Message",
-		description: "Steer a running child (returns its acknowledgement), or give a completed run its next bounded step in the same role and workspace (uses one dispatch slot and returns a new run id). A follow-up continues an existing run, so it never escalates to Swarm.",
+		description: "Steer a running or queued/starting child (returns its acknowledgement; messages to a starting run are buffered and delivered automatically), or give a completed run its next bounded step in the same role and workspace (uses one dispatch slot and returns a new run id). A follow-up continues an existing run, so it never escalates to Swarm.",
 		promptSnippet: "Steer a running subagent or continue a completed run",
+		promptGuidelines: ["Subagents cannot see your text replies: whenever the user changes, adds to, or corrects an active run's instructions, call subagent_message in that turn instead of only replying in text."],
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 		parameters: Type.Object({
 			id: Type.Integer({ minimum: 1, description: "Exact run id in this session." }), message: reqStr("Steering instruction or follow-up step."),

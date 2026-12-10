@@ -22,7 +22,7 @@ export const SWARM_INACTIVE_HINT = 'Swarm mode is not active. In interactive ses
 export type SwarmVerificationState = "none" | "unverified" | "changes_requested" | "verifying" | "verified";
 interface SwarmMemberInternal extends SwarmMemberRecord {
 	modelOverride?: string; effectiveModel?: string; explicitIsolation: boolean; sessionId?: string; sessionDir?: string; trackedSessionPath?: string;
-	pendingInbox: Set<number>; deliveredSeqs: Set<number>; seenReadCounts: Map<number, number>; lastMentionedSeq: number; lastWakePostSeq: number; silentCheckSuppressed?: boolean; deferredWakePosts: BoardPost[];
+	pendingInbox: Set<number>; deliveredSeqs: Set<number>; steeredSeqsInRun: number[]; seenReadCounts: Map<number, number>; lastMentionedSeq: number; lastWakePostSeq: number; silentCheckSuppressed?: boolean; deferredWakePosts: BoardPost[];
 	activeRunId?: number; runIds: number[]; failureAlertedRunId?: number; autoVerifier?: boolean; isHelper?: boolean; requestedBy?: string;
 }
 interface SwarmMemberView extends Omit<SwarmMemberRecord, "createdAt"> { unread: number; activity?: string; deferredPosts?: number; isHelper?: boolean; requestedBy?: string }
@@ -97,12 +97,12 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 	const pollIntervalMs = Math.max(20, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS), watchDir = options.watchFn ?? watch, readMaxBytes = options.readMaxBytes;
 	let s = freshState(), watchers: FSWatcher[] = [], reconcileTimer: ReturnType<typeof setTimeout> | undefined, pollTimer: ReturnType<typeof setInterval> | undefined;
 	let endingPromise: Promise<SwarmEndSummary> | undefined, startInFlight: Promise<SwarmSnapshot> | undefined;
-	let lastCtx: ExtensionContext | undefined, generation = 0, endedGeneration = -1, compacting = false, watcherErrored = false, lastBoardSig = "", agentRunActive = false, agentRunEpoch = 0;
+	let lastCtx: ExtensionContext | undefined, generation = 0, watcherErrored = false, lastBoardSig = "", agentRunActive = false, agentRunEpoch = 0;
 	const members = new Map<string, SwarmMemberInternal>(), swarmRunIds = new Set<number>(), swarmProjectCwds = new Set<string>(), listeners = new Set<() => void>();
 	const wokenSeqs = new Set<number>(), deliveredSeqs = new Set<number>(), inFlightWakes = new Map<number, { post: BoardPost; sentWhileStreaming: boolean; epoch: number }>(), retriedSeqs = new Set<number>(), heldNotices: HeldNotice[] = [];
 	const suppressedSeqs = new Set<number>(), suppressingWorktreeSenders = new Set<string>(), routedToMemberSeqs = new Set<number>(), coordinatorSeenSeqs = new Set<number>();
 	const withBoardSync = createSerialQueue(), isGen = (gen: number, dir?: string) => Boolean(s.active && generation === gen && (!dir || s.swarmDir === dir));
-	const canNotify = () => s.active && runtime.sessionActive && !runtime.suppressCompletions, isCompacting = () => compacting || runtime.isCompacting;
+	const canNotify = () => s.active && runtime.sessionActive && !runtime.suppressCompletions;
 	const isVerifier = (m: SwarmMemberInternal) => m.role === "verifier" || (m.role === "researcher" && m.name === "verifier");
 	const liveMembers = () => [...members.values()].filter((m) => m.state !== "retired"), activeVerifiers = () => liveMembers().filter(isVerifier).map((m) => m.name);
 	const hasActiveMembers = () => [...members.values()].some((m) => isActiveState(m.state));
@@ -126,7 +126,7 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		const run = m.activeRunId !== undefined ? monitor.findRun(m.activeRunId) : undefined;
 		return { ...baseFields(m), unread: m.pendingInbox.size, ...(m.modelOverride ?? m.effectiveModel ? { model: m.modelOverride ?? m.effectiveModel } : {}), ...(run?.activity ? { activity: run.activity } : {}), ...(m.deferredWakePosts.length ? { deferredPosts: m.deferredWakePosts.length } : {}), ...(m.isHelper ? { isHelper: true } : {}), ...(m.requestedBy ? { requestedBy: m.requestedBy } : {}) };
 	};
-	const makeMember = (init: Omit<SwarmMemberInternal, "lastReadSeq" | "lastPostSeq" | "lastMentionedSeq" | "lastWakePostSeq" | "deferredWakePosts" | "pendingInbox" | "deliveredSeqs" | "seenReadCounts" | "runIds">): SwarmMemberInternal => ({ lastReadSeq: 0, lastPostSeq: 0, lastMentionedSeq: 0, lastWakePostSeq: 0, deferredWakePosts: [], pendingInbox: new Set(), deliveredSeqs: new Set(), seenReadCounts: new Map(), runIds: [], ...init });
+	const makeMember = (init: Omit<SwarmMemberInternal, "lastReadSeq" | "lastPostSeq" | "lastMentionedSeq" | "lastWakePostSeq" | "deferredWakePosts" | "pendingInbox" | "deliveredSeqs" | "steeredSeqsInRun" | "seenReadCounts" | "runIds">): SwarmMemberInternal => ({ lastReadSeq: 0, lastPostSeq: 0, lastMentionedSeq: 0, lastWakePostSeq: 0, deferredWakePosts: [], pendingInbox: new Set(), deliveredSeqs: new Set(), steeredSeqsInRun: [], seenReadCounts: new Map(), runIds: [], ...init });
 	const persist = createCoalesced(async () => {
 		if (!s.active || !s.swarmDir) return;
 		const state: SwarmMembersState = { title: s.title, ...(s.goal ? { goal: s.goal } : {}), ...(s.done ? { done: s.done } : {}), channels: { ...s.channels }, members: Object.fromEntries([...members].map(([n, m]) => [n, toMemberRecord(m)])) };
@@ -245,7 +245,7 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		}
 		heldNotices.length = 0;
 	};
-	const sendCoordinatorNotice = (customType: "swarm-wake" | "swarm-stall", content: string, details: Record<string, unknown>) => { if (!canNotify()) return; const n: HeldNotice = { customType, content, details }; if (isCompacting()) heldNotices.push(n); else emitNotice(n); };
+	const sendCoordinatorNotice = (customType: "swarm-wake" | "swarm-stall", content: string, details: Record<string, unknown>) => { if (!canNotify()) return; const n: HeldNotice = { customType, content, details }; if (runtime.isCompacting) heldNotices.push(n); else emitNotice(n); };
 	const flushHeldNotices = () => { if (!canNotify()) return discardHeldNotices(); for (const n of heldNotices.splice(0)) emitNotice(n); };
 	const sendStallOnce = (key: string, content: string, details: Record<string, unknown>) => { if (s.lastStallAlertKey === key || !canNotify()) return false; s.lastStallAlertKey = key; sendCoordinatorNotice("swarm-stall", content, details); return true; };
 
@@ -284,7 +284,7 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		lastCtx = effectiveCtx;
 		const wakeGen = generation, wakeDir = s.swarmDir, stale = () => !isGen(wakeGen, wakeDir) || member.state === "retired", staleResult = () => ({ started: false, error: `Swarm ended before @${member.name} could start.` });
 		const abortCancel = async (): Promise<{ started: false; error: string }> => { Object.assign(member, { state: "failed", lastError: "Cancelled before launch.", activeRunId: undefined }); await commitState(); return { started: false, error: "Cancelled before launch." }; };
-		Object.assign(member, { state: "working", lastError: undefined, lastWakePostSeq: member.lastPostSeq, silentCheckSuppressed: false, deferredWakePosts: [] }); s.lastStallAlertKey = undefined;
+		Object.assign(member, { state: "working", lastError: undefined, lastWakePostSeq: member.lastPostSeq, silentCheckSuppressed: false, deferredWakePosts: [], steeredSeqsInRun: [] }); s.lastStallAlertKey = undefined;
 		member.seenReadCounts.clear();
 		await clearMemberBoardRead(wakeDir, member.name);
 		if (stale()) return staleResult();
@@ -393,6 +393,7 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			if (!isGen(wakeGen, wakeDir) || member.state === "retired" || member.activeRunId !== launchedRunId) return;
 			const holdWorktree = member.isolation === "worktree" && thread.lastResult?.integrationStatus !== "integrated";
 			if (holdWorktree) { suppressingWorktreeSenders.add(member.name); for (const p of member.deferredWakePosts) suppressedSeqs.add(p.seq); }
+			for (const seq of member.steeredSeqsInRun.splice(0)) if (seq > member.lastReadSeq) { member.deliveredSeqs.delete(seq); member.pendingInbox.add(seq); }
 			member.seenReadCounts.clear();
 			Object.assign(member, { activeRunId: undefined, deferredWakePosts: [], silentCheckSuppressed: true, state: "waiting", lastError: thread.lastResult?.errorMessage ?? "Run stopped externally." });
 			if (thread.retired && !thread.sessionDir) { member.sessionDir = member.sessionId = undefined; syncSessionTrack(member); }
@@ -426,6 +427,8 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			if (!isGen(settleGen, dir) || isRetired(member)) return;
 			await syncMemberReads(member, { clearAfterSync: true });
 			if (!isGen(settleGen, dir) || isRetired(member)) return;
+			const steeredSeqs = member.steeredSeqsInRun.splice(0);
+			if (failed) for (const seq of steeredSeqs) if (seq > member.lastReadSeq) { member.deliveredSeqs.delete(seq); member.pendingInbox.add(seq); }
 			if (!failed && !s.done && isGen(settleGen, dir) && member.lastPostSeq <= member.lastWakePostSeq) {
 				const answer = getFinalOutput(settledResult.messages).trim();
 				if (answer) {
@@ -443,8 +446,8 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		if (!failed && member.state === "waiting" && member.pendingInbox.size > 0) { await wakeMember(member); return; }
 		if (member.state !== "working") await checkStallOrIdle(member, settledResult);
 	};
-	const routePosts = async (posts: readonly BoardPost[], ctxOverride?: ExtensionContext, opts: { flushSender?: string; suppressWakeFrom?: string; deferWakeMembers?: ReadonlySet<string>; signal?: AbortSignal } = {}): Promise<{ wokeMembers: string[]; queuedMembers: string[] }> => {
-		const memberTriggers = new Set<string>(), coordinatorTriggers: BoardPost[] = [], coordinatorNotes: string[] = []; let stateChanged = false;
+	const routePosts = async (posts: readonly BoardPost[], ctxOverride?: ExtensionContext, opts: { flushSender?: string; suppressWakeFrom?: string; deferWakeMembers?: ReadonlySet<string>; signal?: AbortSignal } = {}): Promise<{ wokeMembers: string[]; queuedMembers: string[]; steeredMembers: string[] }> => {
+		const memberTriggers = new Set<string>(), postsByMember = new Map<string, BoardPost[]>(), coordinatorTriggers: BoardPost[] = [], coordinatorNotes: string[] = []; let stateChanged = false;
 		for (const post of posts) {
 			if (post.seq > s.boardHead) s.boardHead = post.seq;
 			const fromName = normalizeMemberName(post.from), sender = members.get(fromName);
@@ -467,7 +470,7 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			for (const member of members.values()) if (member.state !== "retired" && member.name !== fromName && (post.all || post.channelMentions.some((ch) => member.channels.includes(ch)) || post.mentions.some((m) => matchesMemberTarget(m, member.name)))) {
 				member.lastMentionedSeq = Math.max(member.lastMentionedSeq, post.seq);
 				if (!targetsCoordinator) routedToMemberSeqs.add(post.seq);
-				if (!member.deliveredSeqs.has(post.seq)) { member.pendingInbox.add(post.seq); memberTriggers.add(member.name); }
+				if (!member.deliveredSeqs.has(post.seq)) { member.pendingInbox.add(post.seq); memberTriggers.add(member.name); const list = postsByMember.get(member.name); if (list) list.push(post); else postsByMember.set(member.name, [post]); }
 			}
 			if (targetsCoordinator) {
 				coordinatorTriggers.push(post);
@@ -478,12 +481,29 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			}
 		}
 		if (stateChanged) await persist.run();
-		const wokeMembers: string[] = [], queuedMembers: string[] = [], wakeTasks: Array<Promise<unknown>> = [];
+		const wokeMembers: string[] = [], queuedMembers: string[] = [], steeredMembers: string[] = [], wakeTasks: Array<Promise<unknown>> = [];
 		for (const name of memberTriggers) {
 			if (opts.signal?.aborted) break;
 			const m = members.get(name); if (!m || m.state === "retired") continue;
-			if (isActiveState(m.state) || opts.deferWakeMembers?.has(m.name)) queuedMembers.push(m.name);
-			else { wokeMembers.push(m.name); wakeTasks.push(wakeMember(m, { ctx: ctxOverride, signal: opts.signal })); }
+			if (opts.deferWakeMembers?.has(m.name)) queuedMembers.push(m.name);
+			else if (isActiveState(m.state)) {
+				const targeted = postsByMember.get(m.name) ?? [], thread = m.activeRunId !== undefined ? runtime.threads.get(m.activeRunId) : undefined;
+				if (targeted.length && thread && (thread.state === "running" || thread.state === "queued") && !thread.lifecycleOperation) {
+					const steerMsg = `New swarm board update for @${m.name} (apply immediately if it changes your instructions):\n${targeted.map(formatBoardPost).join("\n")}`;
+					wakeTasks.push((async () => {
+						try {
+							const receipt = await thread.control.steer(steerMsg);
+							if (receipt.disposition === "queued" || receipt.disposition === "buffered") {
+								for (const p of targeted) { m.pendingInbox.delete(p.seq); m.deliveredSeqs.add(p.seq); m.steeredSeqsInRun.push(p.seq); }
+								m.lastWakePostSeq = Math.max(m.lastWakePostSeq, m.lastPostSeq);
+								steeredMembers.push(m.name);
+								return;
+							}
+						} catch { /* fall back to queued next-turn wake */ }
+						queuedMembers.push(m.name);
+					})());
+				} else queuedMembers.push(m.name);
+			} else { wokeMembers.push(m.name); wakeTasks.push(wakeMember(m, { ctx: ctxOverride, signal: opts.signal })); }
 		}
 		if (wakeTasks.length) await Promise.all(wakeTasks);
 		if (canNotify()) {
@@ -491,7 +511,7 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			if (fresh.length) { for (const p of fresh) { wokenSeqs.add(p.seq); inFlightWakes.set(p.seq, { post: p, sentWhileStreaming: agentRunActive, epoch: agentRunEpoch }); } sendCoordinatorNotice("swarm-wake", formatCoordinatorWake(fresh, s.boardHead, [...new Set(coordinatorNotes)]), { seqs: fresh.map((p) => p.seq), head: s.boardHead }); }
 		}
 		if (posts.length || memberTriggers.size) { syncPollTimer(); notifyListeners(); }
-		return { wokeMembers, queuedMembers };
+		return { wokeMembers, queuedMembers, steeredMembers };
 	};
 	const spawnRequests = createCoalesced(async () => {
 		if (!s.active || !s.swarmDir || !lastCtx) return;
@@ -535,8 +555,8 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		const pendingStart = startInFlight;
 		const run = (async (): Promise<SwarmEndSummary> => {
 			if (pendingStart) await pendingStart.catch(() => undefined);
-			if (!s.active || endedGeneration === generation) return empty();
-			endedGeneration = ++generation; s.active = false;
+			if (!s.active) return empty();
+			generation++; s.active = false;
 			const { swarmDir: dirToRemove, occupancyLock: lockToRelease, title: endedTitle, boardHead: endedHead } = s, spendSummary = computeSwarmSpend().compact || undefined, activeRunIds: number[] = [], stoppedMembers: string[] = [], idleSessions: Array<{ sessionDir: string; sessionId?: string }> = [], allRunIds = [...swarmRunIds];
 			for (const m of members.values()) { const t = m.activeRunId !== undefined ? runtime.threads.get(m.activeRunId) : undefined; if (t && !t.retired) { activeRunIds.push(m.activeRunId!); stoppedMembers.push(`@${m.name}`); } else if (m.sessionDir) idleSessions.push({ sessionDir: m.sessionDir, sessionId: m.sessionId }); }
 			if (reconcileTimer) { clearTimeout(reconcileTimer); reconcileTimer = undefined; }
@@ -551,7 +571,7 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 				for (const t of activeThreads) { t.lifecycleVersion++; t.lifecycleOperation = "stop"; t.retired = true; t.state = "stopped"; runtime.releaseRunDelivery(t.id); runtime.backgroundQueue.cancel(t.queueController); }
 				await Promise.all(activeThreads.map(async (t) => { await t.control.stop(reason).catch(() => undefined); await t.generationCompletion.catch(() => undefined); if (t.worktree && t.worktree.state === "active") await t.worktree.discard().catch(() => undefined); runtime.retireThreadSession(t); runtime.releaseRunLock(t.id); }));
 			} else if (activeRunIds.length && runtime.sessionActive) stopped = await stopThreads(runtime, activeRunIds, reason).catch(() => undefined);
-			const recoveryPaths = stopped?.completionResults.filter((r) => r.integrationStatus === "retained").flatMap((r) => [r.integrationPatchPath, r.integrationWorktreePath].filter((v): v is string => Boolean(v))) ?? [];
+			const recoveryPaths = stopped?.recoveryPaths ?? [];
 			for (const id of allRunIds) monitor.removeRun(id);
 			for (const sess of idleSessions) cleanupSessionDir(sess.sessionDir, sess.sessionId);
 			lockToRelease?.release();
@@ -563,14 +583,13 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		endingPromise = run; try { return await run; } finally { if (endingPromise === run) endingPromise = undefined; }
 	};
 	runtime.shutdownHooks.push(async () => { await end("Parent session shut down.", { discardActive: true }); });
-	pi.on("session_before_compact", () => { compacting = true; });
-	pi.on("session_compact", () => { compacting = false; flushHeldNotices(); });
-	pi.on("session_compact_failed", (e) => { compacting = false; if (e?.aborted) discardHeldNotices(); else flushHeldNotices(); });
+	pi.on("session_compact", () => { flushHeldNotices(); });
+	pi.on("session_compact_failed", (e) => { if (e?.aborted) discardHeldNotices(); else flushHeldNotices(); });
 	pi.on("agent_start", () => { agentRunActive = true; agentRunEpoch++; }); pi.on("agent_end", () => { agentRunActive = false; });
 	pi.on("message_end", (e) => { const msg = e.message as { role?: string; customType?: string; details?: { seqs?: unknown } } | undefined; if (msg?.role === "custom" && msg.customType === "swarm-wake" && Array.isArray(msg.details?.seqs)) { for (const seq of msg.details.seqs) if (typeof seq === "number") { deliveredSeqs.add(seq); inFlightWakes.delete(seq); } advanceCoordinatorCursor(); } });
 	pi.on("agent_settled", (e) => {
 		agentRunActive = false;
-		if (e.aborted || !canNotify() || isCompacting()) return;
+		if (e.aborted || !canNotify() || runtime.isCompacting) return;
 		const unconfirmed = [...inFlightWakes.values()].filter((w) => w.sentWhileStreaming && w.epoch === agentRunEpoch && !deliveredSeqs.has(w.post.seq) && !retriedSeqs.has(w.post.seq)).map((w) => w.post).sort((a, b) => a.seq - b.seq);
 		if (!unconfirmed.length) return;
 		for (const p of unconfirmed) retriedSeqs.add(p.seq);
@@ -773,7 +792,7 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 		const dir = requireActive(), postGen = generation, trimmed = text.trim(); if (ctx) lastCtx = ctx; if (!trimmed) throw new Error("Post text must not be empty.");
 		const targetChannel = assertChannelWritable(channel?.trim() || DEFAULT_CHANNEL, s.channels);
 		const assertLive = () => { if (!isGen(postGen, dir) || opts?.signal?.aborted) throw new Error("Swarm ended before post could be written."); };
-		let post!: BoardPost, wokeMembers: string[] = [], queuedMembers: string[] = [], markedDone = false; const warnings: string[] = [];
+		let post!: BoardPost, wokeMembers: string[] = [], queuedMembers: string[] = [], steeredMembers: string[] = [], markedDone = false; const warnings: string[] = [];
 		await withBoardSync(async () => {
 			assertLive(); await reconcileBoardInternal(); assertLive();
 			post = await appendBoardPost(dir, { from: "coordinator", text: trimmed, channel: targetChannel }); assertLive();
@@ -782,9 +801,9 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			const hasMentions = post.all || post.mentions.length > 0 || post.channelMentions.length > 0;
 			if (/\[done\]/iu.test(post.text) && !hasMentions) { s.done = markedDone = true; const u = getUnverifiedWorkerReason(); if (u) warnings.push(u); await persist.run(); }
 			else if (s.done && hasMentions && !opts?.noWake) { s.done = false; await persist.run(); }
-			if (!opts?.noWake) ({ wokeMembers, queuedMembers } = await routePosts([post], ctx, { signal: opts?.signal })); else notifyListeners();
+			if (!opts?.noWake) ({ wokeMembers, queuedMembers, steeredMembers } = await routePosts([post], ctx, { signal: opts?.signal })); else notifyListeners();
 		});
-		return { post, wokeMembers, queuedMembers, markedDone, warnings };
+		return { post, wokeMembers, queuedMembers, steeredMembers, markedDone, warnings };
 	};
 	const readAsCoordinator = async (opts: Pick<ReadBoardOptions, "since" | "seqs" | "channel" | "from" | "limit" | "tail"> = {}): Promise<ReadBoardResult> => {
 		const dir = requireActive(), channel = opts.channel ? normalizeChannelName(opts.channel) : undefined, from = opts.from ? normalizeMemberName(opts.from) : undefined;

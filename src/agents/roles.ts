@@ -1,7 +1,7 @@
 /** Built-in agent catalog, live-tool resolution, thread state predicates, orchestration models, and delegation prompts. */
 import type { ToolInfo } from "@earendil-works/pi-coding-agent";
 import { comparablePath } from "../storage/fs.ts";
-import { availableModelsInScope, BUILTIN_AGENT_NAMES, currentModelRef, resolveRoleModel, resolveVerifierModel, type ModelContext, type SubagentsConfig } from "../core/config.ts";
+import { currentModelRef, describeRoleModels, type ModelContext, type SubagentsConfig } from "../core/config.ts";
 import type { CodemodeMode } from "./guard.ts";
 
 export const MAX_CONCURRENT_SUBAGENTS = 5;
@@ -77,9 +77,12 @@ export const loadBuiltinAgents = (): AgentConfig[] => BUILTIN_AGENTS.map((a) => 
 export const formatCatalogEntry = (agent: AgentConfig): string => `- ${agent.name}: ${agent.description}`;
 
 export function buildOrchestrationSection(config: SubagentsConfig, ctx: ModelContext): string {
-	const models = availableModelsInScope(ctx), v = resolveVerifierModel(config, ctx, models);
-	const vLine = v.unavailableSelectedRef ? `verifier: dispatch blocked while ${v.unavailableSelectedRef} is unavailable${v.unavailableReason === "worker" ? " (follows worker)" : ""}.` : `verifier: ${v.ref ?? "Pi default"}${v.modelSource === "worker" ? " (follows worker)" : v.modelSource === "main" ? " (follows main)" : ""} · thinking ${v.thinkingLevel}${v.thinkingSource === "strongest" ? " (strongest)" : ""}`;
-	return [`Main model: ${currentModelRef(ctx) ?? "Pi default"}`, ...BUILTIN_AGENT_NAMES.map((role) => { const r = resolveRoleModel(config, role, ctx, models); return r.unavailableSelectedRef ? `${role}: dispatch blocked while ${r.unavailableSelectedRef} is unavailable.` : `${role}: ${r.ref ?? "Pi default"}${config[role].model ? "" : " (follows main)"} · thinking ${r.thinkingLevel}`; }), vLine].join("\n");
+	return [
+		`Main model: ${currentModelRef(ctx) ?? "Pi default"}`,
+		...describeRoleModels(config, ctx).map((e) => (e.unavailable
+			? `${e.role}: dispatch blocked while ${e.unavailableRef} is unavailable${e.unavailableReason === "worker" ? " (follows worker)" : ""}.`
+			: `${e.role}: ${e.text}`)),
+	].join("\n");
 }
 
 const TYPICAL_WORK: Readonly<Record<string, string>> = {
@@ -87,7 +90,7 @@ const TYPICAL_WORK: Readonly<Record<string, string>> = {
 	worker: "bounded fixes, feature slices, tests, docs, refactors, running/fixing checks.",
 };
 const STATE_REMEDIES: Partial<Record<ThreadState, string>> = {
-	queued: "It is still starting. Continue disjoint work or pause for its result.",
+	queued: "It is still starting. Steer it with subagent_message if instructions changed, or continue disjoint work and pause for its result.",
 	interrupting: "It is being interrupted. Inspect the retained result with subagent_status once the interruption finishes.",
 	failed: "Inspect the failure with subagent_status, then dispatch a corrected brief that names the failure evidence and remaining work, or finish in main. Do not repeat the same brief.",
 };
@@ -148,7 +151,7 @@ function delegationBody(agents: AgentConfig[], o: { codemodeMode?: CodemodeMode;
 		"Main owns the plan, review, final checks, and the answer. Read each result file as soon as it arrives (don't wait for siblings)"
 			+ (hasW ? '; treat worker "done" as a handoff, not approval — verify the diff, callers, acceptance criteria, and check evidence.' : ".")
 			+ " Reuse child findings and passing checks while code is unchanged; never redo or re-delegate finished work.",
-		"Prefer `subagent_message` to steer a running child or send fixes to a completed run (reuses its session) instead of restarting. Check failures with `subagent_status` before re-briefing or taking over.",
+		"Prefer `subagent_message` to steer a running child or send fixes to a completed run (reuses its session) instead of restarting. Children cannot see your text replies: whenever the user adds, changes, or corrects instructions for a live run, call `subagent_message` in that turn instead of acknowledging in text alone. Check failures with `subagent_status` before re-briefing or taking over.",
 	];
 	return `## Subagent orchestration\n\n### Roles\n${agents.map(formatCatalogEntry).join("\n")}\n\n### When to dispatch\n${bullets(when)}\n\n### Briefs and execution\n${bullets(execution)}\n\n### Review and finish\n${bullets(review)}`;
 }
@@ -162,7 +165,7 @@ export function installDelegationSections(
 	const activeLines = active.slice(0, MAX_CONCURRENT_SUBAGENTS).map(leaseLine);
 	if (active.length > MAX_CONCURRENT_SUBAGENTS) { const extra = active.length - MAX_CONCURRENT_SUBAGENTS; activeLines.push(`- … ${extra} more active lease${extra === 1 ? "" : "s"} omitted; inspect subagent_status before choosing disjoint work`); }
 	const activeLeases = activeLines.join("\n"), recent = all.filter(isSettledLease).slice(-MAX_CONCURRENT_SUBAGENTS).map(leaseLine).join("\n");
-	const leases = !activeLeases && !recent ? "" : [formatDispatchSlots(available), ...(activeLeases ? [`Running subagents (leave their files alone):\n${activeLeases}`] : []), ...(recent ? [`Finished recently (reuse via subagent_status; don't redo):\n${recent}`] : [])].join("\n");
+	const leases = !activeLeases && !recent ? "" : [formatDispatchSlots(available), ...(activeLeases ? [`Running subagents (leave their files alone; they cannot see your text replies — relay mid-run user changes via subagent_message):\n${activeLeases}`] : []), ...(recent ? [`Finished recently (reuse via subagent_status; don't redo):\n${recent}`] : [])].join("\n");
 	const stable = agents.length ? delegationBody(agents, options) : "";
 	if (stable) sections[DELEGATION_SECTION] = stable; else delete sections[DELEGATION_SECTION];
 	if (leases) sections[DELEGATION_LEASE_SECTION] = leases; else delete sections[DELEGATION_LEASE_SECTION];

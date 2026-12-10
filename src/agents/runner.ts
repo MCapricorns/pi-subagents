@@ -8,7 +8,7 @@ import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import type { Message, Usage } from "@earendil-works/pi-ai";
 import type { JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import { acquireDirectoryOccupancyLock, errorMessage, findSessionFile, removeSessionArtifact, replaceManifestFile, sessionExists, type DirectoryOccupancyLock } from "../storage/fs.ts";
+import { acquireDirectoryOccupancyLock, errorMessage, findSessionFile, removeSessionArtifact, sessionExists, writeFileAtomically, type DirectoryOccupancyLock } from "../storage/fs.ts";
 import { terminateProcessTree } from "../storage/git.ts";
 import { DEFAULT_THINKING_LEVEL, type ThinkingLevel } from "../core/config.ts";
 import { RESEARCHER_GIT_TOOL_NAME } from "../core/git-read.ts";
@@ -32,7 +32,7 @@ export type SubagentLiveEvent =
 	| { kind: "tool_start"; toolName: string; args: unknown } | { kind: "tool_end"; toolName: string; isError: boolean }
 	| { kind: "thinking" } | { kind: "text" };
 type RunControlPhase = "queued" | "starting" | "running" | "interrupting" | "settled" | "stopped";
-export interface SteeringReceipt { requestId?: string; disposition: "queued" | "handled"; acknowledgedAt: number }
+export interface SteeringReceipt { requestId?: string; disposition: "queued" | "handled" | "buffered"; acknowledgedAt: number }
 export interface AttemptControl { stop(reason?: string): Promise<void>; steer?(message: string): Promise<SteeringReceipt> }
 
 /** Bounded background task scheduler: up to `concurrency` tasks (default MAX_CONCURRENT_SUBAGENTS) run concurrently. */
@@ -107,6 +107,7 @@ export class RunControl {
 	private stopInFlight?: Promise<void>;
 	private stopRequested = false;
 	private stopMessage = "Subagent was aborted";
+	private readonly bufferedSteers: string[] = [];
 
 	constructor(objective: string, onPhase?: (phase: RunControlPhase) => void) { this.objective = objective; this.onPhase = onPhase; }
 	getObjective(): string { return this.objective; }
@@ -118,12 +119,19 @@ export class RunControl {
 	attach(token: number, control: AttemptControl): void { this.attempt = { token, control }; }
 	detach(token: number): void { if (this.attempt?.token === token) this.attempt = undefined; }
 	updateAttemptPhase(token: number, phase: RunControlPhase): void { if (this.attempt?.token === token) this.setPhase(phase); }
-	markSettled(): void { this.attempt = undefined; if (!this.stopRequested) this.setPhase("settled"); }
+	drainBufferedSteers(): string[] { return this.bufferedSteers.splice(0); }
+	markSettled(): void { this.attempt = undefined; this.bufferedSteers.length = 0; if (!this.stopRequested) this.setPhase("settled"); }
 	async steer(message: string): Promise<SteeringReceipt> {
-		if (this.stopRequested || this.phase !== "running" || !this.attempt?.control.steer) throw new Error("This run is not accepting steering messages.");
+		if (this.stopRequested) throw new Error("This run is not accepting steering messages.");
+		if (this.phase === "queued" || this.phase === "starting") {
+			this.bufferedSteers.push(message);
+			return { disposition: "buffered", acknowledgedAt: Date.now() };
+		}
+		if (this.phase !== "running" || !this.attempt?.control.steer) throw new Error("This run is not accepting steering messages.");
 		return this.attempt.control.steer(message);
 	}
 	stop(reason = "Subagent was aborted"): Promise<void> {
+		this.bufferedSteers.length = 0;
 		if (!this.stopRequested) { this.stopRequested = true; this.stopMessage = reason; }
 		if (this.stopInFlight) return this.stopInFlight;
 		const p = (async () => { if (this.attempt?.control) await this.attempt.control.stop(this.stopMessage); this.setPhase("stopped"); })()
@@ -161,9 +169,7 @@ async function prepareSessionCwd(file: string, sessionId: string, cwd: string): 
 	if (header?.type !== "session" || header.id !== sessionId) throw new Error(`Invalid retained session header: ${file}`);
 	const currentCwd = resolve(cwd);
 	if (header.cwd === currentCwd) return;
-	const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-	try { await writeFile(tmp, JSON.stringify({ ...header, cwd: currentCwd }) + (nl < 0 ? "\n" : transcript.slice(nl)), "utf8"); await replaceManifestFile(tmp, file); }
-	finally { await rm(tmp, { force: true }).catch(() => undefined); }
+	await writeFileAtomically(file, JSON.stringify({ ...header, cwd: currentCwd }) + (nl < 0 ? "\n" : transcript.slice(nl)));
 }
 function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	const script = process.argv[1], isBunVirtual = script !== undefined && (script.startsWith("/$bunfs/root/") || /(?:^|[\\/])(?:~BUN|%7EBUN)(?:[\\/]|$)/iu.test(script));
@@ -316,7 +322,7 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 				return;
 			}
 			const event = record as JsonAgentSessionEvent;
-			if (event.type === "agent_start" || event.type === "turn_start") { result.activityObserved = true; clearTimers("startup"); if (!stopping) setPhase("running"); }
+			if (event.type === "agent_start" || event.type === "turn_start") { result.activityObserved = true; clearTimers("startup"); if (!stopping) { setPhase("running"); for (const msg of control?.drainBufferedSteers() ?? []) void attempt.steer?.(msg).catch(() => undefined); } }
 			else if (event.type === "message_update") { const t = event.assistantMessageEvent?.type; if (t === "thinking_delta" || t === "text_delta") emit({ kind: t === "thinking_delta" ? "thinking" : "text" }); }
 			else if (event.type === "tool_execution_start") { result.activityObserved = true; recordReferencedFiles(referencedFiles, event.args); emit({ kind: "tool_start", toolName: event.toolName, args: event.args }); }
 			else if (event.type === "tool_execution_end") {
@@ -390,7 +396,11 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
 			if (signal?.aborted || control?.isStopRequested()) await attempt.stop(control?.getStopMessage());
-			else proc.stdin?.write(JSON.stringify({ id: "initial-prompt", type: "prompt", message: asPlainTextPrompt(options.prompt) }) + "\n");
+			else {
+				const buffered = control?.drainBufferedSteers() ?? [];
+				const initialPrompt = buffered.length ? `${options.prompt}\n\nMid-run steering updates (apply these immediately; they supersede conflicting earlier instructions):\n${buffered.map((m) => `- ${m}`).join("\n")}` : options.prompt;
+				proc.stdin?.write(JSON.stringify({ id: "initial-prompt", type: "prompt", message: asPlainTextPrompt(initialPrompt) }) + "\n");
+			}
 			await processClosed; return result;
 		} finally { if (token !== undefined) control?.detach(token); }
 	} finally {

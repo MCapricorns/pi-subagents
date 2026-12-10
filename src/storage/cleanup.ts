@@ -205,7 +205,13 @@ export function formatBytes(bytes: number): string {
 }
 
 // --- Unified fail-closed cleanup sweeps ---
-const sweepManagedRoot = (root: string, now: number, keep?: (p: string) => boolean, keepRes?: (p: string) => boolean) => {
+const sweepManagedRoot = (root: string, now: number, keep?: (p: string) => boolean, keepRes?: (p: string) => boolean, bestEffortOnly = false) => {
+	if (bestEffortOnly) {
+		bestEffort(() => sweepProjectTempDirs(root, { now }));
+		bestEffort(() => sweepProjectDurableDirs(root, { keep, now }));
+		let freed = 0; bestEffort(() => { freed = sweepProjectResultArtifacts(root, { now, keep: keepRes }); });
+		return freed;
+	}
 	sweepProjectTempDirs(root, { now }); sweepProjectDurableDirs(root, { keep, now }); return sweepProjectResultArtifacts(root, { now, keep: keepRes });
 };
 export function cleanupLegacySubagentsRoot(cfg: string, now = Date.now()): number {
@@ -314,18 +320,16 @@ export async function runAutomaticCleanup(rt: { configPath: string } & CleanupRu
 	return { freedBytes: Math.max(0, freed + cleanupLegacySubagentsRoot(rt.configPath, now)), skipped: false };
 }
 export async function runStartupCleanup(rt: { configPath: string } & Pick<CleanupRuntime, "threads" | "swarmProjects" | "resultFiles">): Promise<void> {
-	noteAutomaticCleanupRun();
+	const now = Date.now();
+	noteAutomaticCleanupRun(now);
 	const root = getSubagentsRoot(rt.configPath);
-	try { if (!probeTrustedStorageRoot(root)) { cleanupLegacySubagentsRoot(rt.configPath); return; } } catch { return; }
+	try { if (!probeTrustedStorageRoot(root)) { bestEffort(() => cleanupLegacySubagentsRoot(rt.configPath, now)); return; } } catch { return; }
 	// Fail closed: read/prune recovery records before touching anything so an unreadable manifest aborts all deletions.
-	let ref: Set<string>;
-	try { ref = await referencedRecoveryPaths(rt.configPath, await pruneRecoveryRecords(rt.configPath)); } catch { return; }
-	removeLegacyThreadManifests(root);
-	bestEffort(() => sweepProjectTempDirs(root));
-	const claims = [...ref];
-	bestEffort(() => sweepProjectDurableDirs(root, { keep: (p) => claims.some((c) => isPathInside(p, c)) }));
-	bestEffort(() => sweepProjectResultArtifacts(root, { keep: (p) => rt.resultFiles?.has(p) === true }));
-	await pruneInactiveProjects(rt.configPath, root, rt.resultFiles?.size ? new Set([...ref, ...rt.resultFiles]) : ref, activeProjectDirs(rt.configPath, rt), Date.now());
-	bestEffort(() => cleanupLegacySubagentsRoot(rt.configPath));
+	let claimed: Set<string>;
+	try { claimed = await collectClaimed(rt.configPath, now); } catch { return; }
+	const keep = (p: string) => overlapsAnyPath(p, protectedPathsOf(rt, claimed));
+	sweepManagedRoot(root, now, keep, (p) => keep(p) || rt.resultFiles?.has(p) === true, true);
+	await pruneInactiveProjects(rt.configPath, root, rt.resultFiles?.size ? new Set([...claimed, ...rt.resultFiles]) : claimed, activeProjectDirs(rt.configPath, rt), now);
+	bestEffort(() => cleanupLegacySubagentsRoot(rt.configPath, now));
 }
 export function noteAutomaticCleanupRun(now = Date.now()): void { lastAutomaticCleanupAt = now; }

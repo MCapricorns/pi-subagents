@@ -1,5 +1,16 @@
 # Changelog
 
+## 7.0.29
+
+- **Reliable mid-run subagent & Swarm instruction steering:**
+  - Calibrate `<subagents>`, `<subagent_leases>`, `<swarm>`, and `subagent_message` / `swarm_post` tool `promptGuidelines` to state explicitly that children cannot see main's text replies — mid-run user instruction changes must be relayed via `subagent_message` or `swarm_post` in that turn instead of only replying in text.
+  - Buffer steering messages sent via `subagent_message` (or `@#id`) while a plain run is `queued` or `starting`: pre-launch steers are folded into the initial prompt and startup-window steers flush via RPC `steer` on `agent_start` / `turn_start` instead of rejecting early.
+  - Steer active `working` Swarm members live when `swarm_post` (or direct `@member` routing) targets them, reporting `steered @name`, updating auto-post tracking, and restoring steered posts back to `pendingInbox` if the steered turn fails or stops before completing (with automatic fallback to `queued` next-turn wake when steering is unavailable).
+  - Align `parseDirectMention` and `buildMentionSuggestions` so only addressable plain runs (`queued`, `running`, `completed` without an active lifecycle operation) are suggested and intercepted; `@#<failed|stopped>` passes through to main instead of swallowing the user's message.
+- **Dead & duplicate code cleanup and UTF-8 safety:**
+  - Remove unreachable `endedGeneration` guard and duplicate compaction tracking in `src/swarm/controller.ts` (reading `runtime.isCompacting` directly), and remove redundant idle/`!` checks in `index.ts` `onIdleInterrupt`.
+  - Consolidate shared helpers across layers: `writeFileAtomically` (reused by `fs.ts`, `git.ts`, `runner.ts`), `truncateUtf8Bytes` (reused by `git-read.ts`, `board.ts`, `panel.ts` — fixing multi-byte UTF-8 boundary slicing in `git_read`), `toolReply` + `THINKING_LEVELS` + `describeRoleModels` in `src/core/config.ts`, `recoveryPaths` returned by `stopThreads`, `LEADING_TOKEN_RE` shared between `mentions.ts` and `index.ts`, and `runStartupCleanup` unified onto `collectClaimed` + `overlapsAnyPath` while staying fail-closed.
+
 ## 7.0.28
 
 - **Interactive `Alt+S` control panel & signature diagnostics:**

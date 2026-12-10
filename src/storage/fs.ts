@@ -60,11 +60,23 @@ async function retryWinFs<T>(fn: () => Promise<T>, opts: { maxRetries?: number; 
 export const replaceManifestFile = (tmp: string, dest: string): Promise<void> => retryWinFs(() => rename(tmp, dest), { maxRetries: 5 });
 // Locks are released with retries: on Windows a just-written file can still be held briefly by antivirus or an indexer.
 const releaseFileLock = (lockPath: string): Promise<void> => retryWinFs(() => unlink(lockPath), { maxRetries: 3, delayMs: (i) => 10 * (i + 1) }).catch(ignore);
-export async function writeJsonAtomically(path: string, value: unknown): Promise<void> {
-	await ensureParent(path);
-	const tmp = `${path}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
-	try { await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8"); await replaceManifestFile(tmp, path); }
-	finally { await rm(tmp, { force: true }).catch(ignore); }
+export async function writeFileAtomically(destPath: string, data: string | Uint8Array): Promise<void> {
+	await ensureParent(destPath);
+	const tmp = `${destPath}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
+	try {
+		if (typeof data === "string") await writeFile(tmp, data, "utf8");
+		else await writeFile(tmp, data);
+		await replaceManifestFile(tmp, destPath);
+	} finally { await rm(tmp, { force: true }).catch(ignore); }
+}
+export const writeJsonAtomically = (path: string, value: unknown): Promise<void> =>
+	writeFileAtomically(path, `${JSON.stringify(value, null, 2)}\n`);
+export function truncateUtf8Bytes(text: string, maxBytes: number): { text: string; truncated: boolean; bytes: number } {
+	const buf = Buffer.from(text, "utf8"), limit = Math.max(0, Math.floor(maxBytes));
+	if (buf.length <= limit) return { text, truncated: false, bytes: buf.length };
+	let end = limit;
+	while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+	return { text: buf.subarray(0, end).toString("utf8"), truncated: true, bytes: end };
 }
 
 export const currentBootId = (now = Date.now()): number => Math.round(now - uptime() * 1_000);

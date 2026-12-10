@@ -223,11 +223,14 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		});
 		return { runId, stoppedLabel: `#${runId} ${thread.agentName}${wasQ ? " (queued)" : wasSettle ? " (already finished; result kept)" : wasAct ? "" : ` (${prev})`}`, retainedId, pendingId, stoppedResult };
 	}));
+	const completionResults = outcomes.flatMap((o) => (o.stoppedResult ? [o.stoppedResult] : []));
+	const recoveryPaths = completionResults.filter((r) => r.integrationStatus === "retained").flatMap((r) => [r.integrationPatchPath, r.integrationWorktreePath].filter((v): v is string => Boolean(v)));
 	return {
 		stopped: outcomes.map((o) => o.stoppedLabel), stoppedIds: outcomes.map((o) => o.runId),
 		retainedIntegration: outcomes.flatMap((o) => (o.retainedId ? [o.retainedId] : [])),
 		pendingIntegration: outcomes.flatMap((o) => (o.pendingId ? [o.pendingId] : [])),
-		completionResults: outcomes.flatMap((o) => (o.stoppedResult ? [o.stoppedResult] : [])),
+		completionResults,
+		recoveryPaths,
 	};
 }
 

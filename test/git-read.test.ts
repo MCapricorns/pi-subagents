@@ -164,6 +164,20 @@ describe("formatGitReadOutput", () => {
 		const truncatedBytes = formatGitReadOutput(wide);
 		assert.match(truncatedBytes, /\[Output truncated to 51200 bytes/u);
 	});
+
+	it("truncates >50 KiB single-line multi-byte UTF-8 without splitting characters into U+FFFD", () => {
+		// 51200 % 3 === 2, so slicing raw bytes at 51200 lands mid-character.
+		const multiByte = "你".repeat(20_000);
+		const truncated = formatGitReadOutput(multiByte);
+		assert.equal(truncated.includes("\uFFFD"), false, "no replacement character on UTF-8 boundary");
+		assert.match(truncated, /\[Output truncated to 51198 bytes of 60000 bytes/u);
+
+		// 1-byte prefix + 4-byte emoji also lands mid-character at 51200.
+		const emojiLine = "a" + "😀".repeat(15_000);
+		const truncatedEmoji = formatGitReadOutput(emojiLine);
+		assert.equal(truncatedEmoji.includes("\uFFFD"), false, "no replacement character on 4-byte emoji boundary");
+		assert.match(truncatedEmoji, /\[Output truncated to 51197 bytes of 60001 bytes/u);
+	});
 });
 
 describe("runReadOnlyGit", () => {

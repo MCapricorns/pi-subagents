@@ -81,9 +81,9 @@ Plain subagent runs never delegate, commit, push, or release. Finished runs keep
 | --- | --- |
 | `subagent({ agent, task })` / `subagent({ tasks })` | Launch one run or up to five independent runs in parallel (`wait: true` returns on first completion in interactive sessions; `swarm: false` disables auto-escalation) |
 | `subagent_status({ id? })` | Inspect live progress, result file, session, and worktree status (omit `id` to list all) |
-| `subagent_message({ id, message })` | Steer a running subagent or send a follow-up to a finished one (preserves source isolation mode) |
+| `subagent_message({ id, message })` | Steer an active (running or queued/starting) subagent, or send a follow-up to a finished one (preserves source isolation mode) |
 | `swarm({ action })` | Control Swarm mode: `start`, `title`, `add` (single, 1–5 sharded `tasks`, or warm `fork`), `models`, `model` (`resume: true`), `retire`, `channel`, `status`, `end` (`summary`, `force`) |
-| `swarm_post({ text, channel? })` | Post to the shared board; `@name`, `@#channel`, or `@all` wake targets (warns on unknown/retired targets; CJK-adjacent safe) |
+| `swarm_post({ text, channel? })` | Post to the shared board; `@name`, `@#channel`, or `@all` wake idle targets and steer working members live (warns on unknown/retired targets; CJK-adjacent safe) |
 | `swarm_board({ since?, seqs?, channel?, from?, tail?, limit? })` | Read or filter board history on demand — no polling needed |
 | `swarm_spawn({ name, role?, brief, isolation? })` | Available to top-level Swarm workers to spawn bounded depth-1 helpers in the same Swarm |
 | `git_read({ args })` | Read-only shell-free Git inspection automatically provided to `researcher` and `verifier` runs |
@@ -97,7 +97,7 @@ While runs or a Swarm are active, type a leading `@target` directly in the Pi pr
 | `@verifier check the edge cases` | Posts to the Swarm board and wakes `@verifier` (also matches shard group prefixes like `@audit`) |
 | `@all wrap up current checks` | Broadcasts to all active Swarm members on `#main` |
 | `@#backend pause migrations` | Posts to active Swarm channel `#backend` and wakes its subscribers |
-| `@#12 also cover empty input` | Steers running plain run `#12`, or continues completed run `#12` via `subagent_message` |
+| `@#12 also cover empty input` | Steers running or queued plain run `#12`, or continues completed run `#12` via `subagent_message` |
 | `@main summarize what landed` | Strips `@main` and sends the message directly to the main model |
 
 Paths like `@src/index.ts`, unknown names, or bare `@mentions` without a message pass through to Pi untouched.

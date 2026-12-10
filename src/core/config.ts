@@ -9,7 +9,7 @@ import { errnoCode, withManifestMutation, writeJsonAtomically } from "../storage
 const CONFIG_VERSION = 2;
 export const BUILTIN_AGENT_NAMES = ["researcher", "worker"] as const;
 export type AgentName = (typeof BUILTIN_AGENT_NAMES)[number];
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export const DEFAULT_THINKING_LEVEL: ThinkingLevel = "medium", VERIFIER_FOLLOW_MAIN = "main";
 export const DEFAULT_MAX_RESULT_LINES = 120, DEFAULT_IDLE_TIMEOUT_SEC = 1800;
@@ -169,6 +169,26 @@ export function buildModelPickerItems(o: { models: readonly Pick<Model<Api>, "pr
 	}
 	return items;
 }
+
+export function describeRoleModels(config: SubagentsConfig, ctx: ModelContext, models = availableModelsInScope(ctx)): Array<{ role: AgentName | "verifier"; label: string; text: string; unavailable: boolean; unavailableRef?: string; unavailableReason?: "verifier" | "worker" }> {
+	const entries: Array<{ role: AgentName | "verifier"; label: string; text: string; unavailable: boolean; unavailableRef?: string; unavailableReason?: "verifier" | "worker" }> = [];
+	for (const role of BUILTIN_AGENT_NAMES) {
+		const r = resolveRoleModel(config, role, ctx, models);
+		if (r.unavailableSelectedRef) entries.push({ role, label: role, text: `${r.unavailableSelectedRef} [unavailable] — ${unavailableModelHint(r.unavailableSelectedRef, ctx)}`, unavailable: true, unavailableRef: r.unavailableSelectedRef });
+		else entries.push({ role, label: role, text: `${r.ref ?? "Pi default"}${config[role].model ? "" : " (follows main)"} · thinking ${r.thinkingLevel}`, unavailable: false });
+	}
+	const v = resolveVerifierModel(config, ctx, models);
+	if (v.unavailableSelectedRef) entries.push({ role: "verifier", label: "verifier (Swarm)", text: `${v.unavailableSelectedRef} [unavailable${v.unavailableReason === "worker" ? ", follows worker" : ""}] — ${unavailableModelHint(v.unavailableSelectedRef, ctx)}`, unavailable: true, unavailableRef: v.unavailableSelectedRef, unavailableReason: v.unavailableReason });
+	else {
+		const src = v.modelSource === "worker" ? " (follows worker)" : v.modelSource === "main" ? " (follows main)" : "";
+		entries.push({ role: "verifier", label: "verifier (Swarm)", text: `${v.ref ?? "Pi default"}${src} · thinking ${v.thinkingLevel}${v.thinkingSource === "strongest" ? " (strongest)" : ""}`, unavailable: false });
+	}
+	return entries;
+}
+
+export const toolReply = <T>(text: string, details: T, isError = false) => ({
+	content: [{ type: "text" as const, text }], details, ...(isError ? { isError: true as const } : {}),
+});
 
 // --- Shared TypeBox parameter shorthands ---
 export const stringEnum = <const T extends readonly string[]>(values: T, options?: { description?: string; default?: T[number] }) => Type.Unsafe<T[number]>(StringEnum(values, options));

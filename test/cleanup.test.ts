@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { acquireDirectoryOccupancyLock, currentBootId, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, isPathInside, sweepProjectDurableDirs, sweepProjectTempDirs, withFileLock, writeResultArtifact } from "../src/storage/fs.ts";
-import { cleanupLegacySubagentsRoot, formatBytes, getRecoveryManifestPath, measureDurableUsage, measureStorageUsage, noteAutomaticCleanupRun, persistRecoveryRecords, PROJECT_ROOT_MAX_AGE_MS, pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS, runAutomaticCleanup, runStorageCleanup } from "../src/storage/cleanup.ts";
+import { cleanupLegacySubagentsRoot, formatBytes, getRecoveryManifestPath, measureDurableUsage, measureStorageUsage, noteAutomaticCleanupRun, persistRecoveryRecords, PROJECT_ROOT_MAX_AGE_MS, pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS, runAutomaticCleanup, runStartupCleanup, runStorageCleanup } from "../src/storage/cleanup.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { emptyUsage, type SingleResult } from "../src/core/monitor.ts";
 import { RunControl } from "../src/agents/runner.ts";
@@ -633,6 +633,52 @@ describe("automatic cleanup", () => {
 			assert.equal(existsSync(activeResult), true, "/subagents-cleanup keeps non-settled thread result files");
 			assert.equal(existsSync(protectedResult), false, "/subagents-cleanup reclaims settled thread result files");
 			await runtime.shutdown();
+		});
+	});
+
+	it("runStartupCleanup fails closed on corrupt manifests and protects overlapping recovery/active paths", async () => {
+		await fixture(async (configPath, cwd) => {
+			// Missing storage root exits cleanly without throwing.
+			await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
+
+			const projectRoot = getProjectRoot(configPath, cwd);
+			const deadSession = join(projectRoot, "sessions", "pi-subagent-session-dead-startup");
+			const activeSession = join(projectRoot, "sessions", "pi-subagent-session-active-startup");
+			const recoveryGroup = join(projectRoot, "worktrees", "pi-subagent-worktree-startup-rec");
+			await mkdir(deadSession, { recursive: true });
+			await mkdir(activeSession, { recursive: true });
+			await mkdir(join(recoveryGroup, "worktree"), { recursive: true });
+			await writeFile(join(deadSession, "owner.json"), JSON.stringify({ pid: 999_999, createdAt: 0 }));
+			await writeFile(join(activeSession, "owner.json"), JSON.stringify({ pid: 999_999, createdAt: 0 }));
+			await writeFile(join(recoveryGroup, "owner.json"), JSON.stringify({ pid: 999_999, createdAt: 0 }));
+			await writeFile(join(recoveryGroup, "changes.patch"), "diff\n");
+
+			// Corrupt recovery manifest must abort all deletions.
+			await writeFile(getRecoveryManifestPath(configPath), "{corrupt");
+			await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
+			assert.equal(existsSync(deadSession), true, "dead session untouched when recovery manifest is corrupt");
+
+			// Valid recovery record + active thread protect overlapping paths while reclaiming unclaimed dead dirs.
+			await rm(getRecoveryManifestPath(configPath), { force: true });
+			await persistRecoveryRecords(configPath, [{
+				durableId: "startup-rec-1",
+				runId: 1,
+				createdAt: Date.now(),
+				integrated: false,
+				worktreePath: join(recoveryGroup, "worktree"),
+				patchPath: join(recoveryGroup, "changes.patch"),
+				error: "conflict",
+			}]);
+			const active = thread(1, "running", activeSession);
+			active.cwd = cwd;
+			await runStartupCleanup({
+				configPath,
+				threads: new Map([[1, active]]),
+				swarmProjects: new Set(),
+			});
+			assert.equal(existsSync(deadSession), false, "unclaimed dead session is swept on startup");
+			assert.equal(existsSync(activeSession), true, "active thread session is protected via overlapsAnyPath");
+			assert.equal(existsSync(recoveryGroup), true, "claimed recovery worktree group is protected");
 		});
 	});
 });

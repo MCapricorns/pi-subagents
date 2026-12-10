@@ -1,12 +1,12 @@
 /** Process-tree termination, bounded Git command runner, and detached Git worktree isolation. */
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, symlinkSync } from "node:fs";
-import { copyFile, mkdir, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, realpath, rm, stat, unlink } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	acquireDirectoryOccupancyLock, comparablePath, createOwnedTempDir, errorMessage, ignore, isPathInside,
-	replaceManifestFile, withKeyedQueue, WORKTREE_DIR_PREFIX, type DirectoryOccupancyLock,
+	withKeyedQueue, WORKTREE_DIR_PREFIX, writeFileAtomically, type DirectoryOccupancyLock,
 } from "./fs.ts";
 
 export type IsolationMode = "shared" | "worktree";
@@ -207,10 +207,7 @@ export async function createWorktreeIsolation(cwd: string, options: { runner?: C
 			try {
 				await runGit(runner, worktreePath, ["-c", "core.safecrlf=false", "add", "-N", "--", "."], `Collecting untracked files in isolated worktree ${worktreePath}`);
 				const diff = await runGit(runner, worktreePath, ["-c", "diff.suppressBlankEmpty=false", "-c", "diff.ignoreSubmodules=none", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--no-relative", "--submodule=short", "-O/dev/null", "-U3", head, "--"], `Collecting isolated changes from ${worktreePath}`);
-				if ((hadChanges = diff.stdout.length > 0)) {
-					const tmp = `${patchPath}.${process.pid}.${Date.now()}.tmp`;
-					try { await writeFile(tmp, diff.stdout); await replaceManifestFile(tmp, patchPath); } finally { await rm(tmp, { force: true }).catch(ignore); }
-				}
+				if ((hadChanges = diff.stdout.length > 0)) await writeFileAtomically(patchPath, diff.stdout);
 				const err = await withRepoLock(t.originalRoot, async () => {
 					if (hadChanges) {
 						const idx = resolve(t.originalRoot, (await runGit(runner, t.originalRoot, ["rev-parse", "--git-path", "index"], `Resolving index path for ${t.originalRoot}`)).stdout.toString("utf8").trim());

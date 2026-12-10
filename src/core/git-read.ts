@@ -3,7 +3,7 @@ import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { errorMessage } from "../storage/fs.ts";
+import { errorMessage, truncateUtf8Bytes } from "../storage/fs.ts";
 import { commandFailure, GIT_HARDENED_CONFIG, PLATFORM_GIT_CONFIG, runCommand, SANITIZED_GIT_ENV, type CommandResult, type CommandRunner } from "../storage/git.ts";
 
 export const RESEARCHER_GIT_TOOL_NAME = "git_read";
@@ -90,9 +90,9 @@ export function formatGitReadOutput(raw: string): string {
 		if (kept.length >= MAX_LINES || keptBytes + b > MAX_BYTES) break;
 		kept.push(line); keptBytes += b;
 	}
-	return kept.length
-		? `${kept.join("\n")}\n\n[Output truncated to ${kept.length} of ${lines.length} lines (${keptBytes} of ${totalBytes} bytes); narrow with pathspecs, --stat, or -n.]`
-		: `${Buffer.from(raw, "utf8").subarray(0, MAX_BYTES).toString("utf8")}\n\n[Output truncated to ${MAX_BYTES} bytes of ${totalBytes} bytes; narrow with pathspecs, --stat, or -n.]`;
+	if (kept.length) return `${kept.join("\n")}\n\n[Output truncated to ${kept.length} of ${lines.length} lines (${keptBytes} of ${totalBytes} bytes); narrow with pathspecs, --stat, or -n.]`;
+	const clipped = truncateUtf8Bytes(raw, MAX_BYTES);
+	return `${clipped.text}\n\n[Output truncated to ${clipped.bytes} bytes of ${totalBytes} bytes; narrow with pathspecs, --stat, or -n.]`;
 }
 
 export async function runReadOnlyGit(o: { args: readonly string[]; cwd: string; signal?: AbortSignal; runner?: CommandRunner }): Promise<string> {
