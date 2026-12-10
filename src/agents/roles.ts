@@ -151,7 +151,7 @@ function delegationBody(agents: AgentConfig[], o: { codemodeMode?: CodemodeMode;
 		"Main owns the plan, review, final checks, and the answer. Read each result file as soon as it arrives (don't wait for siblings)"
 			+ (hasW ? '; treat worker "done" as a handoff, not approval — verify the diff, callers, acceptance criteria, and check evidence.' : ".")
 			+ " Reuse child findings and passing checks while code is unchanged; never redo or re-delegate finished work.",
-		"Prefer `subagent_message` to steer a running child or send fixes to a completed run (reuses its session) instead of restarting. Children cannot see your text replies: whenever the user adds, changes, or corrects instructions for a live run, call `subagent_message` in that turn instead of acknowledging in text alone. Check failures with `subagent_status` before re-briefing or taking over.",
+		"Prefer `subagent_message` to steer a running child or send fixes to a completed run (reuses its session) instead of restarting. Children cannot see your text replies: whenever you or the user add, change, or correct direction for a live run, call `subagent_message` in that turn instead of replying in text alone. Check failures with `subagent_status` before re-briefing or taking over.",
 	];
 	return `## Subagent orchestration\n\n### Roles\n${agents.map(formatCatalogEntry).join("\n")}\n\n### When to dispatch\n${bullets(when)}\n\n### Briefs and execution\n${bullets(execution)}\n\n### Review and finish\n${bullets(review)}`;
 }
@@ -165,7 +165,7 @@ export function installDelegationSections(
 	const activeLines = active.slice(0, MAX_CONCURRENT_SUBAGENTS).map(leaseLine);
 	if (active.length > MAX_CONCURRENT_SUBAGENTS) { const extra = active.length - MAX_CONCURRENT_SUBAGENTS; activeLines.push(`- … ${extra} more active lease${extra === 1 ? "" : "s"} omitted; inspect subagent_status before choosing disjoint work`); }
 	const activeLeases = activeLines.join("\n"), recent = all.filter(isSettledLease).slice(-MAX_CONCURRENT_SUBAGENTS).map(leaseLine).join("\n");
-	const leases = !activeLeases && !recent ? "" : [formatDispatchSlots(available), ...(activeLeases ? [`Running subagents (leave their files alone; they cannot see your text replies — relay mid-run user changes via subagent_message):\n${activeLeases}`] : []), ...(recent ? [`Finished recently (reuse via subagent_status; don't redo):\n${recent}`] : [])].join("\n");
+	const leases = !activeLeases && !recent ? "" : [formatDispatchSlots(available), ...(activeLeases ? [`Running subagents (leave their files alone; they cannot see your text replies — send mid-run changes or direction via subagent_message):\n${activeLeases}`] : []), ...(recent ? [`Finished recently (reuse via subagent_status; don't redo):\n${recent}`] : [])].join("\n");
 	const stable = agents.length ? delegationBody(agents, options) : "";
 	if (stable) sections[DELEGATION_SECTION] = stable; else delete sections[DELEGATION_SECTION];
 	if (leases) sections[DELEGATION_LEASE_SECTION] = leases; else delete sections[DELEGATION_LEASE_SECTION];

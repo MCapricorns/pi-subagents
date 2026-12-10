@@ -461,9 +461,9 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			}
 			if ((opts.suppressWakeFrom && fromName === normalizeMemberName(opts.suppressWakeFrom)) || suppressingWorktreeSenders.has(fromName)) { if (sender?.isolation === "worktree" || suppressingWorktreeSenders.has(fromName)) suppressedSeqs.add(post.seq); continue; }
 			if (sender && sender.name !== opts.flushSender && sender.isolation === "worktree" && isActiveState(sender.state)) {
-				const urgentCoord = /\[blocked\]/iu.test(post.text) && (post.all || post.mentions.includes("coordinator"));
-				if (urgentCoord) coordinatorTriggers.push(post);
-				if ((!urgentCoord || post.all || post.channelMentions.length > 0 || post.mentions.some((m) => m !== "coordinator")) && !sender.deferredWakePosts.some((e) => e.seq === post.seq)) sender.deferredWakePosts.push(post);
+				const immediateCoord = (post.all || post.mentions.includes("coordinator")) && (/\[blocked\]/iu.test(post.text) || !/\[done\]/iu.test(post.text));
+				if (immediateCoord) coordinatorTriggers.push(post);
+				if ((!immediateCoord || post.all || post.channelMentions.length > 0 || post.mentions.some((m) => m !== "coordinator")) && !sender.deferredWakePosts.some((e) => e.seq === post.seq)) sender.deferredWakePosts.push(post);
 				continue;
 			}
 			const targetsCoordinator = fromName !== "coordinator" && (post.all || post.mentions.includes("coordinator") || post.channelMentions.length > 0);
@@ -475,7 +475,7 @@ export function createSwarmController(pi: ExtensionAPI, runtime: SubagentRuntime
 			if (targetsCoordinator) {
 				coordinatorTriggers.push(post);
 				const verifiers = activeVerifiers();
-				if (sender?.role === "worker" && verifiers.length > 0 && !/\[blocked\]/iu.test(post.text) && !post.mentions.some((m) => verifiers.some((v) => matchesMemberTarget(m, v)))) {
+				if (sender?.role === "worker" && verifiers.length > 0 && /\[done\]/iu.test(post.text) && !/\[blocked\]/iu.test(post.text) && !post.mentions.some((m) => verifiers.some((v) => matchesMemberTarget(m, v)))) {
 					coordinatorNotes.push(`Note: @${sender.name} tagged @coordinator directly on #${post.seq} without tagging @${verifiers[0]}. Tag @${verifiers[0]} via swarm_post to review inside the Swarm (or verify directly and pass force: true to end).`);
 				} else if (sender && isVerifier(sender) && /\[done\]/iu.test(post.text)) coordinatorNotes.push(`Note: verifier @${sender.name} posted [done] on #${post.seq}. When all work is verified, call swarm({ action: "end", summary: "<summary>" }) before your final answer.`);
 			}

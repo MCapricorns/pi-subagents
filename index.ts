@@ -65,7 +65,7 @@ export default function (pi: ExtensionAPI): void {
 		const details = msg.details as { totals?: string; resultFiles?: string[] } | undefined, body = cleanDisplayText(String(msg.content ?? "")).trimEnd(), files = details?.resultFiles ?? [];
 		return new Text([theme.fg("toolTitle", theme.bold("subagent result")), ...(body ? [body] : []), ...(details?.totals ? [theme.fg("dim", `Totals: ${details.totals}`)] : []), ...(opts.expanded ? files.flatMap((p) => ["", theme.fg("dim", `--- ${p} ---`), readResultPreview(p)]) : files.length ? [theme.fg("dim", "(Ctrl+O for full output)")] : [])].join("\n"), 0, 0);
 	});
-	renderPlain("swarm-wake", "swarm board", "toolTitle"); renderPlain("swarm-stall", "swarm alert", "warning"); renderPlain("swarm-cancelled", "swarm cancelled", "warning");
+	renderPlain("subagent-message", "subagent message", "toolTitle"); renderPlain("swarm-wake", "swarm board", "toolTitle"); renderPlain("swarm-stall", "swarm alert", "warning"); renderPlain("swarm-cancelled", "swarm cancelled", "warning");
 
 	const dispatchCore = createDispatchCore(runtime), swarm = createSwarmController(pi, runtime, dispatchCore);
 	registerSubagentTool(pi, runtime, dispatchCore, { escalate: createSwarmEscalator(swarm, { userGoal: () => lastUserRequest }) });

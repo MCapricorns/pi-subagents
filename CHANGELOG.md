@@ -1,5 +1,12 @@
 # Changelog
 
+## 7.0.30
+
+- **Full bidirectional communication (Main ↔ Child and Sibling ↔ Sibling):**
+  - Add a minimal child-only extension (`src/agents/child-messaging.ts`) wired over a per-launch nonce-authenticated RPC bridge (`PI_SUBAGENT_BRIDGE_TOKEN`) for plain subagents: children can call `subagent_message({ to: "main", message })` to message and wake main mid-run (compaction-safe and suppression-guarded during cancellation/branch switching), `subagent_message({ to: "peers" })` to list live sibling runs, and `subagent_message({ to: "#<id>", message })` to steer a live sibling directly (with an isolated-worktree notice when applicable). Untrusted child interactive dialogs remain cancelled.
+  - Allow active Swarm `worktree` members' non-`[done]` `@coordinator` posts (questions, clarifications, progress) to wake main immediately for live two-way guidance while keeping `[done]` handoffs and peer/verifier wakeups deferred until clean worktree integration; restrict the "tagged `@coordinator` without `@verifier`" reminder to `[done]` posts.
+  - Broaden mid-run steering guidance in `<subagents>`, `<subagent_leases>`, `<swarm>`, and `subagent_message` / `swarm_post` `promptGuidelines` to cover both user requirement changes and main's own feedback or course corrections.
+
 ## 7.0.29
 
 - **Reliable mid-run subagent & Swarm instruction steering:**

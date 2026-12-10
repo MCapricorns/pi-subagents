@@ -75,13 +75,13 @@ One-command read-only health check covering:
 | `worker` | Main model's active tools — adapts to normal mode, `codemode: "on"`, and `codemode: "only"` | Status, changes, checks run, notes |
 | `verifier` *(Swarm)* | Strictly read-only (`read`, `grep`, `find`, `ls`, `git_read`); defaults to Worker's model at strongest thinking | Defect critique (`@author`) or `[done]` sign-off |
 
-Plain subagent runs never delegate, commit, push, or release. Finished runs keep their session so corrections continue the same run via `subagent_message` instead of starting over, and save their full output to disk (press **Ctrl+O** on the result message to expand).
+Plain subagent runs never delegate, commit, push, or release, yet support full bidirectional messaging (main ↔ child and sibling ↔ sibling) via `subagent_message`. Finished runs keep their session so corrections continue the same run via `subagent_message` instead of starting over, and save their full output to disk (press **Ctrl+O** on the result message to expand).
 
 | Tool | Purpose |
 | --- | --- |
 | `subagent({ agent, task })` / `subagent({ tasks })` | Launch one run or up to five independent runs in parallel (`wait: true` returns on first completion in interactive sessions; `swarm: false` disables auto-escalation) |
 | `subagent_status({ id? })` | Inspect live progress, result file, session, and worktree status (omit `id` to list all) |
-| `subagent_message({ id, message })` | Steer an active (running or queued/starting) subagent, or send a follow-up to a finished one (preserves source isolation mode) |
+| `subagent_message({ id, message })` | Main → child: steer an active (running or queued/starting) subagent, or continue a finished one; inside plain children, `subagent_message({ to: "main" \| "peers" \| "#<id>", message? })` messages main, lists live siblings, or steers a live sibling |
 | `swarm({ action })` | Control Swarm mode: `start`, `title`, `add` (single, 1–5 sharded `tasks`, or warm `fork`), `models`, `model` (`resume: true`), `retire`, `channel`, `status`, `end` (`summary`, `force`) |
 | `swarm_post({ text, channel? })` | Post to the shared board; `@name`, `@#channel`, or `@all` wake idle targets and steer working members live (warns on unknown/retired targets; CJK-adjacent safe) |
 | `swarm_board({ since?, seqs?, channel?, from?, tail?, limit? })` | Read or filter board history on demand — no polling needed |
@@ -106,7 +106,7 @@ Paths like `@src/index.ts`, unknown names, or bare `@mentions` without a message
 
 - **Automatic or manual start:** In interactive sessions, any `subagent` call that would leave 3+ runs live automatically escalates to Swarm mode (using your latest request as the goal and creating plan threads `T1`, `T2`, ...). Start manually anytime with `/swarm <goal>` or `swarm({ action: "start", ... })`.
 - **Full tool freedom with write-lease safety:** Main keeps all workspace, shell, `codemode`, MCP, `subagent*`, and `swarm*` tools active without mutating toolsets. Only colliding edits to files currently leased by an active worker are blocked (covering both direct edits and nested `codemode` `tools.edit`/`tools.write` calls).
-- **Reliable shared board & inbox:** Every member maintains a real per-member unread inbox (`pendingInbox` + `deliveredSeqs`), so own posts, unrelated sibling chatter, truncated wakeup pages, and out-of-order worktree handoffs never drop messages or cause false `✉ N` badges. Worktree workers hold outbound peer/verifier wakeups and child board visibility until Git integration succeeds, so reviewers never inspect unapplied edits.
+- **Reliable shared board & inbox:** Every member maintains a real per-member unread inbox (`pendingInbox` + `deliveredSeqs`), so own posts, unrelated sibling chatter, truncated wakeup pages, and out-of-order worktree handoffs never drop messages or cause false `✉ N` badges. Worktree workers hold outbound `[done]` deliverables, peer/verifier wakeups, and child board visibility until Git integration succeeds (so reviewers never inspect unapplied edits), while mid-run `@coordinator` questions and `[blocked]` posts wake main immediately for live guidance.
 - **True Verifier Sign-off Gate:** A standing `@verifier` joins automatically whenever authors are added and cannot be retired while other members remain. Live status badges track verification state in `Alt+S` and `swarm({ action: "status" })`:
   - `○ unverified` — worker changes landed, not yet reviewed
   - `● verifying` — verifier is actively inspecting

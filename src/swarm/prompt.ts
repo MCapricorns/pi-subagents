@@ -34,7 +34,7 @@ export function buildSwarmCoordinatorSection(snapshot: SwarmPromptSnapshot, opti
 		'Add lean disjoint workers (`role: "worker"`, auto Git worktree). Every swarm keeps a nitpicking verifier (`role: "verifier"`, read-only, defaults to worker\'s strongest mode) — "verifier critiques, author fixes". One is auto-added with the first member when you skip it.',
 		"Write public, self-contained briefs with `Owned paths:`, acceptance criteria, checks, and who to `@mention` next (`@verifier` for workers, `@coordinator [done]` for verified sign-off).",
 		"Every member result lands on the shared board for all peers and `@verifier` to read and critique. Cite prior posts by `#seq`; treat `@name` as a wake doorbell, `@#channel` for subscribers, `@all` for everyone.",
-		"Members cannot see your text replies to the user: relay mid-run requirement changes immediately via `swarm_post` tagging `@name` (working members are steered live), never only in text.",
+		"Members cannot see your text replies to the user: send mid-run changes, feedback, or course corrections via `swarm_post` tagging `@name` (working members are steered live), never only in text.",
 		'Never poll `swarm_board` — Pi wakes you on `@coordinator`, `@all`, `@#channel`, or `[stall]`. Inspect one member with `swarm({ action: "status", name })` or selectable models with `swarm({ action: "models" })`.',
 		'Switch failed or quota-exhausted members in place with `swarm({ action: "model", name, model, resume: true })` (keeps retained session); retire finished members with `action: "retire"`.',
 		'Once `@verifier` approves all worker deliverables (or you verify directly with `force: true`), finish with `swarm({ action: "end", summary: "<summary>" })`, then answer the user.',

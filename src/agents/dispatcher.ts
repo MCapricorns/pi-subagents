@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { utimesSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { acquireDirectoryOccupancyLock, comparablePath, ensureSafeSubagentsRoot, errorMessage, getProjectRoot, resolveSessionArtifactPath } from "../storage/fs.ts";
 import { createWorktreeIsolation, WorktreeUnavailableError, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../storage/git.ts";
@@ -9,9 +10,10 @@ import { persistRecoveryRecords, recoveryRecordFromFinalization, runAutomaticCle
 import { DEFAULT_IDLE_TIMEOUT_SEC, loadConfig, resolveDispatchModelRoute, type SubagentsConfig, type ThinkingLevel } from "../core/config.ts";
 import { dispatchFailedResult, failedStartResult, formatTaskSummary, formatToolActivity, getResultError, isFailedResult, isModelLevelFailure, monitor, queuedResult, type SingleResult, type SubagentDetails } from "../core/monitor.ts";
 import { duplicatePhaseConflict, resolveAgentTools, type AgentConfig, type ThreadState } from "./roles.ts";
-import { RunControl, runWorker, type SubagentLiveEvent } from "./runner.ts";
+import { CHILD_MESSAGING_TOOL_NAME } from "./child-messaging.ts";
+import { RunControl, runWorker, type ChildBridgeReply, type ChildBridgeRequest, type SubagentLiveEvent } from "./runner.ts";
 import { clearThreadLease, findUnresolvedWriteOwner, findWriteScopeOwners, recordChildToolStart, waitForWriteOwners, writeOwnersToWait, type WriteOwner } from "./guard.ts";
-import { formatRuntimeCompletionBlock, safeNotify, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
+import { formatRuntimeCompletionBlock, parseExactRunId, safeNotify, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
 
 interface DispatchEnvironment { ctx: ExtensionContext; config: SubagentsConfig; agents: AgentConfig[] }
 export interface StartBackgroundOptions {
@@ -29,6 +31,7 @@ export interface DispatchCore {
 	makeDetails: (mode: "single" | "parallel") => (results: SingleResult[]) => SubagentDetails;
 }
 
+const CHILD_MESSAGING_EXTENSION_PATH = fileURLToPath(new URL("./child-messaging.ts", import.meta.url));
 const notifyDetail = (msg: string | undefined, fallback: string) => formatTaskSummary(msg?.trim() || fallback, 300, false);
 const formatWriteWait = (owners: readonly WriteOwner[]) => owners.map((o) => `#${o.id} (${o.path})`).join(", ");
 
@@ -75,10 +78,11 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 			const state: ThreadState = phase === "starting" ? "queued" : phase === "interrupting" || phase === "stopped" ? phase : "running";
 			thread.state = state; if (state !== "stopped") monitor.setStatus(runId, state);
 		});
+		const plainMessaging = !startOptions.suppressParentDelivery;
 		thread = {
 			id: runId, durableId: randomUUID(), agentName: agent.name, task, cwd: originalCwd, executionCwd, thinkingLevel, isolation,
 			// Remember whether the isolation mode was auto-assigned so a subagent_message follow-up can still fall back to shared.
-			automaticIsolation: startOptions.automaticIsolation === true,
+			automaticIsolation: startOptions.automaticIsolation === true, ...(plainMessaging ? { messagingEnabled: true } : {}),
 			state: "queued", control, generationCompletion: Promise.resolve(), lifecycleVersion: 0, elapsedMs: 0,
 			...(startOptions.resumeSession ?? {}), finalizeIsolation: async () => undefined,
 		};
@@ -200,12 +204,55 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 					thread.thinkingLevel = activeRoute.thinkingLevel; monitor.setModel(runId, activeRoute.agent.model); monitor.setThinking(runId, activeRoute.thinkingLevel);
 					let launchAgent = worktree ? withWorktreeSystemPrompt(activeRoute.agent, worktree) : activeRoute.agent;
 					if (startOptions.systemPromptSuffix?.trim()) launchAgent = { ...launchAgent, systemPrompt: `${launchAgent.systemPrompt.trimEnd()}\n\n${startOptions.systemPromptSuffix.trim()}` };
+					if (plainMessaging) {
+						launchAgent = { ...launchAgent, systemPrompt: `${launchAgent.systemPrompt.trimEnd()}\n\nCommunication: You are run #${runId}. Call \`subagent_message({ to: "main", message })\` to ask main for direction or report mid-run blockers, \`subagent_message({ to: "peers" })\` to list live sibling runs, or \`subagent_message({ to: "#<id>", message })\` to message a live sibling directly (never inside a script tool).` };
+					}
+					const extraExtensions = [...new Set([...(startOptions.extraExtensions ?? []), ...(plainMessaging ? [CHILD_MESSAGING_EXTENSION_PATH] : [])])];
+					const extraToolNames = [...new Set([...(startOptions.extraToolNames ?? []), ...(plainMessaging ? [CHILD_MESSAGING_TOOL_NAME] : [])])];
+					const onChildBridgeRequest = plainMessaging ? async (request: ChildBridgeRequest): Promise<ChildBridgeReply> => {
+						const rawTo = request.to.trim(), lower = rawTo.toLowerCase(), msg = request.message?.trim() ?? "";
+						if (lower === "peers") {
+							const peers = [...runtime.threads.values()]
+								.filter((t) => t.id !== runId && t.messagingEnabled && !t.retired && !t.lifecycleOperation && (t.state === "queued" || t.state === "running"))
+								.sort((a, b) => a.id - b.id)
+								.map((t) => ({ id: t.id, agent: t.agentName, state: t.state, isolation: t.isolation, task: formatTaskSummary(t.task, 80, false) }));
+							const text = peers.length ? peers.map((p) => `#${p.id} ${p.agent} (${p.state}, ${p.isolation}): ${p.task}`).join("\n") : "No other live sibling subagent runs.";
+							return { ok: true, text, details: { peers } };
+						}
+						if (lower === "main") {
+							if (!msg) return { ok: false, text: 'Message text is required when messaging "main".' };
+							if (!runtime.sessionActive || runtime.suppressCompletions || thread.retired || thread.lifecycleOperation === "stop") return { ok: false, text: "Parent session is not accepting child messages right now." };
+							runtime.sendChildMessage(
+								`Message from subagent #${runId} (${agent.name}):\n${msg}\n\nReply with subagent_message({ id: ${runId}, message: "..." }) if direction or correction is needed.`,
+								{ fromRunId: runId, fromAgent: agent.name },
+							);
+							return { ok: true, text: "Delivered to main." };
+						}
+						const targetId = parseExactRunId(rawTo);
+						if (targetId !== undefined) {
+							if (!msg) return { ok: false, text: "Message text is required when messaging a sibling run." };
+							if (targetId === runId) return { ok: false, text: `Cannot send a message to yourself (#${runId}).` };
+							const peer = runtime.threads.get(targetId);
+							if (!peer || !peer.messagingEnabled || peer.retired || peer.lifecycleOperation || (peer.state !== "running" && peer.state !== "queued")) {
+								return { ok: false, text: `Sibling run #${targetId} is not a live messageable sibling.` };
+							}
+							const worktreeNote = thread.isolation === "worktree" ? "\nNote: Sender is running in an isolated Git worktree; its uncommitted edits are not in the shared checkout yet." : "";
+							const steerText = `Message from sibling subagent #${runId} (${agent.name}):\n${msg}${worktreeNote}\nReply directly with subagent_message({ to: "#${runId}", message: "..." }) if needed.`;
+							try {
+								const receipt = await peer.control.steer(steerText);
+								peer.lastSteering = { ...receipt, message: formatTaskSummary(steerText, 160, false) };
+								return { ok: true, text: `Delivered to #${peer.id} (${peer.agentName}) · ${receipt.disposition}.`, details: { targetId: peer.id, disposition: receipt.disposition } };
+							} catch (error) { return { ok: false, text: `Could not deliver to #${peer.id}: ${errorMessage(error)}` }; }
+						}
+						return { ok: false, text: 'Invalid target. Use "main", "peers", or "#<id>" for a live sibling run.' };
+					} : undefined;
 					result = await runWorker({
 						defaultCwd: executionCwd, agent: launchAgent, resolveAgentBeforeLaunch: (c) => resolveAgentTools(c, runtime.getActiveTools(), runtime.getToolInfos()),
 						toolInfos: runtime.getToolInfos(), agentName, task, stdinText: startOptions.stdinText, cwd: executionCwd, thinkingLevel: activeRoute.thinkingLevel,
 						signal: sig, onLive, control, idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_SEC * 1_000, sessionRoot: sessionsRoot, scratchRoot: join(projectRoot, "tmp"),
-						...(startOptions.resumeSession ?? {}), ...(startOptions.extraExtensions ? { extraExtensions: startOptions.extraExtensions } : {}),
-						...(startOptions.extraToolNames ? { extraToolNames: startOptions.extraToolNames } : {}), ...(startOptions.env ? { env: { ...process.env, ...startOptions.env } } : {}),
+						...(startOptions.resumeSession ?? {}), ...(extraExtensions.length ? { extraExtensions } : {}),
+						...(extraToolNames.length ? { extraToolNames } : {}), ...(startOptions.env ? { env: { ...process.env, ...startOptions.env } } : {}),
+						...(onChildBridgeRequest ? { onChildBridgeRequest } : {}),
 					});
 				} catch (error) {
 					const msg = errorMessage(error);

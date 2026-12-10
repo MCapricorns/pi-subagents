@@ -1,4 +1,4 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "entry": ["index.ts", "src/core/hidden-console.cjs", "src/core/git-read.ts", "src/swarm/member-extension.ts", "test/*.test.ts"]
+  "entry": ["index.ts", "src/core/hidden-console.cjs", "src/core/git-read.ts", "src/agents/child-messaging.ts", "src/swarm/member-extension.ts", "test/*.test.ts"]
 }

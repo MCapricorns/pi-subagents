@@ -107,7 +107,7 @@ describe("subagent_status", () => {
 			assert.equal(message.executionMode, "parallel");
 			assert.doesNotMatch((message as any).promptSnippet ?? "", /outside codemode/u);
 			assert.doesNotMatch((message as any).description ?? "", /codemode/u);
-			assert.ok(Array.isArray((message as any).promptGuidelines) && (message as any).promptGuidelines.some((g: string) => /cannot see your text replies.*subagent_message/u.test(g)));
+			assert.ok(Array.isArray((message as any).promptGuidelines) && (message as any).promptGuidelines.some((g: string) => /cannot see your text replies.*you or the user.*subagent_message/u.test(g)));
 			assert.match((message as any).description ?? "", /running or queued\/starting child/u);
 			const waitDescription = (message as any).parameters?.properties?.wait?.description ?? "";
 			assert.match(waitDescription, /completed-run follow-up.*Ignored when steering a running child/u);

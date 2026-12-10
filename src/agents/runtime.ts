@@ -24,7 +24,7 @@ export interface SubagentThread {
 	thinkingLevel?: ThinkingLevel; isolation: IsolationMode; automaticIsolation?: boolean; worktree?: WorktreeIsolation; state: ThreadState;
 	control: RunControl; lastSteering?: SteeringReceipt & { message: string }; queueController?: AbortController;
 	generationCompletion: Promise<void>; lifecycleVersion: number; lifecycleOperation?: ThreadLifecycleOperation;
-	sessionId?: string; sessionDir?: string; elapsedMs: number; lastResult?: SingleResult; retired?: boolean; waitingFor?: string;
+	sessionId?: string; sessionDir?: string; elapsedMs: number; lastResult?: SingleResult; retired?: boolean; waitingFor?: string; messagingEnabled?: boolean;
 	finalizeIsolation: (result?: SingleResult) => Promise<WorktreeFinalization | undefined>;
 }
 export interface SubagentRuntime {
@@ -33,6 +33,7 @@ export interface SubagentRuntime {
 	discardCompletions: (preserveDeferred?: boolean) => void; deferPendingCompletions: () => number;
 	deferRunDelivery: (runId: number) => boolean; releaseRunDelivery: (runId: number) => void;
 	recordCancellation: (runIds: number[], stats?: string[]) => void; sendCompletionGroup: (items: CompletionMessageItem[]) => void;
+	sendChildMessage: (content: string, details: { fromRunId: number; fromAgent: string }) => void;
 	claimRunDelivery: (runId: number, route: "background" | "await") => void;
 	publishRunCompletion: (runId: number, item: CompletionMessageItem | (() => CompletionMessageItem), immediate: boolean) => void;
 	completeAwaitDelivery: (runIds: readonly number[]) => void; releaseAwaitToBackground: (runIds: readonly number[]) => void;
@@ -87,7 +88,7 @@ const invokeListeners = <T>(ls: Iterable<(a: T) => void>, a: T) => { for (const 
 // --- Runtime factory ---
 export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRuntime {
 	const backgroundQueue = new BackgroundTaskQueue();
-	let compactionInFlight = false, heldCompletions: CompletionMessageItem[] = [];
+	let compactionInFlight = false, heldCompletions: CompletionMessageItem[] = [], heldChildMessages: Array<{ content: string; details: { fromRunId: number; fromAgent: string } }> = [];
 	const runDeliveries = new Map<number, "background" | "await">(), deferredRuns = new Set<number>();
 	const retainedFlatSessions = new Map<string, { sessionDir: string; sessionId: string }>(), activeRunLocks = new Map<number, DirectoryOccupancyLock>();
 	const flatKey = (dir: string, id: string) => `${comparablePath(dir)}|${id}`;
@@ -107,7 +108,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			let display = true; if (stats) try { pi.appendEntry(CANCELLATION_STATS_ENTRY, stats); display = false; } catch {}
 			pi.sendMessage({ customType: "subagent-cancelled", content: `Parent cancellation stopped runs ${runIds.map((id) => `#${id}`).join(", ")}. Do not restart cancelled work unless the user requests it. Partial edits and retained integration artifacts may remain; inspect them only if continuing the task.`, display, details: { runIds } }, { deliverAs: "nextTurn", triggerTurn: false });
 		},
-		discardCompletions: (preserveDeferred = false) => { runtime.completionBatcher.dispose(); heldCompletions = []; runDeliveries.clear(); if (!preserveDeferred) deferredRuns.clear(); },
+		discardCompletions: (preserveDeferred = false) => { runtime.completionBatcher.dispose(); heldCompletions = []; heldChildMessages = []; runDeliveries.clear(); if (!preserveDeferred) deferredRuns.clear(); },
 		deferPendingCompletions: () => { const p = [...heldCompletions, ...runtime.completionBatcher.dispose()]; heldCompletions = []; sendNextTurn(p); return p.length; },
 		deferRunDelivery: (id) => (deferredRuns.has(id) ? false : (deferredRuns.add(id), true)),
 		releaseRunDelivery: (id) => { runDeliveries.delete(id); deferredRuns.delete(id); },
@@ -117,6 +118,11 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			if (compactionInFlight) { heldCompletions.push(...items); return; }
 			sendResultMessage(items, formatLiveActiveRunsFooter(), "steer", true);
 			notifyAny(items.find((e) => e.runId !== undefined)?.runId);
+		},
+		sendChildMessage: (content, details) => {
+			if (!runtime.sessionActive || runtime.suppressCompletions) return;
+			if (compactionInFlight) { heldChildMessages.push({ content, details }); return; }
+			pi.sendMessage({ customType: "subagent-message", content, display: true, details }, { deliverAs: "steer", triggerTurn: true });
 		},
 		claimRunDelivery: (id, route) => { runDeliveries.set(id, route); },
 		publishRunCompletion: (id, item, immediate) => {
@@ -151,7 +157,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			runtime.sessionActive = false;
 			const all = [...runtime.threads.values()], interrupting: SubagentThread[] = [];
 			for (const t of all) { if (t.lifecycleOperation === "settle") continue; t.lifecycleVersion++; t.lifecycleOperation = "stop"; if (!t.retired && isLiveState(t.state)) { interrupting.push(t); t.state = "stopped"; } }
-			runtime.completionBatcher.dispose(); heldCompletions = []; compactionInFlight = false; runtime.backgroundQueue.cancelAll();
+			runtime.completionBatcher.dispose(); heldCompletions = []; heldChildMessages = []; compactionInFlight = false; runtime.backgroundQueue.cancelAll();
 			await Promise.all([...interrupting.map((t) => t.control.stop("Parent session shut down").catch(() => undefined)), ...all.map((t) => t.generationCompletion?.catch(() => undefined)), runtime.backgroundQueue.waitForIdle()]);
 			await Promise.all(all.filter((t) => t.worktree && t.worktree.state === "active").map((t) => t.worktree!.discard().catch(() => undefined)));
 			const dels: Array<Promise<unknown>> = [
@@ -168,9 +174,20 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 		},
 	};
 	pi.on("session_before_compact", () => { compactionInFlight = true; });
-	const releaseHeld = () => { runtime.completionBatcher.flush(); compactionInFlight = false; if (!heldCompletions.length) return; const items = heldCompletions; heldCompletions = []; runtime.sendCompletionGroup(items); };
+	const releaseHeld = () => {
+		runtime.completionBatcher.flush(); compactionInFlight = false;
+		if (heldCompletions.length) { const items = heldCompletions; heldCompletions = []; runtime.sendCompletionGroup(items); }
+		if (heldChildMessages.length) { const msgs = heldChildMessages; heldChildMessages = []; for (const m of msgs) runtime.sendChildMessage(m.content, m.details); }
+	};
 	pi.on("session_compact", releaseHeld);
-	pi.on("session_compact_failed", (event) => { if (event?.aborted) { compactionInFlight = false; runtime.deferPendingCompletions(); return; } releaseHeld(); });
+	pi.on("session_compact_failed", (event) => {
+		if (event?.aborted) {
+			compactionInFlight = false; runtime.deferPendingCompletions();
+			if (heldChildMessages.length) { const msgs = heldChildMessages; heldChildMessages = []; if (runtime.sessionActive && !runtime.suppressCompletions) for (const m of msgs) pi.sendMessage({ customType: "subagent-message", content: m.content, display: true, details: m.details }, { deliverAs: "nextTurn", triggerTurn: false }); }
+			return;
+		}
+		releaseHeld();
+	});
 	runtime.completionBatcher = createCompletionBatcher<CompletionMessageItem>({ emit: runtime.sendCompletionGroup });
 	return runtime;
 }

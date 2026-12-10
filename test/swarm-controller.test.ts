@@ -270,9 +270,9 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 			assert.ok(body.length < 2_200, "swarm prompt section was " + body.length + " chars");
 			assert.doesNotMatch(body, /Non-Swarm tools .* are blocked/u);
 			assert.match(body, /All main tools stay usable/u);
-			assert.match(body, /Members cannot see your text replies.*swarm_post.*steered live/u);
+			assert.match(body, /Members cannot see your text replies.*changes, feedback, or course corrections.*swarm_post.*steered live/u);
 		}
-		assert.ok(Array.isArray(postTool.promptGuidelines) && postTool.promptGuidelines.some((g: string) => /cannot see your text replies.*swarm_post/u.test(g)));
+		assert.ok(Array.isArray(postTool.promptGuidelines) && postTool.promptGuidelines.some((g: string) => /cannot see your text replies.*you or the user.*swarm_post/u.test(g)));
 		assert.doesNotMatch(bodyOff, /never inside/u);
 		assert.match(bodyOn, /never inside `codemode`/u);
 		assert.match(bodyOnly, /Workspace tools run inside `codemode`.*never inside `codemode`/u);
@@ -1502,5 +1502,49 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		w1Turn3.options.onSettled?.(settledFail(w1Turn3, "process crashed"));
 		await settle();
 		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "worker-1")?.unread, 1, "failed steered turn restores steered post to pendingInbox");
+	});
+
+	it("wakes @coordinator immediately on mid-run non-[done] questions from active worktree workers while keeping @verifier and [done] deferred", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Mid-run coordinator question" });
+		await h.controller.addMember({ name: "builder", brief: "Edit files", isolation: "worktree" }, h.ctx);
+		const swarmDir = h.controller.getSwarmDir()!;
+		const builderLaunch = h.launched[0]!;
+		const launchesBefore = h.launched.length;
+
+		// 1. Mid-run question tagging @coordinator and @verifier: wakes @coordinator immediately, keeps @verifier deferred.
+		const qPost = await appendBoardPost(swarmDir, { from: "builder", text: "@coordinator @verifier Should we keep legacy fallback?" });
+		await h.controller.reconcileBoard();
+		assert.ok(
+			h.sentMessages.some((m) => m.customType === "swarm-wake" && m.details?.seqs?.includes(qPost.seq)),
+			"mid-run @coordinator question from worktree worker wakes coordinator immediately",
+		);
+		assert.equal(h.launched.length, launchesBefore, "@verifier stays deferred until worktree settles");
+
+		// 2. [done] deliverable tagging @coordinator from active worktree worker stays deferred until settlement.
+		const donePost = await appendBoardPost(swarmDir, { from: "builder", text: "@coordinator [done] finished edits" });
+		await h.controller.reconcileBoard();
+		assert.equal(
+			h.sentMessages.some((m) => m.customType === "swarm-wake" && m.details?.seqs?.includes(donePost.seq)),
+			false,
+			"[done] post from active worktree worker stays deferred until settlement",
+		);
+
+		// 3. Clean settlement flushes deferred [done] wake to @coordinator and deferred @verifier wake.
+		builderLaunch.options.onSettled?.({ ...settledOk(builderLaunch), integrationStatus: "integrated", integrationApplied: true });
+		await settle();
+		assert.ok(
+			h.sentMessages.some((m) => m.customType === "swarm-wake" && m.details?.seqs?.includes(donePost.seq)),
+			"deferred [done] post wakes coordinator on clean worktree settlement",
+		);
+		assert.equal(h.launched.at(-1)?.options.label, "@verifier", "deferred @verifier wakes on clean worktree settlement");
+
+		// 4. Shared worker mid-run question to @coordinator does NOT emit a false verifier warning.
+		await h.controller.addMember({ name: "shared-w", brief: "Shared edits", isolation: "shared" }, h.ctx);
+		const sharedQ = await appendBoardPost(swarmDir, { from: "shared-w", text: "@coordinator Quick question on naming?" });
+		await h.controller.reconcileBoard();
+		const sharedWake = h.sentMessages.find((m) => m.customType === "swarm-wake" && m.details?.seqs?.includes(sharedQ.seq));
+		assert.ok(sharedWake, "shared worker question wakes coordinator");
+		assert.doesNotMatch(sharedWake!.content, /without tagging @verifier/u, "mid-run question must not trigger verifier warning");
 	});
 });

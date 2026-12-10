@@ -13,6 +13,7 @@ import { terminateProcessTree } from "../storage/git.ts";
 import { DEFAULT_THINKING_LEVEL, type ThinkingLevel } from "../core/config.ts";
 import { RESEARCHER_GIT_TOOL_NAME } from "../core/git-read.ts";
 import { emptyUsage, isFailedResult, type RunResult, type SingleResult, type UsageStats } from "../core/monitor.ts";
+import { CHILD_BRIDGE_PREFIX } from "./child-messaging.ts";
 import { BUILTIN_READ_ONLY_TOOL_NAMES, MAX_CONCURRENT_SUBAGENTS, SUBAGENT_TOOL_NAMES, type AgentConfig, type ToolMetadata } from "./roles.ts";
 
 const DEPTH_ENV_VAR = "PI_SUBAGENT_DEPTH", PROGRAM_RESUME_TOKEN_ENV = "OSC7577_TOKEN", MCP_TOOL_PREFIX = "mcp__";
@@ -34,6 +35,8 @@ export type SubagentLiveEvent =
 type RunControlPhase = "queued" | "starting" | "running" | "interrupting" | "settled" | "stopped";
 export interface SteeringReceipt { requestId?: string; disposition: "queued" | "handled" | "buffered"; acknowledgedAt: number }
 export interface AttemptControl { stop(reason?: string): Promise<void>; steer?(message: string): Promise<SteeringReceipt> }
+export interface ChildBridgeRequest { to: string; message?: string }
+export interface ChildBridgeReply { ok: boolean; text: string; details?: Record<string, unknown> }
 
 /** Bounded background task scheduler: up to `concurrency` tasks (default MAX_CONCURRENT_SUBAGENTS) run concurrently. */
 interface PendingTask { task: (signal: AbortSignal, releaseSlot: () => void) => Promise<void>; controller: AbortController; complete: () => void; onError?: (error: unknown) => void | Promise<void> }
@@ -223,6 +226,7 @@ interface CommonRunOptions {
 	defaultCwd: string; agent: AgentConfig; agentName: string; task: string; cwd?: string; sessionDir?: string; sessionId?: string;
 	scratchRoot: string; signal?: AbortSignal; onLive?: (event: SubagentLiveEvent) => void; env?: NodeJS.ProcessEnv;
 	control?: RunControl; extraExtensions?: readonly string[]; extraToolNames?: readonly string[]; toolInfos?: readonly ToolMetadata[];
+	onChildBridgeRequest?: (request: ChildBridgeRequest) => Promise<ChildBridgeReply>;
 }
 interface RunCliAttemptOptions extends CommonRunOptions { thinkingLevel: ThinkingLevel; idleTimeoutMs: number; prompt: string; startupTimeoutMs?: number }
 interface RunWorkerOptions extends CommonRunOptions { thinkingLevel?: ThinkingLevel; idleTimeoutMs?: number; sessionRoot: string; stdinText?: string; resolveAgentBeforeLaunch?: (agent: AgentConfig) => AgentConfig }
@@ -256,8 +260,11 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 			resumeExistingSession: sessionFile !== undefined, ...(exts.length ? { extraExtensions: exts } : {}), ...(extraToolNames.length ? { extraToolNames } : {}), promptPath, toolActivationPath,
 		});
 		if (signal?.aborted || control?.isStopRequested()) return abortedResult();
+		const bridgeToken = options.onChildBridgeRequest ? randomUUID() : undefined;
+		const bridgeTitle = bridgeToken ? CHILD_BRIDGE_PREFIX + bridgeToken : undefined;
+		const spawnEnv = childEnvironment(bridgeToken ? { ...(options.env ?? process.env), PI_SUBAGENT_BRIDGE_TOKEN: bridgeToken } : options.env);
 		const invocation = getPiInvocation(args), processGroup = process.platform !== "win32";
-		const proc = spawn(invocation.command, invocation.args, { cwd: executionCwd, shell: false, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: childEnvironment(options.env), detached: processGroup });
+		const proc = spawn(invocation.command, invocation.args, { cwd: executionCwd, shell: false, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: spawnEnv, detached: processGroup });
 		const token = control?.beginAttempt(), referencedFiles = new Set<string>();
 		const pendingSteers = new Map<string, { resolve: (r: SteeringReceipt) => void; reject: (e: Error) => void }>();
 		const timers: Partial<Record<"forceKill" | "shutdown" | "exitDrain" | "startup" | "idle", ReturnType<typeof setTimeout>>> = {};
@@ -304,6 +311,21 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 		};
 		const handleRecord = (record: any): void => {
 			if (record.type === "extension_ui_request") {
+				if (bridgeTitle && options.onChildBridgeRequest && record.method === "input" && typeof record.id === "string" && record.title === bridgeTitle) {
+					const reqId = record.id;
+					void (async () => {
+						let reply: ChildBridgeReply;
+						try {
+							const parsed = JSON.parse(typeof record.placeholder === "string" ? record.placeholder : "");
+							if (!parsed || typeof parsed !== "object" || typeof parsed.to !== "string") throw new Error("Invalid bridge request payload.");
+							reply = await options.onChildBridgeRequest!({ to: parsed.to, ...(typeof parsed.message === "string" ? { message: parsed.message } : {}) });
+						} catch (e) { reply = { ok: false, text: errorMessage(e) }; }
+						if (!closed && !proc.stdin?.destroyed && !proc.stdin?.writableEnded) {
+							proc.stdin?.write(JSON.stringify({ type: "extension_ui_response", id: reqId, value: JSON.stringify(reply) }) + "\n");
+						}
+					})();
+					return;
+				}
 				if (INTERACTIVE_UI_METHODS.has(record.method) && typeof record.id === "string") {
 					appendStderr(`Cancelled child extension ${record.method} dialog: subagents cannot answer interactive requests; approval was not granted.\n`);
 					if (!closed && !proc.stdin?.destroyed && !proc.stdin?.writableEnded) proc.stdin?.write(JSON.stringify({ type: "extension_ui_response", id: record.id, cancelled: true }) + "\n");

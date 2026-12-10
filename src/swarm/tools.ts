@@ -122,7 +122,7 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 		name: "swarm_post", label: "Swarm Post", defaultActive: true, exposure: "model-only", executionMode: "sequential",
 		description: "Post a message to the Swarm board as coordinator. Mention @name, @#channel, or @all to wake target members. Post [done] <summary> without @ mentions to mark the swarm complete and silence stall alerts.",
 		promptSnippet: "Post a message to the Swarm board as coordinator",
-		promptGuidelines: ["Swarm members cannot see your text replies: when the user adds or changes requirements during an active Swarm, call swarm_post tagging @name in that turn instead of only replying in text."],
+		promptGuidelines: ["Swarm members cannot see your text replies: whenever you or the user send mid-run changes, feedback, or course corrections during an active Swarm, call swarm_post tagging @name in that turn instead of only replying in text."],
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		parameters: Type.Object({ text: reqStr("Message to post on the board."), channel: optStr('Target channel name (default: "main").') }),
 		async execute(_id, params, signal, _upd, ctx) {

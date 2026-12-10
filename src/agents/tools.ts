@@ -288,7 +288,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 		...meta, name: "subagent_message", label: "Subagent Message",
 		description: "Steer a running or queued/starting child (returns its acknowledgement; messages to a starting run are buffered and delivered automatically), or give a completed run its next bounded step in the same role and workspace (uses one dispatch slot and returns a new run id). A follow-up continues an existing run, so it never escalates to Swarm.",
 		promptSnippet: "Steer a running subagent or continue a completed run",
-		promptGuidelines: ["Subagents cannot see your text replies: whenever the user changes, adds to, or corrects an active run's instructions, call subagent_message in that turn instead of only replying in text."],
+		promptGuidelines: ["Subagents cannot see your text replies: whenever you or the user change, add to, or correct direction for an active run, call subagent_message in that turn instead of only replying in text."],
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 		parameters: Type.Object({
 			id: Type.Integer({ minimum: 1, description: "Exact run id in this session." }), message: reqStr("Steering instruction or follow-up step."),
