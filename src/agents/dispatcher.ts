@@ -21,7 +21,8 @@ export interface StartBackgroundOptions {
 	baselineCache?: Map<string, string>; deliveryRoute?: "background" | "await"; systemPromptSuffix?: string;
 	extraExtensions?: readonly string[]; extraToolNames?: readonly string[]; env?: NodeJS.ProcessEnv;
 	modelOverride?: string; thinkingOverride?: ThinkingLevel; allowMainModelOverride?: boolean; skipDuplicateCheck?: boolean; suppressParentDelivery?: boolean;
-	label?: string; onSettled?: (result: SingleResult) => void;
+	/** Start immediately outside the plain-run dispatch slots (Swarm members have no member or concurrency cap). */
+	unslotted?: boolean; label?: string; onSettled?: (result: SingleResult) => void;
 }
 export type StartBackgroundInternal = (agentName: string, task: string, cwd: string | undefined, isolation?: IsolationMode, options?: StartBackgroundOptions) => Promise<SingleResult>;
 export interface DispatchCore {
@@ -82,7 +83,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 		thread = {
 			id: runId, durableId: randomUUID(), agentName: agent.name, task, cwd: originalCwd, executionCwd, thinkingLevel, isolation,
 			// Remember whether the isolation mode was auto-assigned so a subagent_message follow-up can still fall back to shared.
-			automaticIsolation: startOptions.automaticIsolation === true, ...(plainMessaging ? { messagingEnabled: true } : {}),
+			automaticIsolation: startOptions.automaticIsolation === true, ...(plainMessaging ? { messagingEnabled: true } : {}), ...(startOptions.unslotted ? { unslotted: true } : {}),
 			state: "queued", control, generationCompletion: Promise.resolve(), lifecycleVersion: 0, elapsedMs: 0,
 			...(startOptions.resumeSession ?? {}), finalizeIsolation: async () => undefined,
 		};
@@ -104,7 +105,8 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 						if (fin.status === "retained") {
 							const paths = [fin.worktreePath, fin.patchPath].filter(Boolean).join(" · ");
 							safeNotify(runCtx.ui, `✗ ${thread.agentName} worktree ${fin.integrated ? "cleanup" : "integration"} failed${paths ? ` · retained ${paths}` : ""}: ${notifyDetail(fin.error, "unknown Git integration error")}`, "error");
-							await persistRecoveryRecords(runtime.configPath, [recoveryRecordFromFinalization(runId, fin, thread.durableId, Date.now(), genWt.originalRoot)]).catch(() => undefined);
+							await persistRecoveryRecords(runtime.configPath, [recoveryRecordFromFinalization(runId, fin, thread.durableId, Date.now(), genWt.originalRoot)])
+								.catch((e) => safeNotify(runCtx.ui, `pi-subagents: could not record the retained worktree for startup recovery (${errorMessage(e)}); keep or apply it yourself${paths ? `: ${paths}` : ""}.`, "warning"));
 						}
 						return fin;
 					});
@@ -146,7 +148,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 				if (startOptions.suppressParentDelivery) runtime.releaseRunDelivery(runId);
 				else {
 					if (modelLevel) safeNotify(runCtx.ui, `✗ #${runId} ${result.agent} stopped: its model failed (${notifyDetail(result.errorMessage, "model unavailable or broken")})`, "error");
-					else if (dispatchFailed) safeNotify(runCtx.ui, `✗ #${runId} ${result.agent} could not start: ${notifyDetail(result.errorMessage, "dispatch crashed")}`, "error");
+					else if (dispatchFailed) safeNotify(runCtx.ui, `✗ #${runId} ${result.agent} ${result.activityObserved ? "crashed" : "could not start"}: ${notifyDetail(result.errorMessage, "dispatch crashed")}`, "error");
 					runtime.publishRunCompletion(runId, () => ({ runId, agent: result.agent, block: formatRuntimeCompletionBlock(runtime, result, originalCwd), resultFile: result.resultFile, usage: result.usage, model: result.model }), failed);
 				}
 				settledForCallback = result;
@@ -278,7 +280,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 				thread.lastResult = crashed; runtime.retainSession(crashed);
 				try { await settleTerminalResult(crashed, true); } catch {}
 			},
-			{ ...(initialOwners.length ? { waitBeforeSlot: (sig) => awaitWriteOwners(sig, isolation === "worktree", initialOwners).then(() => undefined) } : {}), onSlotWait: (n) => { if (isCurrent() && !thread.retired) monitor.setActivity(runId, `waiting for a free slot (${n} running)`); } },
+			{ ...(initialOwners.length ? { waitBeforeSlot: (sig) => awaitWriteOwners(sig, isolation === "worktree", initialOwners).then(() => undefined) } : {}), ...(startOptions.unslotted ? { unslotted: true } : {}), onSlotWait: (n) => { if (isCurrent() && !thread.retired) monitor.setActivity(runId, `waiting for a free slot (${n} running)`); } },
 		);
 		enqueueReturned = true; thread.queueController = queueController; thread.generationCompletion = runtime.backgroundQueue.waitForTask(queueController);
 		runtime.emitEvent("pi-subagents:run_started", { runId, agent: agent.name, cwd: originalCwd, isolation, model: route.agent.model, thinking: thinkingLevel });

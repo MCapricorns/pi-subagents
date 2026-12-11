@@ -38,7 +38,7 @@ export interface AttemptControl { stop(reason?: string): Promise<void>; steer?(m
 export interface ChildBridgeRequest { to: string; message?: string }
 export interface ChildBridgeReply { ok: boolean; text: string; details?: Record<string, unknown> }
 
-/** Bounded background task scheduler: up to `concurrency` tasks (default MAX_CONCURRENT_SUBAGENTS) run concurrently. */
+/** Background task scheduler: up to `concurrency` slotted tasks (default MAX_CONCURRENT_SUBAGENTS) run concurrently; unslotted tasks (Swarm members) start at once and never hold a slot. */
 interface PendingTask { task: (signal: AbortSignal, releaseSlot: () => void) => Promise<void>; controller: AbortController; complete: () => void; onError?: (error: unknown) => void | Promise<void> }
 export class BackgroundTaskQueue {
 	private readonly concurrency: number;
@@ -56,14 +56,17 @@ export class BackgroundTaskQueue {
 	get activeCount(): number { return this.executing.size; }
 	get pendingCount(): number { return this.pending.length + this.waiting.size; }
 	waitForIdle(): Promise<void> { return this.owned.size === 0 ? Promise.resolve() : new Promise<void>((r) => this.idleWaiters.add(r)); }
-	enqueue(task: PendingTask["task"], onError?: PendingTask["onError"], options?: { waitBeforeSlot?: (signal: AbortSignal) => Promise<void>; onSlotWait?: (activeCount: number) => void }): AbortController {
+	enqueue(task: PendingTask["task"], onError?: PendingTask["onError"], options?: { waitBeforeSlot?: (signal: AbortSignal) => Promise<void>; onSlotWait?: (activeCount: number) => void; unslotted?: boolean }): AbortController {
 		const controller = new AbortController();
 		if (this.stopped) { controller.abort(); this.completions.set(controller, Promise.resolve()); return controller; }
 		let complete!: () => void;
 		this.completions.set(controller, new Promise<void>((r) => { complete = r; }));
 		this.owned.add(controller);
 		const entry: PendingTask = { task, controller, complete, onError };
-		const enqueuePending = () => { this.pending.push(entry); this.drain(); if (this.pending.includes(entry)) options?.onSlotWait?.(this.executing.size); };
+		const enqueuePending = () => {
+			if (options?.unslotted) return void this.launch(entry, false);
+			this.pending.push(entry); this.drain(); if (this.pending.includes(entry)) options?.onSlotWait?.(this.executing.size);
+		};
 		if (!options?.waitBeforeSlot) { enqueuePending(); return controller; }
 		this.waiting.add(controller);
 		void (async () => {
@@ -88,13 +91,13 @@ export class BackgroundTaskQueue {
 		for (const c of this.owned) c.abort();
 	}
 	private drain(): void {
-		while (!this.stopped && this.executing.size < this.concurrency && this.pending.length > 0) {
-			const { controller, task, onError, complete } = this.pending.shift()!;
-			if (controller.signal.aborted) { this.finish(controller, complete); continue; }
-			this.executing.add(controller);
-			const releaseSlot = () => { if (this.executing.delete(controller)) this.drain(); };
-			void (async () => task(controller.signal, releaseSlot))().catch((e: unknown) => this.reportError(controller, onError, e)).finally(() => { releaseSlot(); this.finish(controller, complete); });
-		}
+		while (!this.stopped && this.executing.size < this.concurrency && this.pending.length > 0) this.launch(this.pending.shift()!, true);
+	}
+	private launch({ controller, task, onError, complete }: PendingTask, slotted: boolean): void {
+		if (this.stopped || controller.signal.aborted) { this.finish(controller, complete); return; }
+		if (slotted) this.executing.add(controller);
+		const releaseSlot = () => { if (this.executing.delete(controller)) this.drain(); };
+		void (async () => task(controller.signal, releaseSlot))().catch((e: unknown) => this.reportError(controller, onError, e)).finally(() => { releaseSlot(); this.finish(controller, complete); });
 	}
 	private async reportError(c: AbortController, onError: PendingTask["onError"], error: unknown): Promise<void> { if (!c.signal.aborted) try { await onError?.(error); } catch {} }
 	private finish(c: AbortController, complete: () => void): void { this.owned.delete(c); complete(); if (!this.owned.size) { this.idleWaiters.forEach((r) => r()); this.idleWaiters.clear(); } }

@@ -24,6 +24,7 @@ const guardStates = new WeakMap<SubagentRuntime, LeaseGuardState>(), briefTarget
 const emptyTargets = (): ExtractedTargets => ({ files: new Set(), dirs: new Set() });
 const splitTrim = (s: string, re: RegExp) => s.split(re).map((p) => p.trim()).filter(Boolean);
 const isSameOrInside = (a: string, b: string) => isPathInside(comparablePath(a), comparablePath(b));
+/** A worker still owns its write lease while live and until a stop or settlement (including its worktree apply) finishes. */
 const isOwnerBusy = (t: Pick<SubagentThread, "state" | "lifecycleOperation" | "retired">) => t.lifecycleOperation !== undefined || isLiveThread(t);
 const inSubagentsRoot = (rt: Pick<SubagentRuntime, "configPath">, c: string) => { try { return isSameOrInside(getSubagentsRoot(rt.configPath), c); } catch { return false; } };
 const getState = (rt: SubagentRuntime): LeaseGuardState => guardStates.get(rt) ?? (() => { const s: LeaseGuardState = { writtenFiles: new Map(), pendingDispatches: new Map(), seenSteers: new Set(), inFlightSteers: new Map() }; guardStates.set(rt, s); return s; })();
@@ -36,10 +37,10 @@ export function detectCodemodeState(pi: CodemodeDetectionSource, hiddenTools?: r
 }
 
 const EDIT_EN = "touch|edit|modify|write|change|update", EDIT_ZH = "改|修改|动|编辑|写";
-const NEGATIVE_CLAUSE_RE = new RegExp(`(?:\\b(?:out[- ]of[- ]scope|not in scope|(?:do not|don't) (?:${EDIT_EN}|read|inspect|break)|must not (?:${EDIT_EN})|never (?:touch|edit|modify|write|change)|(?:avoid|without) (?:touching|editing|modifying|changing)|leave\\b[^.!?\\n]*\\buntouched|keep\\b[^.!?\\n]*\\bunchanged|excluding?|except)\\b|范围外|非本任务范围|不要(?:${EDIT_ZH}|读|碰)|不(?:修改|改动)|别改|勿(?:${EDIT_ZH})|禁止修改|不包括|除了)`, "iu");
-const EXPLICIT_WRITE_HEADER_RE = /^(?:owned paths?|write scope|write only|write targets?|files? to (?:edit|modify|change|update|write|touch|create)|editable (?:files?|paths?)|target (?:files?|paths?)|modify only|edit only|修改文件|改动文件|改动范围|可写路径|可写文件|修改范围|编辑文件|负责文件|目标文件)(?:\s*\([^)]*\))?$/iu;
-const NEGATIVE_HEADER_RE = new RegExp(`^(?:out[- ]of[- ]scope(?:\\s+boundaries)?|non[- ]goals?|not in scope|(?:do not|don't) (?:${EDIT_EN})|never (?:touch|edit|modify|write|change)|untouched|exclud(?:ed|ing)|范围外|非本任务范围|不修改|不要修改|不要动|勿改|禁止修改|排除)(?:\\s*\\([^)]*\\))?$`, "iu");
-const NON_WRITE_HEADER_RE = /^(?:context|background|verified facts?|facts?|reference(?:s|\s+files?)?|read[- ]only(?:\s+(?:files?|paths?))?|existing\s+(?:code|implementation|behavior)|checks?|verification|test\s+commands?|commands?(?:\s+to\s+run)?|acceptance(?:\s+criteria)?|constraints?|notes?|evidence|sources?|callers?|背景|上下文|已知事实|已验证事实|参考|参考文件|只读|检查|验证|验收标准|约束|备注|调用方)(?:\s*\([^)]*\))?$/iu;
+const NEGATIVE_CLAUSE_RE = new RegExp(`(?:\\b(?:out[- ]of[- ]scope|not in scope|(?:do not|don't) (?:${EDIT_EN}|read|inspect|break)|must not (?:${EDIT_EN})|never (?:touch|edit|modify|write|change)|(?:avoid|without) (?:touching|editing|modifying|changing)|leave\\b[^.!?\\n]*\\buntouched|keep\\b[^.!?\\n]*\\bunchanged|excluding?|except)\\b|范围外|非本任务范围|不要(?:${EDIT_ZH}|读|碰|触碰)|不(?:修改|改动)|别改|勿(?:${EDIT_ZH}|碰)|禁止(?:修改|触碰)|严禁(?:修改|触碰|改动)|不包括|除了)`, "iu");
+const EXPLICIT_WRITE_HEADER_RE = /^(?:owned paths?|write scope|write only|write targets?|files? to (?:edit|modify|change|update|write|touch|create)|editable (?:files?|paths?)|target (?:files?|paths?)|modify only|edit only|修改文件|改动文件|改动范围|可写路径|可写文件|修改范围|编辑文件|负责文件|目标文件)$/iu;
+const NEGATIVE_HEADER_RE = new RegExp(`^(?:out[- ]of[- ]scope(?:\\s+boundaries)?|non[- ]goals?|not in scope|(?:do not|don't) (?:${EDIT_EN})|never (?:touch|edit|modify|write|change)|untouched|exclud(?:ed|ing)|范围外|非本任务范围|不修改|不要修改|不要动|勿改|禁止修改|排除)$`, "iu");
+const NON_WRITE_HEADER_RE = /^(?:context|background|verified facts?|facts?|reference(?:s|\s+files?)?|read[- ]only(?:\s+(?:files?|paths?))?|existing\s+(?:code|implementation|behavior)|checks?|verification|test\s+commands?|commands?(?:\s+to\s+run)?|acceptance(?:\s+criteria)?|constraints?|notes?|evidence|sources?|callers?|current\s+(?:state|behavior|implementation)|背景|上下文|已知事实|已验证事实|参考|参考文件|只读|检查|验证|验收标准|约束|备注|调用方|现状)$/iu;
 const EXPLICIT_WRITE_INLINE_RE = /(?:\b(?:owned paths?|write scope|write only|write targets?|files? to (?:edit|modify|change|update|write|touch|create)|modify only|edit only)\b(?:\*{1,2}|_{1,2})?[:\s]|(?:修改文件|改动文件|改动范围|可写路径|可写文件|修改范围|编辑文件|负责文件|目标文件)(?:\*{1,2}|_{1,2})?[:：\s])/iu;
 const REFERENCE_TAIL_RE = /(?:\b(?:based on|follow(?:ing)?(?: the pattern in)?|pattern in|compare(?:d)? (?:with|against)|matching\s+(?:the\s+)?(?:pattern|style|convention|behavior|format)\s+(?:in|of)|see(?: also)?|refer(?:ence|ring)? to|read[- ]only|according to)\b[^,;.!?\n]*|\bper\s+[`"'(\[]?[^\s,;.!?)\]`"']+(?!-)|\b(?:described|defined|declared|documented|specified|exported|shown|located)\s+(?:in|by|at)\s+[`"'(\[]?[^\s,;.!?)\]`"']+|\b(?:using|reusing|importing?)\b[^,;.!?\n]*?\bfrom\s+[`"'(\[]?[^\s,;.!?)\]`"']+|(?:详见|参见)[^，。；！？\n]*|(?:参考|对照|参照|仅作参考|只读|依据|根据|复用|定义在)[^，。；！？\n]*?(?=(?:修改|改|编辑|修复|更新|创建|实现|重构|新增|删除|重写|清理|调整|优化|补充|完善)|[，。；！？\n]|$))/giu;
 const WRITE_VERB_RE = /\b(?:edit|write|fix|modify|update|create|implement|refactor|add|remove|delete|patch|rewrite|rename|move|replace|clean|wire|integrate|migrate|extract|inline|split|merge|format|document|adjust|change|tweak|polish|harden|simplify|deduplicate|stabilize|handle|support|expose|export|register|bind|extend|bump|sync|restore|rework|port|convert|upgrade)\b|改|修改|编辑|修复|更新|创建|实现|重构|新增|删除|重写|清理|重命名|移动|替换|接入|迁移|提取|合并|拆分|调整|优化|补充|完善|增加|去掉|移除|恢复|同步|升级|补测/iu;
@@ -50,7 +51,8 @@ const STRIP_LINE_PREFIX_RE = /^\s*(?:#{1,6}\s+|(?:[-*•]|\d+[.)])\s+)+/u, BULLE
 const PATH_LIST_CONNECTOR_RE = /^(?:and|&|or|、|和|以及)$/iu, URL_RE = /https?:\/\/\S+/giu, TOOLS_BRACKET_RE = /\btools(?:\s*\?\.)?\s*\[\s*$/u;
 const REGEX_PREV_RE = /(?:^|[([{=,:;!&|?~*%^<>]|(?<!\+)\+|(?<!-)-|(?<![.\w$])(?:return|case|throw|typeof|void|delete|in|of|yield|await))$/u;
 const CODEMODE_SUBAGENT_TOOL_RE = /\btools\s*(?:\?\.\s*\[\s*["'`]|\[\s*["'`]|\?\.\s*|\.\s*)(subagent(?:_(?:status|message))?|swarm(?:_(?:post|board|spawn))?)\b/u;
-const SLASH_PATH_RE = /(?<![A-Za-z0-9_@.-])(?:\.{1,2}[\\/]|[A-Za-z]:[\\/]|\/|[A-Za-z0-9_.-]+[\\/])[A-Za-z0-9_.*\\/-]+/gu;
+// `~` and path separators in the lookbehind keep `~/x/y` (home paths) from being sliced into `/x/y` or `x/y` against cwd.
+const SLASH_PATH_RE = /(?<![A-Za-z0-9_@.~\\/-])(?:\.{1,2}[\\/]|[A-Za-z]:[\\/]|\/|[A-Za-z0-9_.-]+[\\/])[A-Za-z0-9_.*\\/-]+/gu;
 const BARE_EXT = "ts|tsx|mts|cts|js|jsx|mjs|cjs|json|md|txt|yml|yaml|toml|rs|go|py|css|scss|html|sh|ps1|sql|lock|c|cc|cpp|h|hpp|java|rb|php";
 const BARE_FILE_RE = new RegExp(`(?<![A-Za-z0-9_.\\\\/-])[A-Za-z0-9_-]+\\.(?:${BARE_EXT})(?![A-Za-z0-9_.(\\\\/-])`, "gu");
 const BARE_FILE_EXACT_RE = new RegExp(`^[A-Za-z0-9_-]+\\.(?:${BARE_EXT})$`, "u");
@@ -99,7 +101,10 @@ function stripJsCommentsAndStrings(code: string): string {
 }
 
 function classifyPathToken(token: string, cwd: string): { path: string; kind: "file" | "dir" } | undefined {
-	const c = cleanTok(token);
+	let c = cleanTok(token);
+	// A trailing directory glob (`src/session/**`, `src/ui/*`) names that directory; any other glob (`tray*`, `src/*.ts`) stays ambiguous.
+	const dirGlob = /(?:[\\/]\*{1,2})+$/u.exec(c);
+	if (dirGlob) { const prefix = c.slice(0, dirGlob.index); if (prefix && prefix !== "." && prefix !== "..") c = `${prefix}/`; }
 	if (!c || c === "." || c === ".." || /[*?{}]/u.test(c)) return undefined;
 	const hasSlash = /[\\/]/u.test(c), trailing = /[\\/]$/u.test(c), segs = c.split(/[\\/]/u).filter(Boolean), last = segs.at(-1) ?? "";
 	const hasExt = /\.[A-Za-z0-9]{1,10}$/u.test(last) && !last.startsWith("."), resolved = resolve(cwd, c), comp = comparablePath(resolved);
@@ -121,11 +126,23 @@ function collectPathsFromSegment(seg: string, cwd: string, out: ExtractedTargets
 		if (segs.length && (explicitWrite || segs.length >= 2)) out.dirs.add(c.path);
 	}
 }
-const classifyHeader = (raw: string): SectionKind | undefined => { const p = splitTrim(raw.replace(/^[*_`\s]+|[*_`\s]+$/gu, ""), /\s*[/&]\s*/u); return p.length ? HEADER_RULES.find(([re]) => p.every((s) => re.test(s)))?.[1] : undefined; };
+/** Drop trailing ASCII or full-width parenthetical qualifiers ("Owned paths（严格限定，禁止触碰 tray*）" → "Owned paths"); unbalanced text is kept as is. */
+function stripHeaderQualifiers(s: string): string {
+	let depth = 0, cut = -1;
+	for (let i = 0; i < s.length; i++) {
+		const ch = s[i]!;
+		if (ch === "(" || ch === "（") { if (depth++ === 0 && cut < 0) cut = i; }
+		else if (ch === ")" || ch === "）") { if (depth === 0) return s; depth--; }
+		else if (depth === 0 && cut >= 0 && ch.trim()) cut = -1;
+	}
+	return depth === 0 && cut >= 0 ? s.slice(0, cut).trimEnd() : s;
+}
+const classifyHeader = (raw: string): SectionKind | undefined => { const p = splitTrim(stripHeaderQualifiers(raw.replace(/^[*_`\s]+|[*_`\s]+$/gu, "")), /\s*[/&]\s*/u); return p.length ? HEADER_RULES.find(([re]) => p.every((s) => re.test(s)))?.[1] : undefined; };
 function parseSectionHeader(rawLine: string): { kind: SectionKind; remainder: string } | undefined {
 	const isH = /^\s*#{1,6}\s+/u.test(rawLine), stripped = rawLine.replace(STRIP_LINE_PREFIX_RE, "").trim();
 	if (!stripped) return undefined;
-	const col = /^(?:[*_`]{1,2})?([^:：\n]{1,60}?)(?:[*_`]{1,2})?\s*[:：](?:[*_`]{1,2})?\s*(.*)$/u.exec(stripped), ck = col ? classifyHeader(col[1]!) : undefined;
+	// Headers may carry long parenthetical qualifiers whose own colons must not end the header.
+	const col = /^(?:[*_`]{1,2})?((?:[^:：\n(（]|\([^)\n]*\)|（[^）\n]*）){1,240}?)(?:[*_`]{1,2})?\s*[:：](?:[*_`]{1,2})?\s*(.*)$/u.exec(stripped), ck = col ? classifyHeader(col[1]!) : undefined;
 	return ck ? { kind: ck, remainder: col![2] ?? "" } : isH && classifyHeader(stripped) ? { kind: classifyHeader(stripped)!, remainder: "" } : undefined;
 }
 const hasWriteIntent = (t: string, cwd: string) => WRITE_VERB_RE.test(t.replace(URL_RE, " ").replace(SLASH_PATH_RE, (tok) => (classifyPathToken(tok, cwd) ? " " : tok)).replace(BARE_FILE_RE, " ").replace(DESCRIPTIVE_PASSIVE_RE, " "));
@@ -228,7 +245,7 @@ export function findWriteScopeOwners(rt: SubagentRuntime, agent: string, task: s
 	const cand = extractBriefTargets(task, cwd); if (!cand.files.size && !cand.dirs.size) return [];
 	const state = guardStates.get(rt), owners: WriteOwner[] = [];
 	for (const t of rt.threads.values()) {
-		if ((beforeRunId !== undefined && t.id >= beforeRunId) || t.agentName !== "worker" || !isLiveThread(t)) continue;
+		if ((beforeRunId !== undefined && t.id >= beforeRunId) || t.agentName !== "worker" || !isOwnerBusy(t)) continue;
 		const targets = extractBriefTargets(t.task, t.cwd);
 		for (const f of state?.writtenFiles.get(t.id) ?? []) targets.files.add(f);
 		const ov = targetsOverlap(cand, targets); if (ov) owners.push({ id: t.id, path: dispRel(ov, cwd) });
@@ -288,7 +305,7 @@ export function evaluateMainToolCall(runtime: SubagentRuntime, event: ToolCallEv
 		const rawPath = typeof input.path === "string" ? input.path : ""; if (!rawPath) return undefined;
 		const resolved = comparablePath(resolve(cwd, rawPath)); if (inSubagentsRoot(runtime, resolved)) return undefined;
 		let owner: string | undefined;
-		for (const t of runtime.threads.values()) if (isLiveThread(t) && t.agentName === "worker" && (state.writtenFiles.get(t.id)?.has(resolved) || targetCovers(extractBriefTargets(t.task, t.cwd), resolved))) { owner = `Run #${t.id} (${t.agentName}, ${statusDisplayState(t)})`; break; }
+		for (const t of runtime.threads.values()) if (isOwnerBusy(t) && t.agentName === "worker" && (state.writtenFiles.get(t.id)?.has(resolved) || targetCovers(extractBriefTargets(t.task, t.cwd), resolved))) { owner = `Run #${t.id} (${t.agentName}, ${statusDisplayState(t)})`; break; }
 		if (!owner) for (const tasks of state.pendingDispatches.values()) for (const i of tasks) if (i.agent === "worker" && targetCovers(i.writeTargets, resolved)) { owner = "A pending worker dispatch in this turn"; break; }
 		if (owner) return blk(`${owner} already owns edits to ${dispRel(resolved, cwd)}. Leave leased work to its owner; wait for its automatic result or steer it with ${runtime.swarmProjects.size > 0 ? "swarm_post" : "subagent_message"}.`);
 	}

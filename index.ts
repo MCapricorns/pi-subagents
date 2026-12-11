@@ -13,7 +13,7 @@ import { formatBytes, measureStorageUsage, runStartupCleanup, runStorageCleanup 
 import { errorMessage, getSubagentsRoot } from "./src/storage/fs.ts";
 import { createSwarmController, type SwarmController } from "./src/swarm/controller.ts";
 import { installSwarmSections, SWARM_SECTION } from "./src/swarm/prompt.ts";
-import { createSwarmEscalator, registerSwarmTools } from "./src/swarm/tools.ts";
+import { createSwarmEscalator, formatRouteNotes, registerSwarmTools } from "./src/swarm/tools.ts";
 import { runDoctor } from "./src/ui/doctor.ts";
 import { buildMentionSuggestions, LEADING_TOKEN_RE, parseDirectMention } from "./src/ui/mentions.ts";
 import { openSubagentsPanel, openSwarmBoardOverlay, readResultPreview, type SubagentsPanelActions } from "./src/ui/panel.ts";
@@ -71,16 +71,24 @@ export default function (pi: ExtensionAPI): void {
 	registerSubagentTool(pi, runtime, dispatchCore, { escalate: createSwarmEscalator(swarm, { userGoal: () => lastUserRequest }) });
 	registerLookupTools(pi, runtime, dispatchCore); registerSwarmTools(pi, swarm); setSwarmWidgetSource(swarm);
 	registerLeaseGuardHooks(pi, runtime);
+	/** Tell the user and main how a Swarm ended, including retained or still-finalizing worktree integration. */
+	const reportSwarmEnd = (title: string, outcome: string, ended: Awaited<ReturnType<SwarmController["end"]>>, ui: ExtensionContext["ui"] | undefined, display: boolean) => {
+		const retained = formatRetainedWorktreeNote(ended.retainedIntegration, ended.recoveryPaths);
+		const summary = [`Swarm "${title}" ${outcome}.`, ended.stoppedMembers.length ? `Stopped ${ended.stoppedMembers.join(", ")}.` : "", retained ?? "", ended.pendingIntegration.length ? `Integration is still finalizing for ${ended.pendingIntegration.join(", ")}.` : ""].filter(Boolean).join(" ");
+		pi.sendMessage({ customType: "swarm-cancelled", content: summary, display, details: { title, ...ended } }, { deliverAs: "nextTurn", triggerTurn: false });
+		ui?.notify(summary, retained ? "warning" : "info");
+	};
+	/** Tell main which plain runs the user stopped and the user about any retained worktree patches. */
+	const reportStopped = (res: Awaited<ReturnType<typeof stopThreads>>, source: string, ctx: ExtensionContext): string => {
+		pi.sendMessage({ customType: "subagent-cancelled", content: [`User stopped ${res.stopped.join(", ")} ${source}. Those runs were retired; do not restart them unless requested.`, ...res.completionResults.map((r) => formatRuntimeCompletionBlock(runtime, r, ctx.cwd))].join("\n\n"), display: false, details: { runIds: res.stoppedIds } }, { deliverAs: "nextTurn", triggerTurn: false });
+		const retainedNote = formatRetainedWorktreeNote(res.retainedIntegration, res.recoveryPaths);
+		return [`Stopped ${plural(res.stopped.length, "subagent run")}: ${res.stopped.join(", ")}.`, ...(retainedNote ? [retainedNote] : []), ...(res.pendingIntegration.length ? [`Integration is still finalizing in the background for ${res.pendingIntegration.join(", ")}.`] : [])].join(" ");
+	};
 	const cancelUser = registerCancellationHooks(pi, runtime, {
 		beforeCancel: async (reason, { context, notifyParent }) => {
 			if (!swarm.isActive()) return false;
 			const title = swarm.getSnapshot().title, ended = await swarm.end(reason);
-			if (notifyParent && runtime.sessionActive) {
-				const retained = formatRetainedWorktreeNote(ended.retainedIntegration, ended.recoveryPaths);
-				const summary = [`Swarm "${title}" cancelled (${reason}).`, ended.stoppedMembers.length ? `Stopped ${ended.stoppedMembers.join(", ")}.` : "", retained ?? "", ended.pendingIntegration.length ? `Integration is still finalizing for ${ended.pendingIntegration.join(", ")}.` : ""].filter(Boolean).join(" ");
-				pi.sendMessage({ customType: "swarm-cancelled", content: summary, display: context?.mode !== "tui", details: { title, ...ended } }, { deliverAs: "nextTurn", triggerTurn: false });
-				context?.ui?.notify(summary, retained ? "warning" : "info");
-			}
+			if (notifyParent && runtime.sessionActive) reportSwarmEnd(title, `cancelled (${reason})`, ended, context?.ui, context?.mode !== "tui");
 			return true;
 		},
 	});
@@ -91,15 +99,15 @@ export default function (pi: ExtensionAPI): void {
 		if (event.source !== "extension" && trimmed && !trimmed.startsWith("/")) {
 			const mention = parseDirectMention(trimmed, { swarm: swarm.isActive() ? swarm.getSnapshot() : undefined, isSwarmRun: swarm.isSwarmRun, threads: runtime.threads });
 			if (mention?.kind === "main") { lastUserRequest = mention.text; return { action: "transform", text: mention.text, ...(event.images ? { images: event.images } : {}) }; }
-			if (mention?.kind === "swarm") {
+			// Board posts and run steers carry text only; let input with attached images reach main instead of dropping them.
+			if (mention && event.images?.length) ctx.ui.notify("Attached images cannot be routed to subagents or Swarm members; sending this message to main instead.", "info");
+			else if (mention?.kind === "swarm") {
 				try {
-					const res = await swarm.postAsCoordinator(mention.text, mention.channel, ctx);
-					const notes = [res.steeredMembers.length && `steered ${res.steeredMembers.map((m) => `@${m}`).join(", ")}`, res.wokeMembers.length && `woke ${res.wokeMembers.map((m) => `@${m}`).join(", ")}`, res.queuedMembers.length && `queued ${res.queuedMembers.map((m) => `@${m}`).join(", ")}`].filter(Boolean);
+					const res = await swarm.postAsCoordinator(mention.text, mention.channel, ctx), notes = formatRouteNotes(res);
 					ctx.ui.notify(`Posted #${res.post.seq} to ${mention.targetLabel}${notes.length ? ` (${notes.join("; ")})` : ""}.`, "info");
 				} catch (error) { ctx.ui.notify(`Could not post to ${mention.targetLabel}: ${errorMessage(error)}`, "error"); }
 				return { action: "handled" };
-			}
-			if (mention?.kind === "run") {
+			} else if (mention?.kind === "run") {
 				const res = await sendSubagentMessage(runtime, dispatchCore, ctx, { id: mention.runId, message: mention.message, wait: false });
 				ctx.ui.notify(res.text.split("\n")[0]!, res.ok ? "info" : "warning");
 				return { action: "handled" };
@@ -130,12 +138,9 @@ export default function (pi: ExtensionAPI): void {
 
 	const panelActions = (ctx: ExtensionContext): SubagentsPanelActions => ({
 		stopRun: async (runId) => {
-			if (swarm.isSwarmRun(runId)) return `Run #${runId} belongs to the active Swarm; retire the member in Swarm tabs.`;
 			const res = await stopThreads(runtime, [runId], "Stopped from Alt+S panel.");
-			if (res.stopped.length && runtime.sessionActive) {
-				pi.sendMessage({ customType: "subagent-cancelled", content: [`User stopped ${res.stopped.join(", ")} from the Alt+S panel. Do not restart it unless requested.`, ...res.completionResults.map((r) => formatRuntimeCompletionBlock(runtime, r, ctx.cwd))].join("\n\n"), display: false, details: { runIds: res.stoppedIds } }, { deliverAs: "nextTurn", triggerTurn: false });
-			}
-			return res.stopped.length ? `Stopped ${res.stopped.join(", ")}.` : `Run #${runId} was already inactive.`;
+			if (!res.stopped.length) return `Run #${runId} was already inactive.`;
+			return runtime.sessionActive ? reportStopped(res, "from the Alt+S panel", ctx) : `Stopped ${res.stopped.join(", ")}.`;
 		},
 		steerRun: async (runId, message) => {
 			const res = await sendSubagentMessage(runtime, dispatchCore, ctx, { id: runId, message, wait: false });
@@ -189,12 +194,10 @@ export default function (pi: ExtensionAPI): void {
 				if (!stoppable(t)) return void ctx.ui.notify(`Run #${id} is already ${statusDisplayState(t)}.`, "info");
 				targets = [id];
 			}
-			const { stopped, stoppedIds, retainedIntegration, pendingIntegration, completionResults, recoveryPaths } = await stopThreads(runtime, targets, "Stopped by /subagents-stop.");
+			const res = await stopThreads(runtime, targets, "Stopped by /subagents-stop.");
 			if (!runtime.sessionActive) return;
-			if (!stopped.length) return void ctx.ui.notify("No active subagent runs remained to stop.", "info");
-			pi.sendMessage({ customType: "subagent-cancelled", content: [`User ran /subagents-stop and stopped ${stopped.join(", ")}. Those runs were retired; do not restart them unless requested.`, ...completionResults.map((r) => formatRuntimeCompletionBlock(runtime, r, ctx.cwd))].join("\n\n"), display: false, details: { runIds: stoppedIds } }, { deliverAs: "nextTurn", triggerTurn: false });
-			const retainedNote = formatRetainedWorktreeNote(retainedIntegration, recoveryPaths);
-			ctx.ui.notify([`Stopped ${plural(stopped.length, "subagent run")}: ${stopped.join(", ")}.`, ...(retainedNote ? [retainedNote] : []), ...(pendingIntegration.length ? [`Integration is still finalizing in the background for ${pendingIntegration.join(", ")}.`] : [])].join(" "), retainedNote ? "warning" : "info");
+			if (!res.stopped.length) return void ctx.ui.notify("No active subagent runs remained to stop.", "info");
+			ctx.ui.notify(reportStopped(res, "with /subagents-stop", ctx), formatRetainedWorktreeNote(res.retainedIntegration, res.recoveryPaths) ? "warning" : "info");
 		},
 	});
 	pi.registerCommand("swarm", {
@@ -204,10 +207,15 @@ export default function (pi: ExtensionAPI): void {
 			if (!trimmed) return void (swarm.isActive() ? await openSwarmBoardOverlay(ctx, runtime, swarm, panelActions(ctx)) : ctx.ui.notify("Swarm mode is inactive. Usage: /swarm <goal> to start · /swarm board · /swarm status · /swarm end", "info"));
 			if (lower === "board") return void (await openSwarmBoardOverlay(ctx, runtime, swarm, panelActions(ctx)));
 			if (lower === "status") return void ctx.ui.notify(swarm.formatCompactStatus(), "info");
-			if (lower === "end" || lower === "off" || lower === "stop") { if (!swarm.isActive()) return void ctx.ui.notify("Swarm mode is not active.", "info"); await swarm.end("Stopped by /swarm end."); return void ctx.ui.notify("Swarm mode ended.", "info"); }
+			if (lower === "end" || lower === "off" || lower === "stop") {
+				if (!swarm.isActive()) return void ctx.ui.notify("Swarm mode is not active.", "info");
+				const title = swarm.getSnapshot().title, ended = await swarm.end("Stopped by /swarm end.");
+				return void (runtime.sessionActive ? reportSwarmEnd(title, "ended by /swarm end", ended, ctx.ui, false) : ctx.ui.notify("Swarm mode ended.", "info"));
+			}
 			const wasActive = swarm.isActive(); let snap;
 			try { snap = await swarm.start(ctx, { goal: trimmed }); } catch (error) { return void ctx.ui.notify(`Could not start Swarm mode: ${errorMessage(error)}`, "error"); }
 			ctx.ui.notify(`${wasActive ? "Updated active Swarm goal" : "Swarm mode started"}: ${snap.title}. Use /swarm board to inspect or /swarm end to finish.`, "info");
+			if (wasActive) return void pi.sendUserMessage(`The user updated the active Swarm goal. Adjust the plan with swarm({ action: "title", ... }) and re-brief or add members only where the new goal requires it.\n\nGoal: ${trimmed}`, { deliverAs: "followUp" });
 			pi.sendUserMessage(`Swarm mode is active for the following goal. Set the title/plan with swarm({ action: "title", ... }), add lean disjoint workers, let the mandatory nitpicking verifier (role: "verifier", auto-added if you skip it) critique and approve their work, coordinate over the board, and finish with swarm({ action: "end", summary: "<summary>" }).\n\nGoal: ${trimmed}`, { deliverAs: "followUp" });
 		},
 	});

@@ -26,7 +26,8 @@ import { formatSubagentWidgetLines } from "../src/ui/widget.ts";
 import { appendBoardPost, readBoard, recordMemberBoardRead, writeSpawnRequest } from "../src/swarm/board.ts";
 import { createSwarmController } from "../src/swarm/controller.ts";
 import { buildSwarmCoordinatorSection, buildSwarmWorkerPrompt, installSwarmSections, SWARM_SECTION } from "../src/swarm/prompt.ts";
-import { registerSwarmTools } from "../src/swarm/tools.ts";
+import { formatRouteNotes, registerSwarmTools } from "../src/swarm/tools.ts";
+import { isAddressableRun } from "../src/ui/mentions.ts";
 
 // Generous fixed pause before asserting on wake/reconcile effects: those chains do real file I/O, which can
 // exceed the old 20–35ms waits on slow or AV-scanned temp directories and made these tests flaky.
@@ -401,6 +402,16 @@ describe("swarm controller lifecycle and all-tools workflow", () => {
 		assert.equal(h.launched.length, 3);
 		assert.deepEqual(h.launched[1]!.options.extraToolNames, ["swarm_post", "swarm_board"]);
 		assert.equal(h.launched[1]!.options.env?.PI_SWARM_ALLOW_HELPERS, undefined);
+		assert.ok(h.launched.every((l) => l.options.unslotted === true), "every Swarm member launches outside the plain dispatch slots");
+
+		// Shards are uncapped: more slices than plain dispatch slots all become members and launch at once.
+		const wide = await h.controller.addMember({ name: "wide", role: "researcher", brief: "Scan packages", tasks: Array.from({ length: 8 }, (_, i) => `Scan pkg-${i + 1}`) }, h.ctx);
+		assert.deepEqual(wide.members.map((m) => m.name), Array.from({ length: 8 }, (_, i) => `wide-${i + 1}`));
+		assert.deepEqual(wide.failures, []);
+		assert.equal(h.launched.length, 11);
+		for (const l of h.launched.slice(3)) l.options.onSettled?.(settledOk(l));
+		await settle();
+		h.launched.splice(3);
 
 		await assert.rejects(
 			h.controller.addMember({ name: "parser", brief: "duplicate" }, h.ctx),
@@ -1546,5 +1557,93 @@ describe("swarm member inbox, unread badge accuracy, and wakeup reliability regr
 		const sharedWake = h.sentMessages.find((m) => m.customType === "swarm-wake" && m.details?.seqs?.includes(sharedQ.seq));
 		assert.ok(sharedWake, "shared worker question wakes coordinator");
 		assert.doesNotMatch(sharedWake!.content, /without tagging @verifier/u, "mid-run question must not trigger verifier warning");
+	});
+});
+
+describe("swarm audit regressions: verifier verdicts, failed shared posts, verifier replacement, and end retirement", () => {
+	it("formats coordinator route notes for steered, woken, and queued members", () => {
+		assert.deepEqual(formatRouteNotes({ steeredMembers: ["a"], wokeMembers: [], queuedMembers: ["b", "c"] }), ["steered @a", "queued @b, @c"]);
+		assert.deepEqual(formatRouteNotes({ steeredMembers: [], wokeMembers: [], queuedMembers: [] }), []);
+	});
+
+	it("treats negated change requests and approvals that tag a worker as sign-off", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Verdicts" });
+		await h.controller.addMember({ name: "builder", brief: "Build", isolation: "shared" }, h.ctx);
+		const dir = h.controller.getSwarmDir()!;
+		const finishTurn = async (from: string, text: string | undefined) => {
+			const launch = h.launched.at(-1)!;
+			if (text) await appendBoardPost(dir, { from, text });
+			launch.options.onSettled?.(settledOk(launch));
+			await settle();
+		};
+		await finishTurn("builder", "@verifier [done] ready for review");
+		assert.equal(h.launched.at(-1)?.options.label, "@verifier");
+		await finishTurn("verifier", "[done] LGTM, no changes requested.");
+		assert.equal(h.controller.getSnapshot().verificationState, "verified", "\"no changes requested\" is an approval");
+
+		await h.controller.postAsCoordinator("@builder tweak the README", "main", h.ctx);
+		await settle();
+		await finishTurn("builder", "@verifier [done] README tweaked");
+		assert.equal(h.launched.at(-1)?.options.label, "@verifier");
+		const launchesBeforeApproval = h.launched.length;
+		await finishTurn("verifier", "@coordinator [done] Verified @builder's fix.");
+		assert.equal(h.launched.length, launchesBeforeApproval, "a verifier approval that mentions a worker does not wastefully wake that worker");
+		assert.equal(h.controller.getSnapshot().verificationState, "verified", "an explicit approval mentioning a worker stays verified");
+		assert.equal(h.controller.getUnverifiedWorkerReason(), undefined);
+	});
+
+	it("still routes a failed shared member's unreconciled post to the member it tags", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Failed shared post" });
+		await h.controller.addMember({ name: "builder", brief: "Build", isolation: "shared" }, h.ctx);
+		const launch = h.launched[0]!;
+		await appendBoardPost(h.controller.getSwarmDir()!, { from: "builder", text: "@verifier [blocked] tests fail; please look at src/a.ts" });
+		launch.options.onSettled?.(settledFail(launch, "model error"));
+		await settle();
+		assert.equal(h.controller.getSnapshot().members.find((m) => m.name === "builder")?.state, "failed");
+		assert.equal(h.launched.at(-1)?.options.label, "@verifier", "shared edits already landed, so the failed member's post still wakes its target");
+	});
+
+	it("lets a custom-named verifier replace the idle standing verifier", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Custom verifier" });
+		await h.controller.addMember({ name: "builder", brief: "Build" }, h.ctx);
+		assert.ok(h.controller.getSnapshot().members.some((m) => m.name === "verifier"), "a standing verifier is auto-added");
+		await h.controller.addMember({ name: "auditor", role: "verifier", brief: "Review every diff" }, h.ctx);
+		const names = h.controller.getSnapshot().members.map((m) => m.name).sort();
+		assert.deepEqual(names, ["auditor", "builder"], "the idle standing verifier is replaced, not kept alongside");
+	});
+
+	it("reports a launched member as queued while its run is starting or waiting on a write owner", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "Queued view" });
+		await h.controller.addMember({ name: "builder", brief: "Build", isolation: "shared" }, h.ctx);
+		const stateOf = () => h.controller.getSnapshot().members.find((m) => m.name === "builder")?.state;
+		assert.equal(stateOf(), "working", "without a runtime thread the member keeps its own state");
+		const thread = { id: h.launched[0]!.runId, state: "queued" } as unknown as SubagentThread;
+		h.runtime.threads.set(thread.id, thread);
+		try {
+			assert.equal(stateOf(), "queued");
+			thread.state = "running";
+			assert.equal(stateOf(), "working");
+			thread.waitingFor = "#20";
+			assert.equal(stateOf(), "queued", "a run waiting for a write owner is not working yet");
+		} finally { h.runtime.threads.delete(thread.id); }
+	});
+
+	it("retires settled member threads on end() so they never resurface as addressable plain runs", async (t) => {
+		const h = await createHarness(t);
+		await h.controller.start(h.ctx, { title: "End retirement" });
+		await h.controller.addMember({ name: "builder", brief: "Build", isolation: "shared" }, h.ctx);
+		const launch = h.launched[0]!;
+		const thread = { id: launch.runId, agentName: "worker", task: launch.task, cwd: h.root, state: "completed", lifecycleVersion: 0, elapsedMs: 0 } as unknown as SubagentThread;
+		h.runtime.threads.set(launch.runId, thread);
+		launch.options.onSettled?.(settledOk(launch));
+		await settle();
+		assert.equal(isAddressableRun(thread), true, "a settled member run looks addressable while only its Swarm guards it");
+		await h.controller.end("Done");
+		assert.equal(thread.retired, true);
+		assert.equal(isAddressableRun(thread), false, "ended Swarm runs cannot be messaged as plain runs");
 	});
 });

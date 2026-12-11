@@ -25,6 +25,8 @@ export interface SubagentThread {
 	control: RunControl; lastSteering?: SteeringReceipt & { message: string }; queueController?: AbortController;
 	generationCompletion: Promise<void>; lifecycleVersion: number; lifecycleOperation?: ThreadLifecycleOperation;
 	sessionId?: string; sessionDir?: string; elapsedMs: number; lastResult?: SingleResult; retired?: boolean; waitingFor?: string; messagingEnabled?: boolean;
+	/** Swarm member runs bypass the plain-run dispatch slots: they start at once and do not count toward free slots. */
+	unslotted?: boolean;
 	finalizeIsolation: (result?: SingleResult) => Promise<WorktreeFinalization | undefined>;
 }
 export interface SubagentRuntime {
@@ -215,14 +217,15 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 		await intr.captureElapsed; const ready = await intr.ready;
 		if (thread.queueController === controller) thread.queueController = undefined;
 		let stoppedResult: SingleResult | undefined, retainedId: string | undefined, pendingId: string | undefined, wrotePending = false;
-		let finDone: Promise<WorktreeFinalization | undefined> = Promise.resolve(undefined);
-		if (wasQ || !runtime.settledRuns.has(runId)) {
+		let finDone: Promise<WorktreeFinalization | undefined> = Promise.resolve(undefined), leaseSettled = ready;
+		if (!runtime.settledRuns.has(runId)) {
 			const prior = thread.lastResult, aborted = { exitCode: 1, stopReason: "aborted" as const, errorMessage: reason, runId };
 			stoppedResult = wasSettle && prior ? { ...prior, runId } : prior ? { ...prior, ...aborted }
 				: { agent: thread.agentName, task: thread.task, messages: [], stderr: reason, usage: run?.usage ?? emptyUsage(), model: run?.model, thinking: run?.thinking, projectCwd: thread.cwd, isolation: thread.isolation, ...aborted };
 			const wt = thread.worktree; let fin: WorktreeFinalization | undefined;
 			try { const runFin = () => thread.finalizeIsolation(stoppedResult); finDone = ready ? runFin() : intr.childFinished.then(runFin); if (ready && await quiesced(finDone)) fin = await finDone; } catch {}
 			if (fin === undefined && thread.isolation === "worktree" && wt) {
+				leaseSettled = false;
 				stoppedResult.integrationStatus = "pending"; stoppedResult.integrationWorktreePath = wt.worktreePath;
 				await persistRecoveryRecords(runtime.configPath, [recoveryRecordFromFinalization(runId, { status: "retained", integrated: false, hadChanges: false, error: PENDING_STOP_RECOVERY_ERROR, ...(existsSync(wt.worktreePath) ? { worktreePath: wt.worktreePath } : {}), ...(existsSync(wt.patchPath) ? { patchPath: wt.patchPath } : {}) }, thread.durableId, Date.now(), wt.originalRoot)]).catch(() => undefined);
 				wrotePending = true; pendingId = `#${runId}`;
@@ -230,10 +233,12 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 			runtime.registerRunResult(runId, stoppedResult); thread.lastResult = stoppedResult;
 			runtime.emitEvent("pi-subagents:run_settled", { runId, agent: stoppedResult.agent, status: wasSettle && !isFailedResult(stoppedResult) ? "completed" : "cancelled", model: stoppedResult.model, thinking: stoppedResult.thinking, isolation: stoppedResult.isolation, integrationStatus: stoppedResult.integrationStatus, elapsedMs: thread.elapsedMs, usage: { ...stoppedResult.usage } });
 		}
-		clearThreadLease(runtime, runId); monitor.removeRun(runId); if (ready) runtime.retireThreadSession(thread);
+		if (leaseSettled) clearThreadLease(runtime, runId);
+		monitor.removeRun(runId); if (ready) runtime.retireThreadSession(thread);
 		void Promise.allSettled([intr.stopping, completion, finDone]).then(async ([, , fin]) => {
 			if (wrotePending && fin.status === "fulfilled" && fin.value !== undefined) await removeRecoveryRecord(runtime.configPath, thread.durableId, PENDING_STOP_RECOVERY_ERROR).catch(() => undefined);
 			if (!ready) runtime.retireThreadSession(thread);
+			clearThreadLease(runtime, runId);
 			runtime.releaseRunLock(runId);
 			if (thread.lifecycleVersion === ver && thread.lifecycleOperation === "stop") thread.lifecycleOperation = undefined;
 			releaseQ();

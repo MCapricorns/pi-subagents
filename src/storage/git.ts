@@ -106,7 +106,7 @@ const withRepoLock = <T>(root: string, op: () => Promise<T>): Promise<T> => with
 // - `merge.default=text` neutralizes planted default merge drivers during `git apply --3way`.
 // - Deliberately not covered: filter.<name>.* clean/smudge drivers (e.g. Git LFS) and explicit `.gitattributes` merge
 //   drivers stay honored, because disabling them would corrupt checkouts that rely on them.
-const NO_HOOKS_PATH = fileURLToPath(import.meta.url);
+export const NO_HOOKS_PATH = fileURLToPath(import.meta.url);
 export const GIT_HARDENED_CONFIG = ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${NO_HOOKS_PATH}`, "-c", "diff.external=", "-c", "merge.default=text"] as const;
 const invokeGit = (runner: CommandRunner, cwd: string, args: readonly string[], env?: Record<string, string>) =>
 	runner("git", [...PLATFORM_GIT_CONFIG, ...GIT_HARDENED_CONFIG, "--no-optional-locks", ...args], {
@@ -170,7 +170,7 @@ export const isWorktreeAvailable = async (cwd: string, runner: CommandRunner = r
 export async function createWorktreeIsolation(cwd: string, options: { runner?: CommandRunner; tempBaseDir: string; baselineCache?: Map<string, string> }): Promise<WorktreeIsolation> {
 	const runner = options.runner ?? runCommand, t = await resolveWorktreeTarget(cwd, runner);
 	const tempDir = await createOwnedTempDir(resolve(options.tempBaseDir), WORKTREE_DIR_PREFIX);
-	const k = comparablePath(tempDir); activeWorktreeLocks.get(k)?.release();
+	const k = comparablePath(tempDir);
 	activeWorktreeLocks.set(k, acquireDirectoryOccupancyLock(tempDir, `.active-${process.pid}-worktree.lock`));
 	const worktreePath = join(tempDir, "worktree"), patchPath = join(tempDir, "changes.patch");
 	const originNm = existsSync(join(t.originalRoot, "node_modules")) ? isNmIgnored(runner, t.originalRoot).catch(() => false) : Promise.resolve(false);

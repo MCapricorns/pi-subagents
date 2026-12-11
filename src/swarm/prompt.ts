@@ -72,7 +72,7 @@ export function buildSwarmWorkerPrompt(input: SwarmWorkerPromptInput): string {
 		...(input.role === "worker" && !input.requestedBy && input.verifierName ? [`Verifier: @${input.verifierName} (tag this verifier when your edits and checks are ready).`] : []),
 		...(input.requestedBy ? [`Parent member: @${input.requestedBy} (helper — report results back to @${input.requestedBy}).`] : []),
 		"Board tools: call `swarm_post` and `swarm_board` directly (never inside a script tool).",
-		...(input.allowHelpers ? ["Helper delegation: if a subtask genuinely benefits from a parallel researcher or disjoint worker, call `swarm_spawn` (helpers cannot spawn further helpers and post back to you on the board)."] : []),
+		...(input.allowHelpers ? ["Helper delegation: if a subtask genuinely benefits from a parallel researcher or disjoint worker, call `swarm_spawn` (helpers cannot spawn further helpers and post back to you on the board; from a Git worktree they start after your turn ends)."] : []),
 		roleNote, "", "Protocol:",
 		"- Always post your completion, critique, handoff, or blocker via `swarm_post` before ending your turn so every peer and coordinator can read it on the board.",
 		`- Prefix final deliverables with \`[done]\` (e.g. \`${input.role === "worker" ? workerTarget : parentTarget} [done] ...\`) and blockers with \`[blocked]\`.`,

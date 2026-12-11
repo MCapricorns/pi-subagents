@@ -197,25 +197,34 @@ export function ensureSafeSubagentsRoot(configPath: string): string {
 	if (!probeTrustedStorageRoot(root)) { mkdirSync(root, { recursive: true, mode: 0o700 }); probeTrustedStorageRoot(root); }
 	return root;
 }
-export function getProjectRoot(configPath: string, cwd?: string): string {
-	if (!cwd) return join(getSubagentsRoot(configPath), "default");
+export function getProjectRoot(configPath: string, cwd: string): string {
 	let c = canonicalizePath(cwd); if (process.platform === "win32") c = c.toLowerCase();
 	return join(getSubagentsRoot(configPath), `${basename(c).replace(/[^\w.-]+/g, "_") || "project"}-${shortDigest(c)}`);
 }
 
+const realpathsMatch = async (a: string, b: string): Promise<boolean> => { try { const [ra, rb] = await Promise.all([realpath(a), realpath(b)]); return samePath(ra, rb); } catch { return false; } };
 export async function managedRecoveryGroup(configPath: string, { worktreePath, patchPath }: { worktreePath?: string; patchPath?: string }): Promise<string | undefined> {
 	if ((worktreePath && !isCanonicalAbsolute(worktreePath)) || (patchPath && !isCanonicalAbsolute(patchPath))) return undefined;
 	const fw = worktreePath ? dirname(worktreePath) : undefined, fp = patchPath ? dirname(patchPath) : undefined, group = fw ?? fp;
 	if (!group || (fw && fp && !samePath(fw, fp)) || (worktreePath && !samePath(worktreePath, join(group, "worktree"))) || (patchPath && !samePath(patchPath, join(group, "changes.patch")))) return undefined;
-	const wtRoot = dirname(group), proj = dirname(wtRoot), root = getSubagentsRoot(configPath);
-	try { const st = await lstat(root); if (st.isSymbolicLink() || !st.isDirectory() || (typeof process.getuid === "function" && st.uid !== process.getuid())) return undefined; } catch (e) { if (!isMissingPathError(e)) throw e; }
-	if (!samePath(wtRoot, join(proj, "worktrees")) || !samePath(dirname(proj), root) || !isCanonicalAbsolute(proj) || !PROJ_DIR_RE.test(basename(proj)) || !isCanonicalAbsolute(group) || !WT_DIR_RE.test(basename(group))) return undefined;
+	const wtRoot = dirname(group), proj = dirname(wtRoot), recRoot = dirname(proj), root = getSubagentsRoot(configPath);
+	// An untrusted root throws (aborting the manifest mutation) instead of silently dropping valid records.
+	probeTrustedStorageRoot(root);
+	// os.tmpdir() may spell the root differently (Windows 8.3 short vs long names) from the recorded paths; accept either spelling of the same real directory while rejecting a symlinked recRoot itself.
+	let underRoot = samePath(recRoot, root);
+	if (!underRoot) {
+		try {
+			const st = await lstat(recRoot);
+			underRoot = !st.isSymbolicLink() && st.isDirectory() && (typeof process.getuid !== "function" || st.uid === process.getuid()) && await realpathsMatch(recRoot, root);
+		} catch { underRoot = false; }
+	}
+	if (!samePath(wtRoot, join(proj, "worktrees")) || !underRoot || !isCanonicalAbsolute(proj) || !PROJ_DIR_RE.test(basename(proj)) || !isCanonicalAbsolute(group) || !WT_DIR_RE.test(basename(group))) return undefined;
 	const chain: Array<[string, string, boolean]> = [[root, proj, true], [proj, wtRoot, true], [wtRoot, group, true], ...(worktreePath ? [[group, worktreePath, true] as [string, string, boolean]] : []), ...(patchPath ? [[group, patchPath, false] as [string, string, boolean]] : [])];
 	for (const [parent, child, isDir] of chain) {
 		try { const e = await lstat(child); if (e.isSymbolicLink() || (isDir ? !e.isDirectory() : !e.isFile())) return undefined; } catch (e) { if (isMissingPathError(e)) continue; throw e; }
 		try { const [rp, rc] = await Promise.all([realpath(parent), realpath(child)]); if (!samePath(dirname(rc), rp)) return undefined; } catch (e) { if (isMissingPathError(e)) return undefined; throw e; }
 	}
-	return group;
+	return join(root, basename(proj), "worktrees", basename(group));
 }
 
 type SqliteCtor = new (location: string) => { close(): void };
@@ -261,7 +270,9 @@ export const isOwnedTempDirLive = (dir: string, owner = readTempOwnerMarker(dir)
 export const createOwnedTempDir = (parentDir: string, prefix: string): Promise<string> => retryWinFs(async () => {
 	await mkdir(parentDir, { recursive: true, mode: 0o700 });
 	const dir = await mkdtemp(join(parentDir, prefix));
-	try { const now = Date.now(); writeFileSync(join(dir, TEMP_OWNER_FILE_NAME), `${JSON.stringify({ pid: process.pid, createdAt: now, bootId: currentBootId(now) })}\n`, "utf8"); } catch {}
+	// Fail closed: an unmarked directory could be swept as an orphan while still in use, so never hand one out.
+	try { const now = Date.now(); writeFileSync(join(dir, TEMP_OWNER_FILE_NAME), `${JSON.stringify({ pid: process.pid, createdAt: now, bootId: currentBootId(now) })}\n`, "utf8"); }
+	catch (e) { try { rmSync(dir, { recursive: true, force: true }); } catch {} throw e; }
 	return dir;
 }, { maxRetries: 3, retryEnoent: true, delayMs: (i) => 15 * (i + 1) });
 
@@ -318,7 +329,6 @@ function sweepDeadPidFiles(dir: string, re: RegExp, opts: SweepOptions = {}): vo
 export function sweepProjectTempDirs(root: string, opts: SweepOptions = {}): void {
 	for (const proj of listProjectDirs(root)) {
 		const tmp = join(proj, "tmp");
-		sweepOrphanDirs(tmp, ["pi-subagents-"], opts);
 		sweepDeadPidFiles(tmp, FLAT_TMP_RE, opts); sweepDeadPidFiles(tmp, ACTIVE_LOCK_RE, opts);
 		sweepDeadPidFiles(join(proj, "sessions"), ACTIVE_LOCK_RE, opts);
 	}

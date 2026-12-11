@@ -267,6 +267,49 @@ describe("Alt+S panel interactive actions and telemetry", () => {
 		assert.equal(events.at(-1), "retire:parser");
 	});
 
+	it("opens a Steer composer for a queued run on m and rejects retired runs", async (t) => {
+		const store = new MonitorStore();
+		const id = store.addRun("worker", "Fix parser", "openai/gpt-5", "high", "shared");
+		store.setStatus(id, "queued");
+		const thread = makeThread({ id, agentName: "worker", task: "Fix parser", state: "queued" });
+		const threads = new Map<number, SubagentThread>([[id, thread]]);
+		const events: string[] = [];
+		const actions: SubagentsPanelActions = { steerRun: async (runId, msg) => { events.push(`steer:${runId}:${msg}`); return `Steered #${runId}.`; } };
+		const tui = { requestRender: () => undefined, terminal: { rows: 16 } } as unknown as TUI;
+		const panel = new SubagentsPanelComponent({ threads }, undefined, tui, plainTheme, mockKeys, () => undefined, store, actions);
+		t.after(() => panel.dispose());
+		panel.handleInput("m");
+		assert.match(panel.render(100).join("\n"), /Steer #1:/u);
+		for (const ch of "start with tests") panel.handleInput(ch);
+		panel.handleInput("\r");
+		await new Promise((r) => setImmediate(r));
+		assert.deepEqual(events, ["steer:1:start with tests"]);
+		thread.retired = true;
+		panel.handleInput("m");
+		assert.match(panel.render(100).join("\n"), /cannot accept a message right now/u);
+	});
+
+	it("counts hidden Recovery Patch lines against the whole patch, not the 64 KiB preview", async (t) => {
+		const dir = await createTempDir(t, "pi-panel-big-patch-");
+		const patchPath = join(dir, "changes.patch"), total = 2_000;
+		await writeFile(patchPath, Array.from({ length: total }, (_, i) => `+const value${i} = "${"x".repeat(60)}";`).join("\n") + "\n", "utf8");
+		const store = new MonitorStore();
+		const id = store.addRun("worker", "Fix src/a.ts", "openai/gpt-mini", "low", "worktree");
+		store.setStatus(id, "failed");
+		const threads = new Map<number, SubagentThread>([[id, makeThread({
+			id, agentName: "worker", task: "Fix src/a.ts", state: "failed", isolation: "worktree",
+			lastResult: { agent: "worker", task: "Fix src/a.ts", exitCode: 1, messages: [], stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 }, isolation: "worktree", integrationStatus: "retained", integrationApplied: false, integrationPatchPath: patchPath },
+		})]]);
+		const tui = { requestRender: () => undefined, terminal: { rows: 30 } } as unknown as TUI;
+		const panel = new SubagentsPanelComponent({ threads }, undefined, tui, plainTheme, mockKeys, () => undefined, store);
+		t.after(() => panel.dispose());
+		panel.handleInput("\r");
+		panel.handleInput("G");
+		const out = panel.render(120).join("\n");
+		assert.match(out, new RegExp(`${total - 120} more patch lines`, "u"));
+		assert.doesNotMatch(out, /truncated at 64 KiB/u, "the preview truncation note must not render as a diff line");
+	});
+
 	it("renders colorized Recovery Patch preview, Spend Ledger, and Verification badges in Alt+S panel", async (t) => {
 		const dir = await createTempDir(t, "pi-panel-patch-");
 		const patchPath = join(dir, "changes.patch");

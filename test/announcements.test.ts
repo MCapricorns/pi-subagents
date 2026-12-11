@@ -22,6 +22,7 @@ describe("session-start recovery announcements", () => {
 		const runtime = createRuntime(pi, configPath);
 		const notices: string[] = [];
 		const widgets: string[] = [];
+		let editorHooks = 0;
 		try {
 			await updateConfig(configPath, (config) => { config.worker.model = "fixture/missing"; });
 			const path = getRecoveryManifestPath(configPath);
@@ -29,13 +30,15 @@ describe("session-start recovery announcements", () => {
 			await writeFile(path, "{unfinished");
 			let releaseStartup!: () => void;
 			const startup = new Promise<void>((resolve) => { releaseStartup = resolve; });
-			registerAnnouncements(pi, runtime, { waitForStartup: () => startup });
+			registerAnnouncements(pi, runtime, { waitForStartup: () => startup, onIdleInterrupt: () => false });
 			const started = handlers.get("session_start")!({}, {
-				cwd: root, mode: "tui", hasUI: true, modelRegistry: { getAvailable: () => [] },
-				ui: { notify: (message: string) => notices.push(message), setWidget: (id: string) => widgets.push(id) },
+				cwd: root, mode: "tui", hasUI: true, modelRegistry: { getAvailable: () => [] }, isIdle: () => true,
+				ui: { notify: (message: string) => notices.push(message), setWidget: (id: string) => widgets.push(id), setEditorComponent: () => { editorHooks++; } },
 			} as unknown as ExtensionContext);
 			await new Promise((resolve) => setImmediate(resolve));
 			assert.deepEqual(notices, [], "recovery notices wait for the startup sweep");
+			assert.deepEqual(widgets, ["pi-subagents"], "the active-runs widget does not wait for the startup sweep");
+			assert.equal(editorHooks, 1, "the idle-Esc hook does not wait for the startup sweep");
 			releaseStartup();
 			await started;
 			assert.deepEqual(widgets, ["pi-subagents"]);

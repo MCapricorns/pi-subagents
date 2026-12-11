@@ -45,6 +45,14 @@ describe("buildReadOnlyGitArgs", () => {
 		assert.deepEqual(remoteShowAfterDash.slice(remoteShowAfterDash.indexOf("remote")), ["remote", "show", "-n", "--", "origin", "-n"]);
 
 		assert.ok(diffArgs.some((a) => a.startsWith("core.hooksPath=")), "git_read shares core.hooksPath hardening");
+		const logArgs = buildReadOnlyGitArgs(["log", "--show-signature", "-n", "1"]);
+		assert.ok(logArgs.includes("log.showSignature=false"), "signature display is off by default");
+		const hooksPlaceholder = logArgs.find((a) => a.startsWith("core.hooksPath="))!.slice("core.hooksPath=".length);
+		for (const key of ["gpg.program", "gpg.ssh.program", "gpg.x509.program"]) {
+			const v = logArgs.find((a) => a.startsWith(`${key}=`));
+			assert.equal(v?.slice(key.length + 1), join(hooksPlaceholder, "disabled"), `${key} points at an impossible child path beneath the regular-file hooks placeholder`);
+			assert.ok(logArgs.indexOf(v!) < logArgs.indexOf("log"), `${key} is a global -c option`);
+		}
 
 		for (const valid of [
 			["status", "--short"],

@@ -10,6 +10,7 @@ import type { IsolationMode } from "../storage/git.ts";
 import { countSwarmMemberStates, readAllBoardPostsSince, type BoardPost } from "../swarm/board.ts";
 import type { SwarmController, SwarmSnapshot, SwarmVerificationState } from "../swarm/controller.ts";
 import { formatRightTelemetry } from "./widget.ts";
+import { isAddressableRun } from "./mentions.ts";
 
 const SEP = " · ", TAB_LABELS = ["1 Overview", "2 Board", "3 Members"] as const;
 const HINTS = {
@@ -45,17 +46,26 @@ type DetailModel = { title: string; summary: string; body: string[]; hints: read
 type TabSlot = "normal" | "overview" | "board" | "members";
 interface PanelRunEntry { id: number; agent: string; task: string; label: string; explicitLabel?: boolean; stateLabel: string; iconStatus: RunIconStatus; priority: number; order: number; model?: string; thinking?: string; isolation?: IsolationMode; integrationStatus?: RunView["integrationStatus"]; integrationApplied?: boolean; cwd?: string; executionCwd?: string; elapsed: string; usage?: UsageStats; activity?: string; recentActivity: string[]; errorMessage?: string; result?: SingleResult; }
 
+/** A file preview: up to 64 KiB of text, an optional truncation note, and the full file's line count. */
+interface FilePreview { text: string; note?: string; totalLines: number }
+const countLines = (text: string) => { let n = 1; for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) n++; return n; };
+function loadFilePreview(path: string): FilePreview {
+	try {
+		const raw = cleanDisplayText(readFileSync(path, "utf8")).trimEnd(); if (!raw) return { text: "(empty result file)", totalLines: 1 };
+		const clipped = truncateUtf8Bytes(raw, 64 * 1024);
+		return { text: clipped.text, totalLines: countLines(raw), ...(clipped.truncated ? { note: `… (truncated at 64 KiB; open ${path} for full output)` } : {}) };
+	} catch { return { text: `(result file no longer on disk: ${path})`, totalLines: 1 }; }
+}
 /** Read a saved result file safely up to 64 KiB (ANSI-stripped, UTF-8 boundary safe). */
 export function readResultPreview(path: string): string {
-	try {
-		const raw = cleanDisplayText(readFileSync(path, "utf8")).trimEnd(); if (!raw) return "(empty result file)";
-		const clipped = truncateUtf8Bytes(raw, 64 * 1024);
-		return clipped.truncated ? `${clipped.text}\n… (truncated at 64 KiB; open ${path} for full output)` : clipped.text;
-	} catch { return `(result file no longer on disk: ${path})`; }
+	const p = loadFilePreview(path);
+	return p.note ? `${p.text}\n${p.note}` : p.text;
 }
 
 const shortTime = (t?: string) => (t ? /T(\d{2}:\d{2}:\d{2})/u.exec(t)?.[1] ?? t : undefined);
 const memberColor = (s: SwarmMemberView["state"]): "accent" | "error" | "success" | "dim" => (s === "working" || s === "queued" ? "accent" : s === "failed" ? "error" : s === "waiting" ? "success" : "dim");
+// Hollow dot for queued members, matching the widget's queued icon.
+const memberDot = (s: SwarmMemberView["state"]) => (s === "queued" ? "○" : "●");
 const cardGeo = (w: number) => { const width = Math.max(8, w), inner = Math.max(1, width - 2), inset = inner >= 5 ? 1 : 0; return { width, inset, content: Math.max(1, inner - inset * 2) }; };
 const clampScroll = (s: number, total: number, rows: number) => Math.max(0, Math.min(s, Math.max(0, total - rows)));
 const ensureVisible = (s: number, b: Block | undefined, total: number, rows: number) => clampScroll(!b ? s : b.startLine < s ? b.startLine : b.endLine >= s + rows ? b.endLine - rows + 1 : s, total, rows);
@@ -136,7 +146,7 @@ export class SubagentsPanelComponent implements Component, Focusable {
 	private s = { swarmTab: 0 as 0 | 1 | 2, overviewTouched: false, detail: undefined as PanelDetail | undefined, detailScroll: 0, pinBottom: false, maxScroll: 0, channel: undefined as string | undefined, openedInSwarm: false, loadVer: 0, loadedHead: -1, disposed: false, focused: false, confirmStop: undefined as ConfirmStop | undefined, composer: undefined as ComposerState | undefined, notice: undefined as { text: string; isError?: boolean } | undefined };
 	private posts: BoardPost[] = [];
 	private readonly ticker: ReturnType<typeof createTickTimer>;
-	private readonly resultCache = new Map<string, { mtimeMs: number; size: number; text: string }>();
+	private readonly resultCache = new Map<string, { mtimeMs: number; size: number; preview: FilePreview }>();
 	private readonly unsubMonitor: () => void;
 	private readonly unsubSwarm: (() => void) | undefined;
 	private readonly runtime: SubagentsPanelRuntime; private readonly swarm: PanelSwarm | undefined; private readonly tui: TUI; private readonly theme: Theme; private readonly keys: KeybindingsManager; private readonly done: (value: undefined) => void; private readonly store: MonitorStore; private readonly actions: SubagentsPanelActions | undefined;
@@ -170,21 +180,21 @@ export class SubagentsPanelComponent implements Component, Focusable {
 	private get footerExtraRows() { return (this.s.composer ? 1 : 0) + (this.s.confirmStop || this.s.notice ? 1 : 0); }
 	private get rows() { const r = this.tui.terminal?.rows, base = !r || r <= 0 ? 16 : Math.max(4, Math.min(16, Math.floor((r * 85) / 100) - 4)); return Math.max(2, base - this.footerExtraRows); }
 	private marker(sel: boolean) { return sel ? this.theme.fg("accent", this.theme.bold("▸ ")) : "  "; }
-	private memberPrefix(m: SwarmMemberView, sel: boolean, tint: boolean) { const c = memberColor(m.state), n = sel ? this.theme.fg("accent", this.theme.bold("@" + m.name)) : tint ? this.theme.fg(c, "@" + m.name) : "@" + m.name; return `${this.marker(sel)}${this.theme.fg(c, "●")} ${n} ${this.theme.fg(c, m.state)}`; }
+	private memberPrefix(m: SwarmMemberView, sel: boolean, tint: boolean) { const c = memberColor(m.state), n = sel ? this.theme.fg("accent", this.theme.bold("@" + m.name)) : tint ? this.theme.fg(c, "@" + m.name) : "@" + m.name; return `${this.marker(sel)}${this.theme.fg(c, memberDot(m.state))} ${n} ${this.theme.fg(c, m.state)}`; }
 	private unavailable(heading: string, msg: string, blank = false): DetailModel { return { title: this.theme.fg("accent", this.theme.bold(heading)) + this.theme.fg("dim", SEP + "unavailable"), summary: "", body: [...(blank ? [""] : []), this.theme.fg("dim", msg)], hints: HINTS.detail }; }
-	private readCachedFile(file: string): string {
+	private readCachedFile(file: string): FilePreview {
 		try {
 			const st = statSync(file), c = this.resultCache.get(file);
-			if (c && c.mtimeMs === st.mtimeMs && c.size === st.size) return c.text;
-			const text = readResultPreview(file);
-			this.resultCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, text });
-			return text;
-		} catch { this.resultCache.delete(file); return readResultPreview(file); }
+			if (c && c.mtimeMs === st.mtimeMs && c.size === st.size) return c.preview;
+			const preview = loadFilePreview(file);
+			this.resultCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, preview });
+			return preview;
+		} catch { this.resultCache.delete(file); return loadFilePreview(file); }
 	}
 	private pushPatchPreview(body: string[], patchPath: string | undefined, width: number): void {
 		if (!patchPath || !existsSync(patchPath)) return;
-		const theme = this.theme, raw = this.readCachedFile(patchPath), lines = raw.split(/\r?\n/u);
-		const capped = lines.slice(0, 120);
+		// Count hidden lines against the whole patch, not the 64 KiB preview, and keep the truncation note out of the diff body.
+		const theme = this.theme, preview = this.readCachedFile(patchPath), capped = preview.text.split(/\r?\n/u).slice(0, 120);
 		pushSection(body, theme, "Recovery Patch", width);
 		for (const line of capped) {
 			const wrapped = wrapPlain(line, width, "  ");
@@ -196,7 +206,9 @@ export class SubagentsPanelComponent implements Component, Focusable {
 				else body.push(theme.fg("dim", w));
 			}
 		}
-		if (lines.length > capped.length) body.push(theme.fg("dim", `  … (${lines.length - capped.length} more patch lines; open ${patchPath})`));
+		const hidden = preview.totalLines - capped.length;
+		if (hidden > 0) body.push(theme.fg("dim", `  … (${hidden} more patch lines; open ${patchPath})`));
+		else if (preview.note) body.push(...wrapFg(theme, "dim", preview.note, width));
 	}
 	private formatVerificationBadge(state?: SwarmVerificationState): string {
 		if (!state || state === "none") return "";
@@ -225,8 +237,8 @@ export class SubagentsPanelComponent implements Component, Focusable {
 		const theme = this.theme, heading = headingRule(theme, "Result", width), file = entry.result?.resultFile, inline = entry.result ? getResultOutput(entry.result) : undefined, hasInline = Boolean(inline && inline !== "(no output)");
 		let out: string[] = [];
 		if (file && existsSync(file)) {
-			const text = this.readCachedFile(file);
-			out = [heading, ...wrapPlain(text, width, "  ")];
+			const { text, note } = this.readCachedFile(file);
+			out = [heading, ...wrapPlain(text, width, "  "), ...(note ? wrapFg(theme, "dim", note, width) : [])];
 		} else if (file) out = hasInline ? [heading, theme.fg("dim", "  (result file no longer on disk; showing inline output)"), ...wrapPlain(inline!, width, "  ")] : [heading, ...wrapFg(theme, "dim", `(result file no longer on disk: ${file})`, width)];
 		else if (hasInline) out = [heading, ...wrapPlain(inline!, width, "  ")];
 		if (out.length) { if (body.length) body.push(""); body.push(...out); }
@@ -274,7 +286,7 @@ export class SubagentsPanelComponent implements Component, Focusable {
 			const byName = new Map(snap.members.map((m) => [m.name, m]));
 			for (const t of snap.threads) {
 				const tag = t.status ? " " + theme.fg(t.status === "done" ? "success" : t.status === "blocked" ? "error" : t.status === "verifying" ? "warning" : "dim", `[${t.status}]`) : "";
-				const roster = t.members.map((n) => { const m = byName.get(n); return (m ? theme.fg(memberColor(m.state), "●") : "") + theme.fg("dim", "@" + oneLine(n)); }).join(" ");
+				const roster = t.members.map((n) => { const m = byName.get(n); return (m ? theme.fg(memberColor(m.state), memberDot(m.state)) : "") + theme.fg("dim", "@" + oneLine(n)); }).join(" ");
 				pre.push(...wrapTextWithAnsi(`${theme.fg("accent", theme.bold(oneLine(t.id)))}${tag} ${oneLine(t.title)}${roster ? "  " + roster : ""}`, Math.max(1, width - 4)).map((p, i) => (i === 0 ? "  " : "    ") + p));
 				if (t.goal) pre.push(...wrapFg(theme, "dim", t.goal, width, "    "));
 			}
@@ -349,7 +361,7 @@ export class SubagentsPanelComponent implements Component, Focusable {
 		if (!authored.length) body.push(theme.fg("dim", "  (no posts authored yet)"));
 		else for (const p of authored) { body.push(`  ${theme.fg("dim", "#" + p.seq)} ${theme.fg("accent", "#" + oneLine(p.channel))}${p.time ? theme.fg("dim", ` (${oneLine(p.time)})`) : ""}`); body.push(...wrapPlain(p.text, width, "    ")); }
 		const hasAct = Boolean(this.actions?.postToBoard || this.actions?.retireMember);
-		return { title: `${theme.fg(memberColor(m.state), "●")} ${theme.fg("accent", theme.bold("Member @" + m.name))}`, summary: m.role + SEP + m.state, body, hints: hasAct ? HINTS.memberDetailAct : HINTS.detail };
+		return { title: `${theme.fg(memberColor(m.state), memberDot(m.state))} ${theme.fg("accent", theme.bold("Member @" + m.name))}`, summary: m.role + SEP + m.state, body, hints: hasAct ? HINTS.memberDetailAct : HINTS.detail };
 	}
 
 	private renderCard(s: { width: number; title?: string; summary?: string; body: readonly string[]; highlight?: Block; hints: readonly string[]; note?: string }): string[] {
@@ -464,8 +476,8 @@ export class SubagentsPanelComponent implements Component, Focusable {
 				this.triggerStopOrRetire({ kind: "run", runId, label: `#${runId}` }); return true;
 			}
 			if (data === "m" && this.actions.steerRun) {
-				if (!thread || thread.retired || (thread.state !== "running" && thread.state !== "completed")) { this.setNotice(`Run #${runId} cannot accept a message right now.`, true); return true; }
-				const prompt = thread.state === "running" ? `Steer #${runId}: ` : `Follow-up #${runId}: `;
+				if (!thread || !isAddressableRun(thread)) { this.setNotice(`Run #${runId} cannot accept a message right now.`, true); return true; }
+				const prompt = thread.state === "completed" ? `Follow-up #${runId}: ` : `Steer #${runId}: `;
 				this.openComposer({ kind: "run", runId, input: new Input({ prompt, placeholder: "type message and press Enter" }) }); return true;
 			}
 			return false;

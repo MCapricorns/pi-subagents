@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getSubagentsRoot } from "../src/storage/fs.ts";
 import { emptyUsage, monitor } from "../src/core/monitor.ts";
-import { MAX_CONCURRENT_SUBAGENTS } from "../src/agents/roles.ts";
+import { dispatchCapacity, MAX_CONCURRENT_SUBAGENTS } from "../src/agents/roles.ts";
 import { BackgroundTaskQueue } from "../src/agents/runner.ts";
 import { createRuntime, type CompletionMessageItem } from "../src/agents/runtime.ts";
 
@@ -89,6 +89,27 @@ describe("bounded background execution", () => {
 			settlementGate.resolve();
 			await queue.waitForIdle();
 		}
+	});
+
+	it("starts unslotted (Swarm member) tasks at once without holding or waiting for a slot", async () => {
+		const queue = new BackgroundTaskQueue(2);
+		const gate = deferred();
+		const started: string[] = [];
+		const body = (id: string) => async () => { started.push(id); await gate.promise; };
+		queue.enqueue(body("plain-1")); queue.enqueue(body("plain-2")); queue.enqueue(body("plain-3"));
+		const members = Array.from({ length: 7 }, (_, i) => queue.enqueue(body(`member-${i + 1}`), undefined, { unslotted: true }));
+		try {
+			assert.deepEqual(started, ["plain-1", "plain-2", ...members.map((_, i) => `member-${i + 1}`)], "every unslotted member starts while the third plain run still queues");
+			assert.equal(queue.activeCount, 2, "unslotted members never occupy a plain slot");
+			assert.equal(queue.pendingCount, 1);
+			assert.deepEqual(dispatchCapacity([
+				{ id: 1, state: "running" }, { id: 2, state: "running", unslotted: true }, { id: 3, state: "queued", unslotted: true },
+			]), { activeIds: new Set([1, 2, 3]), available: MAX_CONCURRENT_SUBAGENTS - 1 }, "free slots ignore Swarm runs while escalation still sees every live run");
+		} finally {
+			gate.resolve();
+			await queue.waitForIdle();
+		}
+		assert.deepEqual(started.at(-1), "plain-3");
 	});
 
 	it("reports a synchronous task exception and still releases ownership", async () => {

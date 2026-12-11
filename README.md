@@ -31,7 +31,7 @@ Requires Pi `>= 1.7.0` and Node.js `>= 22.19.0`.
 ## Why pi-subagents
 
 - **Tiered models + spend ledger.** Keep your strongest model on planning and verification while cheaper/faster models handle exploration and edits, with per-role/model token and cost breakdowns in `Alt+S`, Swarm end summaries, and `/subagents-doctor`. (Saves main-model budget, not total tokens — briefs, separate contexts, and review still consume tokens.)
-- **Auto Git worktree isolation.** Up to five workers run in parallel, each in its own detached Git worktree snapped from your current checkout (including dirty edits), merged back one repo at a time with atomic apply / 3-way fallback and inline colorized patch diff previews on conflict.
+- **Auto Git worktree isolation.** Up to five plain workers run in parallel (Swarm members are uncapped), each in its own detached Git worktree snapped from your current checkout (including dirty edits), merged back one repo at a time with atomic apply / 3-way fallback and inline colorized patch diff previews on conflict.
 - **Auto-escalating Swarm + mandatory strongest verifier.** In interactive sessions, 3+ live runs automatically switch into Swarm mode on a shared board with `@mention` wakeups, channels, and a read-only `@verifier` that defaults to **Worker's model at its strongest thinking level** and gates `swarm({ action: "end" })` until changes are signed off.
 - **Zero-turn `@mention` routing.** Type `@member <msg>`, `@#channel <msg>`, `@all <msg>`, or `@#12 <msg>` right at the Pi prompt (with live `@` autocomplete) to steer runs or message Swarm members without spending a main-model turn.
 - **Interactive `Alt+S` control panel.** Inspect live briefs, activity trails, full saved outputs, Usage telemetry, and colorized Recovery Patches — plus press `m` to steer/post inline or double-press `x` to stop a run or retire a member.
@@ -65,7 +65,7 @@ One-command read-only health check covering:
 - v2 config parsing and role/verifier model resolution (including `/scoped-models` and credential hints)
 - Git version and worktree availability for the current working directory
 - Temp storage root trust (`probeTrustedStorageRoot`), disk usage, and `pi-subagents-recovery.json` manifest health
-- Active `codemode` mode, free dispatch slots (`N/5`), Swarm state, and current-session Role/Model Spend Ledger
+- Active `codemode` mode, free plain dispatch slots (`N/5`; Swarm members never use one), Swarm state, and current-session Role/Model Spend Ledger
 
 ## Roles & tools
 
@@ -82,7 +82,7 @@ Plain subagent runs never delegate, commit, push, or release, yet support full b
 | `subagent({ agent, task })` / `subagent({ tasks })` | Launch one run or up to five independent runs in parallel (`wait: true` returns on first completion in interactive sessions; `swarm: false` disables auto-escalation) |
 | `subagent_status({ id? })` | Inspect live progress, result file, session, and worktree status (omit `id` to list all) |
 | `subagent_message({ id, message })` | Main → child: steer an active (running or queued/starting) subagent, or continue a finished one; inside plain children, `subagent_message({ to: "main" \| "peers" \| "#<id>", message? })` messages main, lists live siblings, or steers a live sibling |
-| `swarm({ action })` | Control Swarm mode: `start`, `title`, `add` (single, 1–5 sharded `tasks`, or warm `fork`), `models`, `model` (`resume: true`), `retire`, `channel`, `status`, `end` (`summary`, `force`) |
+| `swarm({ action })` | Control Swarm mode: `start`, `title`, `add` (single, any number of sharded `tasks`, or warm `fork`), `models`, `model` (`resume: true`), `retire`, `channel`, `status`, `end` (`summary`, `force`) |
 | `swarm_post({ text, channel? })` | Post to the shared board; `@name`, `@#channel`, or `@all` wake idle targets and steer working members live (warns on unknown/retired targets; CJK-adjacent safe) |
 | `swarm_board({ since?, seqs?, channel?, from?, tail?, limit? })` | Read or filter board history on demand — no polling needed |
 | `swarm_spawn({ name, role?, brief, isolation? })` | Available to top-level Swarm workers to spawn bounded depth-1 helpers in the same Swarm |
@@ -105,6 +105,7 @@ Paths like `@src/index.ts`, unknown names, or bare `@mentions` without a message
 ## Swarm mode & verifier sign-off gate
 
 - **Automatic or manual start:** In interactive sessions, any `subagent` call that would leave 3+ runs live automatically escalates to Swarm mode (using your latest request as the goal and creating plan threads `T1`, `T2`, ...). Start manually anytime with `/swarm <goal>` or `swarm({ action: "start", ... })`.
+- **No member cap:** Swarm members (including `swarm_spawn` helpers) start immediately outside the five plain-run dispatch slots, and `swarm({ action: "add", tasks })` accepts any number of shards. Each live member is its own Pi process, so size the swarm to your machine and model budget.
 - **Full tool freedom with write-lease safety:** Main keeps all workspace, shell, `codemode`, MCP, `subagent*`, and `swarm*` tools active without mutating toolsets. Only colliding edits to files currently leased by an active worker are blocked (covering both direct edits and nested `codemode` `tools.edit`/`tools.write` calls).
 - **Reliable shared board & inbox:** Every member maintains a real per-member unread inbox (`pendingInbox` + `deliveredSeqs`), so own posts, unrelated sibling chatter, truncated wakeup pages, and out-of-order worktree handoffs never drop messages or cause false `✉ N` badges. Worktree workers hold outbound `[done]` deliverables, peer/verifier wakeups, and child board visibility until Git integration succeeds (so reviewers never inspect unapplied edits), while mid-run `@coordinator` questions and `[blocked]` posts wake main immediately for live guidance.
 - **True Verifier Sign-off Gate:** A standing `@verifier` joins automatically whenever authors are added and cannot be retired while other members remain. Live status badges track verification state in `Alt+S` and `swarm({ action: "status" })`:
@@ -118,8 +119,9 @@ Paths like `@src/index.ts`, unknown names, or bare `@mentions` without a message
 
 Open the unified panel anytime with **Alt+S** or `/swarm board`:
 
-- **Navigation:** `↑`/`↓` or `j`/`k` move/scroll · `Enter` opens run/member/post details · `Tab` or `1`–`3` switch Overview / Board / Members in Swarm mode · `c` cycles channels in Board · `Esc` goes back · `q` closes.
-- **Inline composer (`m`):** Press `m` on a plain run to steer or send a follow-up, or in Swarm tabs to post directly to the board (auto-prefills `@member ` when focused on a member).
+- **Navigation:** `↑`/`↓` or `j`/`k` move/scroll · `Enter` opens run/member/post details · `Tab` or `1`–`3` switch Overview / Board / Members in Swarm mode · `c` cycles channels in Board · in a detail view `q`, `Backspace`, or `Esc` goes back · from a list `q` or `Esc` closes the panel.
+- **Swarm view:** While a Swarm is active, `Alt+S` shows only the Swarm tabs; stop plain (non-Swarm) runs with `/subagents-stop`.
+- **Inline composer (`m`):** Press `m` on a queued or running plain run to steer it, on a completed one to send a follow-up, or in Swarm tabs to post directly to the board (auto-prefills `@member ` when focused on a member).
 - **Safe stop/retire (`x`):** Double-press `x` to confirm stopping a plain run or retiring a Swarm member (`Esc` cancels confirmation; stopping a plain run notifies the main model so it won't silently restart it).
 - **Rich diagnostics inside details:** Every Run Detail and Member Detail displays `Usage` telemetry (turns, tokens, cache, cost), activity trails, saved output preview, and — whenever a worktree conflict retained a patch — an inline colorized **`Recovery Patch`** unified diff preview (capped at 120 lines).
 - **Role/Model Spend Ledger:** Summarized automatically across Normal list header, Swarm Overview, `swarm({ action: "end" })`, and `/subagents-doctor`.
@@ -127,8 +129,8 @@ Open the unified panel anytime with **Alt+S** or `/swarm board`:
 
 ## Isolation, stopping & Git hardening
 
-- **Worktree lifecycle:** Workers run in a detached temporary Git worktree by default (`isolation: "worktree" | "shared"` overrides per call; `subagent_message` preserves the source run's isolation mode and automatic fallback). Worktree patches apply one repo at a time using atomic `git apply --check` + `git apply`, falling back to `--3way` only on conflict; failed merges retain the patch and worktree and surface them at startup and in `Alt+S`.
-- **Git config & `git_read` hardening:** Every parent worktree Git command neutralizes `core.fsmonitor`, `core.hooksPath` (pointed at a regular file), `diff.external`, and `merge.default=text` while skipping optional locks, preventing a child from planting repo-config hooks or drivers that execute in the parent. `git_read` further enforces `-n` on `remote show` (no network/SSH calls), `--no-ext-diff --no-textconv` on diffs/reflog/stash/blame, and blocks `--filters`. *(Defense in depth, not a sandbox: Git worktree filters such as LFS remain honored for checkout correctness.)*
+- **Worktree lifecycle:** Workers run in a detached temporary Git worktree by default, snapshotting your current checkout including uncommitted edits and untracked files (`isolation: "worktree" | "shared"` overrides per call; `subagent_message` preserves the source run's isolation mode and automatic fallback). Worktree patches apply one repo at a time using atomic `git apply --check` + `git apply`, falling back to `--3way` only on conflict; failed merges retain the patch and worktree and surface them at startup and in `Alt+S`.
+- **Git config & `git_read` hardening:** Every parent worktree Git command neutralizes `core.fsmonitor`, `core.hooksPath` (pointed at a regular file), `diff.external`, and `merge.default=text` while skipping optional locks, preventing a child from planting repo-config hooks or drivers that execute in the parent. `git_read` further enforces `-n` on `remote show` (no network/SSH calls), `--no-ext-diff --no-textconv` on diffs/reflog/stash/blame, blocks `--filters`, and disables signature-verification helpers (`log.showSignature=false`, `gpg.program` / `gpg.ssh.program` / `gpg.x509.program` pointed at an impossible child path beneath a regular file). *(Defense in depth, not a sandbox: Git worktree filters such as LFS remain honored for checkout correctness.)*
 - **Stopping & shutdown:**
   - **Escape** (streaming or idle) immediately ends an active Swarm or stops unfinished plain runs, clears the widget, and preserves finished results (leaving autocomplete, `!` bash input, and idle double-Esc `/tree` intact).
   - `/subagents-stop [id|all]` stops plain runs from the command bar (Swarm runs are stopped via `/swarm end`, `Alt+S`, or `swarm({ action: "retire" })`).

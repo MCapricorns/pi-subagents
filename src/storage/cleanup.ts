@@ -24,7 +24,7 @@ export interface RecoveryRecord { durableId: string; runId: number; createdAt: n
 interface ProjectUsage { path: string; bytes: number; sessions: number; worktrees: number }
 export interface CleanupUsage { projects: ProjectUsage[]; totalBytes: number }
 export interface CleanupResult { before: CleanupUsage; after: CleanupUsage; freedBytes: number; removedProjects: string[] }
-interface CleanupThreadLike { cwd: string; state: string; lifecycleOperation?: string; sessionDir?: string; sessionId?: string; lastResult?: { resultFile?: string } }
+interface CleanupThreadLike { cwd: string; state: string; lifecycleOperation?: string; sessionDir?: string; sessionId?: string; worktree?: { tempDir?: string }; lastResult?: { resultFile?: string } }
 export interface CleanupRuntime { threads: ReadonlyMap<unknown, CleanupThreadLike>; resultFiles?: Set<string>; sessionDirs?: ReadonlySet<string>; swarmSessions?: ReadonlySet<string>; swarmProjects?: ReadonlySet<string> }
 
 const bestEffort = (fn: () => void) => { try { fn(); } catch {} };
@@ -35,8 +35,8 @@ const pathExistsFailClosed = (p: string) => { try { lstatSync(p); return true; }
 // --- Recovery manifest ---
 export const getRecoveryManifestPath = (configPath: string): string => join(getSubagentsRoot(configPath), RECOVERY_FILE);
 const recKey = (r: RecoveryRecord) => `${r.durableId}\0${r.worktreePath ?? ""}\0${r.patchPath ?? ""}\0${r.error ?? ""}`;
-const hasArtifact = (r: RecoveryRecord) => Boolean((r.worktreePath && existsSync(r.worktreePath)) || (r.patchPath && existsSync(r.patchPath)));
-const rmGroup = (r: RecoveryRecord, dir: string) => removeWorktreeGroup({ originalRoot: r.originalRoot, worktreePath: r.worktreePath ?? join(dir, "worktree"), tempDir: dir });
+const hasArtifact = (r: RecoveryRecord, dir: string) => Boolean((r.worktreePath && existsSync(join(dir, "worktree"))) || (r.patchPath && existsSync(join(dir, "changes.patch"))));
+const rmGroup = (r: RecoveryRecord, dir: string) => removeWorktreeGroup({ originalRoot: r.originalRoot, worktreePath: join(dir, "worktree"), tempDir: dir });
 const resolveGroups = (cfg: string, recs: readonly RecoveryRecord[]) => Promise.all(recs.map((r) => managedRecoveryGroup(cfg, r)));
 const validRecs = async (cfg: string, recs: readonly RecoveryRecord[]) => { const g = await resolveGroups(cfg, recs); return recs.filter((_r, i) => g[i] !== undefined); };
 
@@ -127,10 +127,10 @@ export async function announceRecoveryRecords(cfg: string, ctx: { hasUI?: boolea
 		const g = groups[i];
 		if (!g || !samePath(dirname(dirname(g)), proj)) continue;
 		local.add(recKey(r));
-		if (r.integrated && hasArtifact(r)) jobs.push(rmGroup(r, g));
+		if (r.integrated && hasArtifact(r, g)) jobs.push(rmGroup(r, g));
 	}
 	if (jobs.length) await Promise.all(jobs);
-	const live = await mutateRecovery(cfg, true, [] as RecoveryRecord[], async (m) => { const rem = (await validRecs(cfg, m.records)).filter(hasArtifact); return { next: rem.length !== m.sourceCount ? rem : undefined, out: rem }; });
+	const live = await mutateRecovery(cfg, true, [] as RecoveryRecord[], async (m) => { const gs = await resolveGroups(cfg, m.records), rem = m.records.filter((r, i) => gs[i] !== undefined && hasArtifact(r, gs[i]!)); return { next: rem.length !== m.sourceCount ? rem : undefined, out: rem }; });
 	for (const r of live) {
 		if (!local.has(recKey(r))) continue;
 		const wt = r.worktreePath && stripVTControlCharacters(r.worktreePath), patch = r.patchPath && stripVTControlCharacters(r.patchPath);
@@ -231,7 +231,8 @@ const activeProjectDirs = (cfg: string, rt: Pick<CleanupRuntime, "threads" | "sw
 ]);
 const protectedPathsOf = (rt: CleanupRuntime, claimed: ReadonlySet<string>) => [
 	...claimed, ...(rt.sessionDirs ?? []), ...(rt.swarmSessions ?? []),
-	...[...rt.threads.values()].flatMap((t) => { const a = isActive(t) ? resolveSessionArtifactPath(t.sessionDir, t.sessionId) : undefined; return a ? [a] : []; }),
+	// Active runs keep their session artifact and whole worktree group (worktree + patch) even if a lock file is missing.
+	...[...rt.threads.values()].flatMap((t) => { if (!isActive(t)) return []; const a = resolveSessionArtifactPath(t.sessionDir, t.sessionId), wt = t.worktree?.tempDir; return [...(a ? [a] : []), ...(wt ? [wt] : [])]; }),
 ];
 
 async function reclaimWithinBudgets(root: string, keep: (p: string) => boolean, now: number, projBudget: number, totalBudget: number): Promise<number> {

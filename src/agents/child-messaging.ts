@@ -2,17 +2,14 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { optStr, reqStr, toolReply } from "../core/config.ts";
+import type { ChildBridgeReply } from "./runner.ts";
 
 export const CHILD_BRIDGE_PREFIX = "pi-subagents-bridge:";
 export const CHILD_MESSAGING_TOOL_NAME = "subagent_message";
+// Outlasts the parent's 10 s sibling steer acknowledgement so its precise delivery error reaches the child.
+const BRIDGE_REPLY_TIMEOUT_MS = 15_000;
 
-interface BridgeReply {
-	ok: boolean;
-	text: string;
-	details?: Record<string, unknown>;
-}
-
-function parseBridgeReply(raw: string): BridgeReply | undefined {
+function parseBridgeReply(raw: string): ChildBridgeReply | undefined {
 	try {
 		const parsed: unknown = JSON.parse(raw);
 		if (!parsed || typeof parsed !== "object") return undefined;
@@ -53,7 +50,7 @@ export default function (pi: ExtensionAPI): void {
 			const raw = await ctx.ui.input(
 				CHILD_BRIDGE_PREFIX + token,
 				JSON.stringify({ to, ...(msg ? { message: msg } : {}) }),
-				{ signal, timeout: 10_000 },
+				{ signal, timeout: BRIDGE_REPLY_TIMEOUT_MS },
 			);
 			if (!raw) return toolReply("Parent messaging bridge did not respond.", {}, true);
 			const parsed = parseBridgeReply(raw);

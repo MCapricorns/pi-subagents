@@ -1,5 +1,40 @@
 # Changelog
 
+## 7.0.31
+
+- **Uncapped Swarm members:** Swarm members (and `swarm_spawn` helpers) start immediately outside the five plain-run dispatch slots (`unslotted` queue entries that never hold a slot or count toward free slots), and `swarm({ action: "add", tasks })` accepts any number of shards.
+- **Write-lease fixes (falsely serialized shared workers):**
+  - Parse `**Owned paths（严格限定，禁止触碰 …）：**`-style headers: longer headers, trailing ASCII or full-width parenthetical qualifiers (whose own colons no longer end the header), `禁止触碰` / `严禁修改` / `勿碰` / `不要触碰` negative clauses, and `现状` / `current state` context lines that never yield write targets.
+  - Treat trailing directory globs (`src/session/**`, `src/ui/*`) as directory targets instead of dropping them; other globs (`tray*`, `src/*.ts`) stay ignored.
+  - Stop slicing `~/…` home paths into cwd- or drive-relative targets (the source of `waiting for #20 (d:\.pi\agent\models.json)`).
+  - Keep the write lease of a stopping or settling worker (even once retired) until its stop or worktree apply finishes, for both new dispatches and main's edit guard.
+- **Swarm correctness:**
+  - Verifier verdicts: "no changes requested" / "no fix required" no longer read as a critique, and an explicit approval that mentions a worker (`@coordinator [done] Verified @worker-1's fix`) stays `verified` without waking the worker.
+  - A failed shared or read-only member's posts route normally; only a failed worktree member's posts stay held (its edits never landed).
+  - A coordinator-chosen verifier under any name replaces every idle standing verifier (restored if the add fails).
+  - Board reconciliation bails out if the Swarm ends or restarts mid-pass; wake inbox reads share one exclude/prune helper.
+  - Ending a Swarm retires its settled member threads, so their deleted sessions never resurface as addressable plain runs (`@#id`, `@` autocomplete, `Alt+S` `m`).
+  - `Alt+S` shows a launched member as `○ queued` while its run is starting or waiting on a write owner, matching the widget.
+  - `swarm start` on an active Swarm with plan parameters reports "updated its plan"; `/swarm <goal>` on an active Swarm sends a short goal-update follow-up instead of the full staffing prompt.
+  - `swarm_spawn` and the worker prompt explain that helpers requested from a Git worktree start after the requester's turn.
+  - Tool schemas and the Swarm skill state that auto Git worktrees snapshot the checkout including uncommitted edits and untracked files, so `shared` is rarely needed.
+- **Stop & end reporting:** Esc cancel and `/swarm end` report retained or still-finalizing worktree integration to the user and main; `Alt+S` stop and `/subagents-stop` share one message with the retained-patch note.
+- **UI:**
+  - Install the active-runs widget and idle-Esc hook at session start before awaiting config checks, announcements, and the startup cleanup sweep.
+  - `Alt+S` `m` opens a `Steer` composer for queued runs; `@mention` input with attached images goes to main with a notice instead of dropping the images.
+  - Recovery Patch previews count hidden lines against the whole patch (not the 64 KiB preview) and show the truncation note as a note rather than a diff line.
+  - A dispatch toast says "crashed" when a run had started and "could not start" otherwise.
+  - README key help now matches the panel (detail views: `q`/`Backspace`/`Esc` go back; lists: `q`/`Esc` close) and notes that plain runs are stopped with `/subagents-stop` while a Swarm is active.
+- **Storage, Git & scripts hardening:**
+  - Accept recovery records whose paths use another spelling of the temp root (e.g. Windows 8.3 short vs long names) instead of dropping them; an untrusted storage root now aborts the manifest mutation rather than discarding records.
+  - `createOwnedTempDir` fails closed: if the owner marker cannot be written, the directory is removed and the error rethrown.
+  - Storage cleanup also protects an active run's worktree temp directory.
+  - Warn when a retained worktree's recovery record cannot be persisted, naming the retained paths.
+  - `git_read` disables `log.showSignature` and points `gpg.program`, `gpg.ssh.program`, and `gpg.x509.program` at an impossible child path beneath a regular file (`ENOTDIR` everywhere).
+  - `scripts/check-staged.mjs` removes its `pi-subagents-staged-*` snapshot on Ctrl-C / SIGTERM.
+  - The child messaging bridge waits 15 s so the parent's 10 s sibling-steer error reaches the child.
+  - Remove dead code: the `tmp/pi-subagents-*` orphan sweep, a no-op worktree lock release, the optional `getProjectRoot` cwd and its `default` branch, a redundant stop-path condition, and an unreachable Swarm-run guard in the panel stop action.
+
 ## 7.0.30
 
 - **Full bidirectional communication (Main ↔ Child and Sibling ↔ Sibling):**

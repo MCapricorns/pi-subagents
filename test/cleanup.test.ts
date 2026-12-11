@@ -5,8 +5,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { acquireDirectoryOccupancyLock, currentBootId, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, isPathInside, sweepProjectDurableDirs, sweepProjectTempDirs, withFileLock, writeResultArtifact } from "../src/storage/fs.ts";
-import { cleanupLegacySubagentsRoot, formatBytes, getRecoveryManifestPath, measureDurableUsage, measureStorageUsage, noteAutomaticCleanupRun, persistRecoveryRecords, PROJECT_ROOT_MAX_AGE_MS, pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS, runAutomaticCleanup, runStartupCleanup, runStorageCleanup } from "../src/storage/cleanup.ts";
+import { acquireDirectoryOccupancyLock, createOwnedTempDir, currentBootId, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, isPathInside, managedRecoveryGroup, sweepProjectDurableDirs, sweepProjectTempDirs, withFileLock, writeResultArtifact } from "../src/storage/fs.ts";
+import { announceRecoveryRecords, cleanupLegacySubagentsRoot, formatBytes, getRecoveryManifestPath, measureDurableUsage, measureStorageUsage, noteAutomaticCleanupRun, persistRecoveryRecords, PROJECT_ROOT_MAX_AGE_MS, pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS, runAutomaticCleanup, runStartupCleanup, runStorageCleanup } from "../src/storage/cleanup.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { emptyUsage, type SingleResult } from "../src/core/monitor.ts";
 import { RunControl } from "../src/agents/runner.ts";
@@ -413,6 +413,56 @@ describe("automatic cleanup", () => {
 		});
 	});
 
+	it("protects an active run's worktree group even when its lock is gone", async () => {
+		await fixture(async (configPath, cwd) => {
+			const group = join(getProjectRoot(configPath, cwd), "worktrees", "pi-subagent-worktree-active");
+			await mkdir(join(group, "worktree"), { recursive: true });
+			await writeFile(join(group, "owner.json"), JSON.stringify({ pid: 999_999, createdAt: 0 }));
+			const active = { ...thread(1, "running", join(cwd, "no-session")), worktree: { tempDir: group } } as unknown as SubagentThread;
+			await runStorageCleanup(configPath, { runtime: { threads: new Map([[1, active]]) } });
+			assert.equal(existsSync(group), true, "an active thread's worktree temp dir is protected");
+			await runStorageCleanup(configPath, { runtime: { threads: new Map() } });
+			assert.equal(existsSync(group), false, "once no run claims it, the dead-owner group is reclaimed");
+		});
+	});
+
+	it("keeps, protects, and announces recovery records across alternate spellings of the temp root while rejecting symlinked record roots", async () => {
+		const base = await mkdtemp(join(tmpdir(), "pi-subagents-alias-")), real = join(base, "real"), alias = join(base, "alias"), evilLink = join(base, "evil-root");
+		const configPath = join(base, "agent", "pi-subagents.json"), cwd = join(base, "project");
+		const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
+		const useTmp = (dir: string) => { process.env.TEMP = process.env.TMP = process.env.TMPDIR = dir; };
+		try {
+			await mkdir(real, { recursive: true }); await mkdir(cwd, { recursive: true });
+			await symlink(real, alias, "junction");
+			useTmp(real);
+			const realRoot = getSubagentsRoot(configPath), projDir = getProjectRoot(configPath, cwd), group = join(projDir, "worktrees", "pi-subagent-worktree-alias");
+			await mkdir(join(group, "worktree"), { recursive: true });
+			await writeFile(join(group, "changes.patch"), "diff\n");
+			// Mark dead owner so only the recovery manifest can protect the group during cleanup.
+			await writeFile(join(group, "owner.json"), JSON.stringify({ pid: 999_999, createdAt: 0 }));
+			await persistRecoveryRecords(configPath, [{ durableId: "alias-1", runId: 1, createdAt: Date.now(), integrated: false, worktreePath: join(group, "worktree"), patchPath: join(group, "changes.patch") }]);
+			// Same directory, different spelling (like a Windows 8.3 short name vs its long name).
+			useTmp(alias);
+			assert.notEqual(getSubagentsRoot(configPath), realRoot);
+			assert.equal((await readRecoveryRecords(configPath)).length, 1, "the record survives a read through the alternate spelling");
+			await runStorageCleanup(configPath);
+			assert.equal(existsSync(join(group, "changes.patch")), true, "cleanup preserves the dead-owner retained worktree under the alternate root spelling");
+			const notices: string[] = [];
+			await announceRecoveryRecords(configPath, { cwd, ui: { notify: (m) => { notices.push(m); } } });
+			assert.equal(notices.length, 1, "startup recovery announcement still matches the project under the alternate spelling");
+			// A symlinked record root pointing directly at the trusted storage root must be rejected.
+			await symlink(realRoot, evilLink, "junction");
+			const forgedProj = join(evilLink, projDir.split(/[\\/]/u).at(-1)!);
+			const forged = await managedRecoveryGroup(configPath, { worktreePath: join(forgedProj, "worktrees", "pi-subagent-worktree-alias", "worktree") });
+			assert.equal(forged, undefined, "a symlinked dirname(proj) pointing at root is rejected");
+			useTmp(real);
+			assert.equal((await readRecoveryRecords(configPath)).length, 1, "and the legitimate record was not dropped from the manifest");
+		} finally {
+			for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+			await rm(base, { recursive: true, force: true });
+		}
+	});
+
 	it("fails closed on symlinked storage roots and unreadable recovery manifests without deleting artifacts", async () => {
 		await fixture(async (configPath, cwd) => {
 			// 1. Symlinked storage root must never be traversed or deleted.
@@ -573,6 +623,20 @@ describe("automatic cleanup", () => {
 				sweepProjectDurableDirs(getSubagentsRoot(configPath), { now });
 				assert.equal(existsSync(join(unreadable, "transcript.jsonl")), true, "a stat failure never counts as idle");
 			} finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+		});
+	});
+
+	it("never hands out an owned temp dir whose owner marker could not be written", async (t) => {
+		await fixture(async (configPath, cwd) => {
+			const parent = join(getProjectRoot(configPath, cwd), "sessions"), originalWrite = fs.writeFileSync;
+			t.mock.method(fs, "writeFileSync", (...args: any[]) => {
+				if (String(args[0]).endsWith("owner.json")) throw Object.assign(new Error("No space left on device"), { code: "ENOSPC" });
+				return (originalWrite as any)(...args);
+			});
+			syncBuiltinESMExports();
+			try { await assert.rejects(createOwnedTempDir(parent, "pi-subagent-session-"), /No space left on device/u); }
+			finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+			assert.deepEqual(fs.readdirSync(parent), [], "the unmarked directory is removed again");
 		});
 	});
 

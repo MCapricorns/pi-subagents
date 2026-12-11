@@ -61,7 +61,9 @@ When all work is verified:
 ## 3. Team Shape, Verifier Strength & Member Lifecycle
 
 - **Lean, disjoint workers:** add `role: "worker"` members (default auto Git
-  worktree isolation). Give each worker strictly disjoint `Owned paths:` so
+  worktree isolation). The worktree snapshots your current checkout including
+  uncommitted edits and untracked files, so do not force `isolation: "shared"`
+  just to share dirty work. Give each worker strictly disjoint `Owned paths:` so
   worktree merges stay conflict-free. Top-level workers can also request bounded
   depth-1 helpers via `swarm_spawn` inside the same Swarm.
 - **Strongest mandatory verifier:** every swarm keeps at least one
@@ -74,10 +76,11 @@ When all work is verified:
   standing `@verifier` joins automatically before workers launch; naming your
   own `verifier` replaces it. The last verifier cannot be retired while other
   members remain.
-- **Sharded work (`tasks`):** pass `tasks: [slice1, ..., sliceN]` (1–5 items)
+- **Sharded work (`tasks`):** pass `tasks: [slice1, ..., sliceN]` (no cap)
   to `swarm({ action: "add", name: "audit", brief, tasks })` to spawn `audit-1`
   through `audit-N`. Address the whole group with `@audit` or one shard with
-  `@audit-2`.
+  `@audit-2`. Swarm members start at once and never wait for the five plain
+  `subagent` slots; each is its own process, so keep shards genuinely disjoint.
 - **Warm forks (`fork`):** pass `fork: "<member>"` on `action: "add"` to copy
   a waiting or failed member's retained session into a new specialist without
   re-reading the codebase from scratch.

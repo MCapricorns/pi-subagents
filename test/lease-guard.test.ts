@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getProjectRoot, getSubagentsRoot } from "../src/storage/fs.ts";
+import { comparablePath, getProjectRoot, getSubagentsRoot } from "../src/storage/fs.ts";
 import { emptyUsage, monitor } from "../src/core/monitor.ts";
 import type { ThreadState } from "../src/agents/roles.ts";
 import { RunControl } from "../src/agents/runner.ts";
@@ -14,6 +14,7 @@ import {
 	detectCodemodeState,
 	evaluateMainToolCall,
 	extractBriefTargets,
+	findBatchWriteOverlaps,
 	findUnresolvedWriteOwner,
 	findWriteScopeOwners,
 	formatMergedWorkerTask,
@@ -85,6 +86,42 @@ function makeHarness(root: string) {
 }
 
 describe("extractBriefTargets", () => {
+	it("keeps disjoint Owned-paths workers disjoint despite full-width qualifiers, dir globs, and ~/ context paths", () => {
+		const cwd = process.cwd(), p = (...s: string[]) => comparablePath(join(cwd, ...s));
+		const ui = [
+			"Own the desktop session UI.",
+			"",
+			"**Owned paths（严格限定，禁止触碰 `tray*` 与 `crates/zenpie-desktop/src/tray/**`：只改下列）：**",
+			"- crates/zenpie-desktop/src/session/**",
+			"- crates/zenpie-desktop/src/ui/mod.rs",
+			"",
+			"现状：配置读取自 ~/.pi/agent/models.json，修改后需要重启。",
+			"Checks: cargo test -p zenpie-desktop",
+		].join("\n");
+		const tray = [
+			"**Owned paths（严格限定，禁止触碰 `crates/zenpie-desktop/src/session/**`）：**",
+			"- crates/zenpie-desktop/src/tray/**",
+			"- crates/zenpie-desktop/src/quit.rs",
+			"",
+			"现状：退出逻辑会写 ~/.pi/agent/models.json。",
+		].join("\n");
+		const a = extractBriefTargets(ui, cwd), b = extractBriefTargets(tray, cwd);
+		assert.deepEqual([...a.dirs], [p("crates", "zenpie-desktop", "src", "session")]);
+		assert.deepEqual([...a.files], [p("crates", "zenpie-desktop", "src", "ui", "mod.rs")]);
+		assert.deepEqual([...b.dirs], [p("crates", "zenpie-desktop", "src", "tray")]);
+		assert.deepEqual([...b.files], [p("crates", "zenpie-desktop", "src", "quit.rs")]);
+		assert.deepEqual(findBatchWriteOverlaps([{ index: 0, agent: "worker", task: ui, cwd }, { index: 1, agent: "worker", task: tray, cwd }]), []);
+		// Ambiguous globs and negative clauses never become write targets.
+		const amb = extractBriefTargets("Owned paths: src/*.ts, tray*, **\n不要触碰 src/b.ts；严禁修改 src/c.ts；勿碰 src/d.ts", cwd);
+		assert.equal(amb.files.size + amb.dirs.size, 0);
+	});
+
+	it("never slices ~/ home paths into cwd-relative or drive-root targets", () => {
+		const cwd = process.cwd();
+		const t = extractBriefTargets("Fix the loader so it reads ~/.pi/agent/models.json correctly.", cwd);
+		assert.deepEqual([...t.files, ...t.dirs], []);
+	});
+
 	it("round-trips merged worker briefs through their parser", () => {
 		const parts = ["Edit src/a.ts (see notes).\n\nKeep tests green.", "Update src/b.ts.", "Document src/a.ts."];
 		const merged = formatMergedWorkerTask(parts, ["src/a.ts", "src/b.ts"]);
@@ -329,6 +366,12 @@ describe("runtime lease guard", () => {
 			const editSettling = evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t6", toolName: "edit", input: { path: "src/cache.ts", oldText: "a", newText: "b" } }, root);
 			assert.equal(editSettling?.block, true);
 			assert.match(editSettling?.reason ?? "", /settling/u);
+
+			// A retired worker whose stop (and worktree finalization) is still running keeps its lease for main edits and new dispatches.
+			worker.lifecycleOperation = "stop"; worker.retired = true;
+			assert.equal(evaluateMainToolCall(h.runtime, { type: "tool_call", toolCallId: "t6b", toolName: "edit", input: { path: "src/cache.ts", oldText: "a", newText: "b" } }, root)?.block, true);
+			assert.deepEqual(findWriteScopeOwners(h.runtime, "worker", "Refactor src/cache.ts", root), [{ id: 1, path: "src/cache.ts" }]);
+			worker.retired = false;
 
 			// Once settled and cleared, main can review and edit normally.
 			worker.lifecycleOperation = undefined;

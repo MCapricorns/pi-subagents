@@ -14,7 +14,7 @@ export type ThreadState = "queued" | "running" | "interrupting" | "completed" | 
 export type ThreadLifecycleOperation = "stop" | "settle";
 export interface AgentConfig { name: string; description: string; tools?: string[]; model?: string; systemPrompt: string }
 export type ToolMetadata = Pick<ToolInfo, "name" | "annotations" | "reachesTools"> & { exposure?: ToolInfo["exposure"]; sourceInfo?: Pick<ToolInfo["sourceInfo"], "source"> };
-export interface PhaseLeaseSource { id: number; agentName: string; task: string; cwd: string; state: ThreadState; lifecycleOperation?: ThreadLifecycleOperation; retired?: boolean; waitingFor?: string }
+export interface PhaseLeaseSource { id: number; agentName: string; task: string; cwd: string; state: ThreadState; lifecycleOperation?: ThreadLifecycleOperation; retired?: boolean; waitingFor?: string; unslotted?: boolean }
 
 const BUILTIN_RO_SET: ReadonlySet<string> = new Set(BUILTIN_READ_ONLY_TOOL_NAMES), SUBAGENT_TOOL_SET: ReadonlySet<string> = new Set(SUBAGENT_TOOL_NAMES);
 const INDIRECT_EXPOSURES: ReadonlySet<string> = new Set(["codemode", "deferred"]), MAX_LEASE_TASK_LENGTH = 56;
@@ -52,10 +52,11 @@ export const isActiveThread = (t: { state: ThreadState; lifecycleOperation?: Thr
 export const isLiveThread = (t: { state: ThreadState; lifecycleOperation?: ThreadLifecycleOperation; retired?: boolean }): boolean => !t.retired && isActiveThread(t);
 export const statusDisplayState = (t: { state: ThreadState; lifecycleOperation?: ThreadLifecycleOperation; retired?: boolean }): string =>
 	t.lifecycleOperation === "stop" || t.state === "interrupting" ? "stopping" : t.retired ? "stopped" : t.lifecycleOperation === "settle" ? "settling" : t.state;
-export function dispatchCapacity(threads: Iterable<{ id: number; state: ThreadState; retired?: boolean; lifecycleOperation?: ThreadLifecycleOperation }>): { activeIds: Set<number>; available: number } {
-	const activeIds = new Set<number>();
-	for (const t of threads) if (!t.retired && !t.lifecycleOperation && isLiveState(t.state)) activeIds.add(t.id);
-	return { activeIds, available: Math.max(0, MAX_CONCURRENT_SUBAGENTS - activeIds.size) };
+/** Live run ids (all runs, for escalation) and free plain-run slots (unslotted Swarm member runs never occupy one). */
+export function dispatchCapacity(threads: Iterable<{ id: number; state: ThreadState; retired?: boolean; lifecycleOperation?: ThreadLifecycleOperation; unslotted?: boolean }>): { activeIds: Set<number>; available: number } {
+	const activeIds = new Set<number>(); let slotted = 0;
+	for (const t of threads) if (!t.retired && !t.lifecycleOperation && isLiveState(t.state)) { activeIds.add(t.id); if (!t.unslotted) slotted++; }
+	return { activeIds, available: Math.max(0, MAX_CONCURRENT_SUBAGENTS - slotted) };
 }
 
 function isReadOnlyTool(tool: ToolMetadata): boolean {

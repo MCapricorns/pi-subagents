@@ -130,6 +130,9 @@ export async function announceVersionOnce(ctx: Pick<ExtensionContext, "ui">, con
 
 export function registerAnnouncements(pi: ExtensionAPI, runtime: { configPath: string }, options: { waitForStartup?: () => Promise<void>; onIdleInterrupt?: (ctx: ExtensionContext, editor: EditorComponent) => boolean } = {}): void {
 	pi.on("session_start", async (_event, ctx) => {
+		// The widget and idle-Esc hook do not depend on startup config, announcements, or cleanup, so install them before awaiting those.
+		installActiveRunsWidget(ctx);
+		if (options.onIdleInterrupt) installIdleEscapeHook(ctx, (ed) => options.onIdleInterrupt!(ctx, ed));
 		const checkModels = ensureDefaultConfig(ctx, runtime.configPath).then(async () => {
 			let config;
 			try { config = await loadConfig(runtime.configPath); } catch (e) { ctx.ui.notify(`pi-subagents: ${errorMessage(e)} Dispatch is paused until fixed.`, "warning"); return; }
@@ -140,8 +143,6 @@ export function registerAnnouncements(pi: ExtensionAPI, runtime: { configPath: s
 			} catch { /* non-fatal */ }
 		});
 		await Promise.all([checkModels, announceVersionOnce(ctx, runtime.configPath), (options.waitForStartup?.() ?? Promise.resolve()).then(() => announceRecoveryRecords(runtime.configPath, ctx).catch((e) => ctx.ui.notify(`pi-subagents: recovery inspection failed; continuing startup: ${errorMessage(e)}`, "warning")))]);
-		installActiveRunsWidget(ctx);
-		if (options.onIdleInterrupt) installIdleEscapeHook(ctx, (ed) => options.onIdleInterrupt!(ctx, ed));
 	});
 	pi.on("session_compact_failed", async (event, ctx) => {
 		if (event.aborted && !event.errorMessage) return;

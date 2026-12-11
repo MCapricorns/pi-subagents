@@ -19,7 +19,8 @@ interface MentionRoutingState {
 
 const LEADING_MENTION_RE = /^@(#?[a-zA-Z0-9][a-zA-Z0-9-]{0,31})\s+([\s\S]+)$/u;
 export const LEADING_TOKEN_RE = /^@(#?[a-zA-Z0-9-]{0,32})$/u;
-const isAddressableRun = (t: SubagentThread): boolean =>
+/** Plain runs that accept a message: steer queued/running runs, or continue a completed one. */
+export const isAddressableRun = (t: SubagentThread): boolean =>
 	!t.retired && !t.lifecycleOperation && (t.state === "queued" || t.state === "running" || t.state === "completed");
 
 /** Parse a leading `@target <message>` input for zero-turn routing; returns undefined for normal chat or `@file` paths. */

@@ -1,10 +1,10 @@
 /** Strictly read-only Git inspection runner and researcher child Pi extension (`git_read`). */
 import { stat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { errorMessage, truncateUtf8Bytes } from "../storage/fs.ts";
-import { commandFailure, GIT_HARDENED_CONFIG, PLATFORM_GIT_CONFIG, runCommand, SANITIZED_GIT_ENV, type CommandResult, type CommandRunner } from "../storage/git.ts";
+import { commandFailure, GIT_HARDENED_CONFIG, NO_HOOKS_PATH, PLATFORM_GIT_CONFIG, runCommand, SANITIZED_GIT_ENV, type CommandResult, type CommandRunner } from "../storage/git.ts";
 
 export const RESEARCHER_GIT_TOOL_NAME = "git_read";
 const TIMEOUT_MS = 30_000, MAX_CAPTURE = 2 * 1024 * 1024, MAX_LINES = 2_000, MAX_BYTES = 50 * 1024;
@@ -14,6 +14,9 @@ const DIFF_CAPABLE = wordSet("diff show log diff-tree diff-files diff-index rang
 const UNCONDITIONAL = new Set([...DIFF_CAPABLE, ..."status blame annotate rev-parse rev-list merge-base ls-files ls-tree cat-file describe name-rev shortlog grep for-each-ref show-ref count-objects cherry".split(" ")]);
 const BLOCKED_LONG = ["--output", "--ext-diff", "--textconv", "--exec", "--paginate", "--open-files-in-pager", "--filters"];
 const COMMON_VAL = wordSet("--sort --format --contains --no-contains --merged --no-merged --points-at");
+// Signature verification runs gpg/ssh/x509 helpers that repo config can point anywhere: keep it off by default and aim every helper at an impossible child path beneath a regular file (ENOTDIR everywhere, even on +x mounts).
+const DISABLED_GPG_PROGRAM = join(NO_HOOKS_PATH, "disabled");
+const SIGNATURE_HARDENING = ["-c", "log.showSignature=false", ...["gpg.program", "gpg.ssh.program", "gpg.x509.program"].flatMap((k) => ["-c", `${k}=${DISABLED_GPG_PROGRAM}`])];
 const FLAG_MODES = {
 	branch: { bool: wordSet("-a --all -r --remotes -v -vv --verbose -q --quiet -l --list --show-current --no-abbrev --no-column --no-color --omit-empty -i --ignore-case"), opt: wordSet("--abbrev --column --color") },
 	tag: { bool: wordSet("-l --list -i --ignore-case --no-column --no-color --omit-empty"), opt: wordSet("--column --color") },
@@ -66,7 +69,7 @@ export function buildReadOnlyGitArgs(args: readonly string[]): string[] {
 		if (!ok) throw new Error(rule.message(first));
 		if (first?.startsWith("-") && rule.blockedAfterFlag) for (const a of rest) { if (a === "--") break; if (!a.startsWith("-") && rule.blockedAfterFlag.has(a)) throw new Error(rule.message(a)); }
 	}
-	const globals = ["--no-pager", "--no-optional-locks", ...GIT_HARDENED_CONFIG, "-c", "core.pager=cat", "-c", "color.ui=false", ...PLATFORM_GIT_CONFIG];
+	const globals = ["--no-pager", "--no-optional-locks", ...GIT_HARDENED_CONFIG, ...SIGNATURE_HARDENING, "-c", "core.pager=cat", "-c", "color.ui=false", ...PLATFORM_GIT_CONFIG];
 	if (sub === "stash" && (rest[0] === "show" || rest[0] === "list")) return [...globals, sub, rest[0]!, "--no-ext-diff", "--no-textconv", ...rest.slice(1)];
 	if (sub === "reflog" && rest[0] !== "exists") return rest[0] === "show" ? [...globals, sub, "show", "--no-ext-diff", "--no-textconv", ...rest.slice(1)] : [...globals, sub, "--no-ext-diff", "--no-textconv", ...rest];
 	if (sub === "remote") {

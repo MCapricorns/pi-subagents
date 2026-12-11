@@ -5,7 +5,6 @@ import { Type } from "typebox";
 import { createSerialQueue, errorMessage } from "../storage/fs.ts";
 import { boardReadParams, optBool, optEnum, optStr, reqStr, stringEnum, THINKING_LEVELS, toolReply } from "../core/config.ts";
 import { formatRetainedWorktreeNote, formatTaskSummary, oneLine, resolveRunLabels } from "../core/monitor.ts";
-import { MAX_CONCURRENT_SUBAGENTS } from "../agents/roles.ts";
 import { renderToolResult, type EscalationTask, type SwarmEscalation, type SwarmEscalationResult } from "../agents/tools.ts";
 import { formatBoardPage, normalizeChannelName, normalizeMemberName } from "./board.ts";
 import { SWARM_INACTIVE_HINT, type SwarmController } from "./controller.ts";
@@ -18,9 +17,9 @@ const SwarmParams = Type.Object({
 	name: optStr('Member name (lowercase ^[a-z][a-z0-9-]{0,31}$; not "coordinator" or "all"). Also filters action: "status".'),
 	role: optEnum(["worker", "researcher", "verifier"] as const, 'Member role (action: "add"; default: "worker"). "verifier" is the mandatory read-only nitpicker (defaults to worker\'s strongest mode); "researcher" is read-only research.'),
 	brief: optStr('Public, self-contained assignment brief posted to the board (action: "add").'),
-	tasks: Type.Optional(Type.Array(Type.String({ minLength: 1, pattern: "\\S" }), { minItems: 1, maxItems: MAX_CONCURRENT_SUBAGENTS, description: 'Optional 1–5 sharded slices for action: "add"; spawns <name>-1..<name>-N addressed together as @<name>.' })),
+	tasks: Type.Optional(Type.Array(Type.String({ minLength: 1, pattern: "\\S" }), { minItems: 1, description: 'Optional sharded slices for action: "add" (no cap); spawns <name>-1..<name>-N addressed together as @<name>.' })),
 	cwd: optStr('Member working directory relative to session cwd (action: "add").'),
-	isolation: optEnum(["shared", "worktree"] as const, 'Isolation mode for worker members (action: "add"; default: auto worktree).'),
+	isolation: optEnum(["shared", "worktree"] as const, 'Isolation mode for worker members (action: "add"; default: auto worktree, which snapshots the current checkout including uncommitted edits and untracked files, so shared is rarely needed).'),
 	channels: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: 'Existing channels to subscribe the new member to (action: "add").' })),
 	fork: optStr('Copy a waiting/failed member\'s retained session into the new member (action: "add").'),
 	model: optStr('Model ref provider/model-id (action: "add" or "model"; pass "" in "model" to clear override).'),
@@ -35,6 +34,9 @@ const SwarmParams = Type.Object({
 const fail = (text: string) => toolReply(text, {}, true);
 const roleFor = (agent: string): "worker" | "researcher" => (agent === "worker" ? "worker" : "researcher");
 const nextMemberName = (taken: Set<string>, role: string): string => { let i = 1; while (taken.has(`${role}-${i}`)) i++; const n = `${role}-${i}`; taken.add(n); return n; };
+/** "steered @a; woke @b; queued @c" notes for a coordinator post, shared by `swarm_post` and direct `@mention` routing. */
+export const formatRouteNotes = (res: { steeredMembers: readonly string[]; wokeMembers: readonly string[]; queuedMembers: readonly string[] }): string[] =>
+	([["steered", res.steeredMembers], ["woke", res.wokeMembers], ["queued", res.queuedMembers]] as const).flatMap(([verb, names]) => (names.length ? [`${verb} ${names.map((m) => `@${m}`).join(", ")}`] : []));
 
 export function createSwarmEscalator(controller: SwarmController, options: { userGoal?: () => string | undefined } = {}): SwarmEscalation {
 	const serialize = createSerialQueue();
@@ -76,8 +78,9 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 			try {
 				if (params.action === "models") return toolReply(controller.listModels(ctx, { all: params.all }), { all: Boolean(params.all) });
 				if (params.action === "start") {
-					const alreadyActive = controller.isActive(), snap = await controller.start(ctx, { title: params.title, goal: params.goal, threads: params.threads }, signal);
-					return toolReply(alreadyActive ? `Swarm mode is already active.\n${controller.formatCompactStatus()}` : `Swarm mode started: ${snap.title}${snap.goal ? ` — ${snap.goal}` : ""}. Use swarm_post and swarm_board alongside your normal tools; add members with swarm({ action: "add", ... }).`, { snapshot: snap, alreadyActive });
+					const alreadyActive = controller.isActive(), planUpdate = alreadyActive && Boolean(params.title?.trim() || params.goal !== undefined || params.threads !== undefined);
+					const snap = await controller.start(ctx, { title: params.title, goal: params.goal, threads: params.threads }, signal);
+					return toolReply(planUpdate ? `Swarm mode is already active; updated its plan: ${snap.title}${snap.goal ? ` — ${snap.goal}` : ""}.` : alreadyActive ? `Swarm mode is already active.\n${controller.formatCompactStatus()}` : `Swarm mode started: ${snap.title}${snap.goal ? ` — ${snap.goal}` : ""}. Use swarm_post and swarm_board alongside your normal tools; add members with swarm({ action: "add", ... }).`, { snapshot: snap, alreadyActive });
 				}
 				if (!controller.isActive()) return fail(SWARM_INACTIVE_HINT);
 				switch (params.action) {
@@ -129,7 +132,7 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmController
 			if (!controller.isActive()) return fail(SWARM_INACTIVE_HINT);
 			try {
 				const res = await controller.postAsCoordinator(params.text, params.channel, ctx, { signal });
-				const notes = [res.steeredMembers.length && `steered ${res.steeredMembers.map((m) => `@${m}`).join(", ")}`, res.wokeMembers.length && `woke ${res.wokeMembers.map((m) => `@${m}`).join(", ")}`, res.queuedMembers.length && `queued ${res.queuedMembers.map((m) => `@${m}`).join(", ")}`, res.markedDone && 'swarm marked [done] — call swarm({ action: "end" }) to close the board'].filter(Boolean);
+				const notes = [...formatRouteNotes(res), ...(res.markedDone ? ['swarm marked [done] — call swarm({ action: "end" }) to close the board'] : [])];
 				return toolReply(`Posted #${res.post.seq} in #${res.post.channel}${notes.length ? ` (${notes.join("; ")})` : ""}${res.warnings.length ? `\nWarning: ${res.warnings.join("; ")}` : ""}`, res);
 			} catch (error) { return fail(errorMessage(error)); }
 		},

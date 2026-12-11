@@ -59,7 +59,7 @@ export default function (pi: ExtensionAPI): void {
 	if (process.env.PI_SWARM_ALLOW_HELPERS !== "1") return;
 	pi.registerTool({
 		name: SWARM_HELPER_TOOL_NAME, label: "Swarm Spawn Helper", exposure: "model-only", executionMode: "sequential", annotations: ann(false, true),
-		description: "Request a bounded helper (researcher or disjoint worker) in this Swarm. Helpers cannot spawn further helpers and report back to you on the board.",
+		description: "Request a bounded helper (researcher or disjoint worker) in this Swarm. Helpers cannot spawn further helpers and report back to you on the board. If you run in a Git worktree (the worker default), the helper starts after your turn ends and your edits are integrated.",
 		promptSnippet: "Spawn a bounded helper (researcher or disjoint worker) inside this Swarm",
 		parameters: Type.Object({ name: reqStr("Helper member name (lowercase letters, digits, hyphens)."), role: optEnum(["researcher", "worker"] as const, 'Helper role (default: "researcher").'), brief: reqStr("Self-contained brief including Owned paths (for worker), acceptance criteria, and reporting back to you."), isolation: optEnum(["shared", "worktree"] as const, "Optional isolation for worker helpers (default: auto worktree).") }),
 		execute: safeExec(async (params) => {
