@@ -1,10 +1,12 @@
 <div align="center">
 
+![pi-subagents — a lead model orchestrating parallel worktree workers under mandatory verifier sign-off](https://raw.githubusercontent.com/MCapricorns/pi-subagents/main/assets/hero.jpg)
+
 # pi-subagents
 
 **Your best model thinks. Cheaper models do the legwork.**
 
-Lead/worker orchestration and Swarm mode for [Pi](https://github.com/earendil-works/pi): automatic Git worktree isolation, a mandatory strongest verifier, live `Alt+S` interactive controls, direct `@mention` routing, and zero runtime dependencies.
+Lead/worker orchestration and Swarm mode for [Pi](https://github.com/earendil-works/pi): your strongest model plans and reviews while cheaper models research, implement, and test in parallel — with automatic Git worktree isolation, a mandatory strongest verifier, live `Alt+S` interactive controls, direct `@mention` routing, and zero runtime dependencies.
 
 [![npm version](https://img.shields.io/npm/v/@ferris1225/pi-subagents?logo=npm&color=cb3837)](https://www.npmjs.com/package/@ferris1225/pi-subagents)
 [![npm downloads](https://img.shields.io/npm/dm/@ferris1225/pi-subagents?logo=npm&label=downloads%2Fmonth&color=0ea5e9)](https://www.npmjs.com/package/@ferris1225/pi-subagents)
