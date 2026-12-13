@@ -261,4 +261,20 @@ describe("SubagentsPanelComponent — run titles", () => {
 			panel.dispose();
 		}
 	});
+
+	it("names a run's model without its provider prefix, so a long reference survives the running row", () => {
+		const store = new MonitorStore();
+		const id = store.addRun("worker", "Rewrite the docs in plain language", "magpie/zenmux-builder/meta/muse-ember-1.1", "high", "worktree");
+		store.setStatus(id, "running");
+		const threads = new Map<number, SubagentThread>([[id, makeThread({ id, agentName: "worker", task: "Rewrite the docs in plain language", state: "running" })]]);
+		const tui = { requestRender: () => undefined } as unknown as TUI;
+		const panel = new SubagentsPanelComponent({ threads }, tui, plainTheme, mockKeys, () => undefined, store);
+		try {
+			const row = panel.render(116).join("\n").split("\n").find((line) => line.includes("#1 worker"))!;
+			assert.match(row, /muse-ember-1\.1 · /u);
+			assert.doesNotMatch(row, /magpie\//u, "the provider prefix is left out of run rows");
+		} finally {
+			panel.dispose();
+		}
+	});
 });

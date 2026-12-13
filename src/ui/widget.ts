@@ -17,8 +17,11 @@ export type IdleEscapeHandler = (editor: EditorComponent) => boolean;
 type EscapableEditor = EditorComponent & { onEscape?: () => void; isShowingAutocomplete?: () => boolean };
 type ThemeColor = "error" | "warning" | "accent" | "success" | "dim";
 const installedEscapeUis = new WeakSet<object>();
+/** A run row names a model by the last segment of its `provider/model-id` reference (`muse-ember-1.1`, not `magpie/zenmux-builder/meta/muse-ember-1.1`); the detail view and receipts keep the full reference. */
+const modelDisplayName = (ref?: string): string | undefined => ref?.split("/").filter(Boolean).at(-1)?.trim() || undefined;
 /** Shared right-column telemetry formatter for widget rows and Alt+S panel run rows. */
-export function formatRightTelemetry({ model, thinking, state, elapsed }: { model?: string; thinking?: string; state: string; elapsed: string }, { width, minWideWidth = 60, maxRight = width - Math.min(28, Math.ceil(width / 2)) - 2, narrowFallback, theme, stateColor = "dim" }: { width: number; minWideWidth?: number; maxRight?: number; narrowFallback?: "elapsed" | "tail"; theme?: Theme; stateColor?: ThemeColor }): string {
+export function formatRightTelemetry({ model: ref, thinking, state, elapsed }: { model?: string; thinking?: string; state: string; elapsed: string }, { width, minWideWidth = 60, maxRight = width - Math.min(28, Math.ceil(width / 2)) - 2, narrowFallback, theme, stateColor = "dim" }: { width: number; minWideWidth?: number; maxRight?: number; narrowFallback?: "elapsed" | "tail"; theme?: Theme; stateColor?: ThemeColor }): string {
+	const model = modelDisplayName(ref);
 	const fg = (c: ThemeColor, s: string) => (theme && s ? theme.fg(c, s) : s), sep = fg("dim", SEP);
 	const plainTail = [state, elapsed].filter(Boolean).join(SEP), tail = [fg(stateColor, state), fg("dim", elapsed)].filter(Boolean).join(sep);
 	if (width < minWideWidth) return narrowFallback === "tail" ? (visibleWidth(plainTail) <= Math.floor(width * 0.45) ? tail : (fg("dim", elapsed) || fg(stateColor, state))) : fg("dim", elapsed);

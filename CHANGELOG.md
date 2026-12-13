@@ -1,5 +1,9 @@
 # Changelog
 
+## 7.0.34
+
+- **Run rows show the model's name.** The `Alt+S` run list and the widget above the editor name a model by the last segment of its reference (`muse-ember-1.1` for `magpie/zenmux-builder/meta/muse-ember-1.1`). A row shows the model in full or not at all, so a long reference used to vanish from running rows once the elapsed time made the right column too wide, while the same run still showed it while queued. The detail view and receipts keep the full reference.
+
 ## 7.0.33
 
 - **Eight dispatch slots, configurable.** `maxConcurrent` in `pi-subagents.json` (default `8`, at most `32`) replaces the fixed limit of five. It sets how many runs execute at once, how many tasks one `subagent({ tasks })` call accepts (a larger batch is rejected), and the slot counts in receipts, the prompt's lease header, and `/subagents-doctor`; runs beyond the free slots keep queueing for one to open. A larger value is clamped and an unusable one falls back to the default, and the file then stores the number in effect. The settings schema version is now 3.

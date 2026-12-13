@@ -67,7 +67,7 @@ The stable prompt section names the three roles, when to stay in main, how to wr
 
 Press **Alt+S** for a centered panel over the editor:
 
-- **Run list:** every run in the session with its role, label, model, thinking, state, and elapsed time; the header shows the session's role/model spend ledger.
+- **Run list:** every run in the session with its role, label, model name, thinking, state, and elapsed time; the header shows the session's role/model spend ledger. A row names a model by the last segment of its reference (`muse-ember-1.1`, not `magpie/zenmux-builder/meta/muse-ember-1.1`) and shows it in full or not at all, so a long reference no longer disappears from running rows; the detail view keeps the full reference.
 - **Enter** opens a run's details: model, usage, isolation, directory, recovery paths, the task, the error, a colorized recovery-patch preview when a worktree merge was retained, and the result file.
 - **m** on a run (or **Enter** inside its details) opens the **model list** for that run: its role's configured model first, then every in-scope model, with typing to filter. Pick one and the panel does the right thing — a completed run continues with that model, a live run gets steered, and with no run selected a new one starts.
 - **x** twice stops the focused run (a stop notifies the main model so it won't silently restart it).

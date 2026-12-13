@@ -34,7 +34,8 @@ describe("widget run rows", () => {
 		const noActivity = formatSubagentWidgetLines([run], plainTheme, 160, now);
 		assert.equal(noActivity.length, 2, "no empty detail line when activity and worktree are absent");
 		assert.match(noActivity[0]!, /Subagents.*1 running/u);
-		assert.match(noActivity[1]!, /#7.*worker.*openai\/gpt-5\.4 · think:high · running · 1s$/u);
+		assert.match(noActivity[1]!, /#7.*worker.*\sgpt-5\.4 · think:high · running · 1s$/u);
+		assert.doesNotMatch(noActivity[1]!, /openai\//u, "the provider prefix is left out of the row");
 		assert.doesNotMatch(noActivity[1]!, /↑|↓|R8|\$/u, "token and cost telemetry stay out of the widget");
 
 		const shortAct = formatSubagentWidgetLines([{ ...run, activity: "thinking" }], plainTheme, 160, now);
@@ -238,7 +239,11 @@ describe("widget lifecycle and shared telemetry", () => {
 	it("formats panel-style right telemetry across narrow widths", () => {
 		const coloredTheme = { fg: (c: string, s: string) => `<${c}:${s}>`, bold: (s: string) => `*${s}*` } as unknown as Theme;
 		const wide = formatRightTelemetry({ model: "openai/gpt-5.4", thinking: "high", state: "running", elapsed: "4s" }, { width: 100, minWideWidth: 52, maxRight: 48, narrowFallback: "tail", theme: coloredTheme, stateColor: "accent" });
-		assert.match(wide, /<dim:openai\/gpt-5\.4 · think:high><dim: · ><accent:running><dim: · ><dim:4s>/u);
+		assert.match(wide, /<dim:gpt-5\.4 · think:high><dim: · ><accent:running><dim: · ><dim:4s>/u, "a row names the model without its provider prefix");
+	// A long reference used to vanish from running rows once the elapsed time made the tail too wide, while the queued row still showed it.
+	const long = { model: "magpie/zenmux-builder/meta/muse-ember-1.1", thinking: "high", state: "running", elapsed: "5m32s" };
+	assert.equal(formatRightTelemetry(long, { width: 112, minWideWidth: 52, maxRight: 53, narrowFallback: "tail" }), "muse-ember-1.1 · think:high · running · 5m32s");
+	assert.equal(formatRightTelemetry(long, { width: 80, minWideWidth: 52, maxRight: 36, narrowFallback: "tail" }), "muse-ember-1.1 · running · 5m32s", "the thinking level is dropped before the model name");
 		const narrow = formatRightTelemetry({ model: "openai/gpt-5.4", thinking: "high", state: "failed", elapsed: "4s" }, { width: 20, minWideWidth: 52, narrowFallback: "tail", theme: coloredTheme, stateColor: "error" });
 		assert.equal(narrow, "<dim:4s>");
 	});
