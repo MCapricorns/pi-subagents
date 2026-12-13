@@ -8,9 +8,7 @@ import { Key, matchesKey, visibleWidth, type KeybindingsManager, type TUI } from
 import { RunControl } from "../src/agents/runner.ts";
 import type { SubagentThread } from "../src/agents/runtime.ts";
 import { emptyUsage, MonitorStore } from "../src/core/monitor.ts";
-import { openSubagentsPanel, openSwarmBoardOverlay, SubagentsPanelComponent, type SubagentsPanelRuntime } from "../src/ui/panel.ts";
-import { appendBoardPost } from "../src/swarm/board.ts";
-import type { SwarmController, SwarmSnapshot } from "../src/swarm/controller.ts";
+import { openSubagentsPanel, SubagentsPanelComponent, type SubagentsPanelActions, type SubagentsPanelRuntime } from "../src/ui/panel.ts";
 
 const plainTheme = {
 	fg: (_color: string, text: string) => text,
@@ -49,6 +47,20 @@ function makeThread(partial: Partial<SubagentThread> & Pick<SubagentThread, "id"
 		finalizeIsolation: async () => undefined,
 		...partial,
 	};
+}
+
+/** Actions stub recording what the picker flow asks for. */
+function recorder() {
+	const calls: Array<Record<string, unknown>> = [];
+	const actions: SubagentsPanelActions = {
+		listModels: () => [
+			{ value: "default", label: "Follow main (now fixture/main)", thinking: ["medium", "high"] },
+			{ value: "fixture/strong", label: "fixture/strong", thinking: ["high", "max"] },
+		],
+		dispatch: async (input) => { calls.push({ ...input }); return `Sent ${input.task}`; },
+		stopRun: async (runId) => { calls.push({ stop: runId }); return `Stopped #${runId}.`; },
+	};
+	return { calls, actions };
 }
 
 describe("SubagentsPanelComponent — normal mode", () => {
@@ -95,7 +107,7 @@ describe("SubagentsPanelComponent — normal mode", () => {
 		let closed = false;
 		let renders = 0;
 		const tui = { requestRender: () => { renders++; } } as unknown as TUI;
-		const panel = new SubagentsPanelComponent(runtime, undefined, tui, plainTheme, mockKeys, () => { closed = true; }, store);
+		const panel = new SubagentsPanelComponent(runtime, tui, plainTheme, mockKeys, () => { closed = true; }, store);
 		t.after(() => panel.dispose());
 
 		// List view: active run (#1) appears first and is selected.
@@ -103,7 +115,7 @@ describe("SubagentsPanelComponent — normal mode", () => {
 		assert.match(initial.join("\n"), /▸ .*#1 researcher/u);
 		assert.match(initial.join("\n"), /#2 worker/u);
 		for (const width of [40, 80, 120]) {
-			const styled = new SubagentsPanelComponent(runtime, undefined, tui, ansiTheme, mockKeys, () => undefined, store);
+			const styled = new SubagentsPanelComponent(runtime, tui, ansiTheme, mockKeys, () => undefined, store);
 			const lines = styled.render(width);
 			assert.ok(lines.every((line) => visibleWidth(line) <= width), `line overflow at width ${width}`);
 			styled.dispose();
@@ -147,170 +159,87 @@ describe("SubagentsPanelComponent — normal mode", () => {
 			ui: { notify: (msg: string) => notes.push(msg), custom: async () => undefined },
 		} as unknown as ExtensionContext;
 		await openSubagentsPanel(ctx, { threads: new Map() });
-		assert.equal(notes.length, 1);
-		assert.match(notes[0]!, /No subagent runs/u);
+		assert.equal(notes.length, 0, "non-TUI mode opens nothing and stays silent");
 	});
 });
 
-describe("SubagentsPanelComponent — Swarm mode", () => {
-	it("switches Overview/Board/Members tabs, opens post and member details, and closes on Esc", async (t) => {
-		const dir = await mkdtemp(join(tmpdir(), "pi-panel-ui-swarm-"));
+describe("SubagentsPanelComponent — model picker", () => {
+	it("Enter opens the model list; picking one continues a completed run, steers a live one, or starts a new one", async (t) => {
+		const dir = await mkdtemp(join(tmpdir(), "pi-panel-ui-picker-"));
 		t.after(() => rm(dir, { recursive: true, force: true }));
-
-		await appendBoardPost(dir, { from: "coordinator", text: "@parser You own src/parser.ts.", channel: "main" });
-		await appendBoardPost(dir, { from: "parser", text: "@verifier [done] Parser updated; please verify #1.", channel: "main" });
-
 		const store = new MonitorStore();
-		const runId = store.addRun("worker", "@parser", "openai/gpt-5", "high", "worktree");
-		store.setStatus(runId, "running");
-		store.setActivity(runId, "edit src/parser.ts");
-
+		const live = store.addRun("researcher", "Map auth routing", "fixture/main", "medium", "shared");
+		store.setStatus(live, "running");
+		const done = store.addRun("worker", "Fix token cache", "fixture/main", "medium", "shared");
+		store.setStatus(done, "done");
 		const threads = new Map<number, SubagentThread>([
-			[runId, makeThread({ id: runId, agentName: "worker", task: "Implement parser changes", state: "running" })],
+			[live, makeThread({ id: live, agentName: "researcher", task: "Map auth routing", state: "running" })],
+			[done, makeThread({ id: done, agentName: "worker", task: "Fix token cache", state: "completed" })],
 		]);
-		const snapshot: SwarmSnapshot = {
-			active: true,
-			title: "Parser rewrite",
-			goal: "Rewrite lexer & parser with independent verification",
-			done: false,
-			head: 2,
-			coordinatorLastReadSeq: 2,
-			unreadByCoordinator: 0,
-			channels: { main: { creator: "coordinator", createdAt: "2026-01-01T00:00:00.000Z" } },
-			threads: [{ id: "t-parser", title: "Core parser", goal: "Fix grammar rules", members: ["parser", "verifier"] }],
-			members: [
-				{
-					name: "parser",
-					role: "worker",
-					state: "working",
-					brief: "You own src/parser.ts.",
-					cwd: process.cwd(),
-					isolation: "worktree",
-					channels: ["main"],
-					model: "openai/gpt-5",
-					thinking: "high",
-					lastReadSeq: 1,
-					lastPostSeq: 2,
-					unread: 0,
-					runId,
-					activity: "edit src/parser.ts",
-				},
-				{
-					name: "verifier",
-					role: "researcher",
-					state: "waiting",
-					brief: "Verify parser changes.",
-					cwd: process.cwd(),
-					isolation: "shared",
-					channels: ["main"],
-					lastReadSeq: 2,
-					lastPostSeq: 0,
-					unread: 0,
-				},
-			],
-		};
-
-		const listeners = new Set<() => void>();
-		const mockSwarm = {
-			isActive: () => true,
-			getSwarmDir: () => dir,
-			getSnapshot: () => snapshot,
-			subscribe: (cb: () => void) => {
-				listeners.add(cb);
-				return () => { listeners.delete(cb); };
-			},
-			formatCompactStatus: () => "Swarm Parser rewrite",
-		};
-
-		let closed = false;
+		const runtime: SubagentsPanelRuntime = { threads };
 		const tui = { requestRender: () => undefined } as unknown as TUI;
-		const panel = new SubagentsPanelComponent({ threads }, mockSwarm, tui, plainTheme, mockKeys, () => { closed = true; }, store);
+		const { calls, actions } = recorder();
+		const panel = new SubagentsPanelComponent(runtime, tui, plainTheme, mockKeys, () => undefined, store, actions);
 		t.after(() => panel.dispose());
-		await panel.refreshPosts();
 
-		// Tab 0: Overview shows goal, thread, and roster.
-		const overview = panel.render(100);
-		assert.ok(overview.every((line) => visibleWidth(line) <= 100));
-		assert.match(overview.join("\n"), /Swarm · Parser rewrite/u);
-		assert.match(overview.join("\n"), /Core parser/u);
+		// The live run is selected first. m opens the picker titled for steering it.
+		assert.match(panel.render(80).join("\n"), new RegExp(`▸ .*#${live} researcher`, "u"));
+		panel.handleInput("m");
+		const picker = panel.render(80).join("\n");
+		assert.match(picker, new RegExp(`steer #${live}`, "u"));
+		assert.match(picker, /Follow main \(now fixture\/main\)/u);
+		assert.match(picker, /fixture\/strong/u);
+		// Typing filters, Esc backs out without dispatching.
+		panel.handleInput("s"); panel.handleInput("t"); panel.handleInput("r");
+		assert.doesNotMatch(panel.render(80).join("\n"), /Follow main/u);
+		panel.handleInput("\x1b");
+		assert.equal(calls.length, 0);
+		assert.match(panel.render(80).join("\n"), new RegExp(`▸ .*#${live} researcher`, "u"));
 
-		// Switch to Tab 1 (Board) with "2", select post #2, Enter -> Post Detail.
-		panel.handleInput("2");
-		panel.handleInput("j");
+		// m → default model → type a message → Enter steers the live run with its role default.
+		panel.handleInput("m"); panel.handleInput("\r");
+		assert.match(panel.render(80).join("\n"), new RegExp(`steer #${live}`, "u"));
+		panel.handleInput("p"); panel.handleInput("a"); panel.handleInput("u"); panel.handleInput("s"); panel.handleInput("e");
 		panel.handleInput("\r");
-		const postDetail = panel.render(100).join("\n");
-		assert.match(postDetail, /Post #2 · #main · @parser/u);
-		assert.match(postDetail, /Mentions:.*@verifier/u);
-		assert.match(postDetail, /Parser updated; please verify #1/u);
+		assert.deepEqual(calls, [{ runId: live, agent: "researcher", task: "pause" }]);
 
-		// Esc back to Board, switch to Tab 2 (Members) with "3", Enter on @parser -> Member Detail.
-		panel.handleInput("\x1b");
-		panel.handleInput("3");
-		const membersList = panel.render(100).join("\n");
-		assert.doesNotMatch(membersList, /✉/u, "caught-up members show isolation instead of a warning envelope");
-		snapshot.members[0]!.unread = 2;
-		snapshot.members[0]!.deferredPosts = 1;
-		const membersWithInbox = panel.render(100).join("\n");
-		assert.match(membersWithInbox, /✉ 2/u, "member with real queued inbox messages displays envelope badge");
+		// Down to the completed run: Enter opens its details, Enter again → pick the strong model → follow-up continues it.
+		panel.handleInput("\x1b[B");
 		panel.handleInput("\r");
-		const memberDetail = panel.render(100).join("\n");
-		assert.match(memberDetail, /Member @parser/u);
-		assert.match(memberDetail, /held:1/u);
-		snapshot.members[0]!.unread = 0;
-		delete snapshot.members[0]!.deferredPosts;
-		assert.match(memberDetail, /You own src\/parser\.ts/u);
-		assert.match(memberDetail, /edit src\/parser\.ts/u);
-		assert.match(memberDetail, /Recent Board Posts/u);
-		assert.match(memberDetail, /Parser updated; please verify #1/u);
+		assert.match(panel.render(80).join("\n"), /completed/u);
+		panel.handleInput("\r"); panel.handleInput("\x1b[B"); panel.handleInput("\r");
+		assert.match(panel.render(80).join("\n"), new RegExp(`follow-up #${done}`, "u"));
+		panel.handleInput("r"); panel.handleInput("e"); panel.handleInput("c"); panel.handleInput("h"); panel.handleInput("e"); panel.handleInput("c"); panel.handleInput("k");
+		panel.handleInput("\r");
+		assert.deepEqual(calls[1], { runId: done, agent: "worker", task: "recheck", model: "fixture/strong", thinking: "max" });
 
-		// Esc back to Members list, then Esc closes overlay.
+		// Esc back to the list; a completed run cannot be stopped, the live one can (x twice).
 		panel.handleInput("\x1b");
-		assert.equal(closed, false);
-		panel.handleInput("\x1b");
-		assert.equal(closed, true);
+		panel.handleInput("x");
+		assert.match(panel.render(80).join("\n"), /cannot be stopped right now/u);
+		panel.handleInput("\x1b[A");
+		panel.handleInput("x");
+		assert.match(panel.render(80).join("\n"), new RegExp(`Press x again to stop #${live}`, "u"));
+		panel.handleInput("x");
+		assert.deepEqual(calls[2], { stop: live });
+	});
 
-		// Auto-close overlay when Swarm ends cleanly while panel is open, and avoid "Swarm · Swarm" duplication.
-		let autoClosed = false;
-		let active = true;
-		let swarmListener: (() => void) | undefined;
-		const liveSwarm = {
-			isActive: () => active,
-			getSwarmDir: () => dir,
-			getSnapshot: () => ({
-				...snapshot,
-				active,
-				title: "Swarm",
-				channels: {
-					main: { creator: "coordinator", createdAt: "2026-01-01T00:00:00.000Z" },
-					api: { creator: "coordinator", createdAt: "2026-01-01T00:00:00.000Z" },
-				},
-			}),
-			subscribe: (fn: () => void) => {
-				swarmListener = fn;
-				return () => { swarmListener = undefined; };
-			},
-			retireMember: async () => undefined,
-			end: async () => undefined,
-		} as unknown as SwarmController;
-		const panel2 = new SubagentsPanelComponent({ threads }, liveSwarm, tui, plainTheme, mockKeys, () => { autoClosed = true; }, store);
-		t.after(() => panel2.dispose());
-		await panel2.refreshPosts();
-		const header2 = panel2.render(100).join("\n");
-		assert.doesNotMatch(header2, /Swarm · Swarm/u, "never duplicates Swarm · Swarm in header");
-		panel2.handleInput("2");
-		panel2.handleInput("c");
-		assert.match(panel2.render(100).join("\n"), /#main/u);
-		active = false;
-		swarmListener?.();
-		assert.equal(autoClosed, true, "overlay closes automatically when Swarm ends");
-
-		// openSwarmBoardOverlay notifies when Swarm is inactive.
-		const notes: string[] = [];
-		const inactiveCtx = { mode: "print", ui: { notify: (msg: string) => notes.push(msg), custom: async () => undefined } } as unknown as ExtensionContext;
-		await openSwarmBoardOverlay(inactiveCtx, { threads }, liveSwarm);
-		assert.match(notes[0]!, /Swarm mode is not active/u);
+	it("starts a new worker run when no run exists", async (t) => {
+		const dir = await mkdtemp(join(tmpdir(), "pi-panel-ui-new-"));
+		t.after(() => rm(dir, { recursive: true, force: true }));
+		const { calls, actions } = recorder();
+		const panel = new SubagentsPanelComponent({ threads: new Map() }, { requestRender: () => undefined } as unknown as TUI, plainTheme, mockKeys, () => undefined, new MonitorStore(), actions);
+		t.after(() => panel.dispose());
+		assert.match(panel.render(80).join("\n"), /No subagent runs/u);
+		panel.handleInput("\r");
+		assert.match(panel.render(80).join("\n"), /new worker run/u);
+		panel.handleInput("\r");
+		panel.handleInput("g"); panel.handleInput("o");
+		panel.handleInput("\r");
+		assert.deepEqual(calls, [{ agent: "worker", task: "go" }]);
 	});
 });
+
 describe("SubagentsPanelComponent — run titles", () => {
 	it("lists colliding runs with distinct titles and shows the title in the detail header", () => {
 		const store = new MonitorStore();
@@ -321,41 +250,13 @@ describe("SubagentsPanelComponent — run titles", () => {
 			[second, makeThread({ id: second, agentName: "researcher", task: store.findRun(second)!.task, state: "running" })],
 		]);
 		const tui = { requestRender: () => undefined } as unknown as TUI;
-		const panel = new SubagentsPanelComponent({ threads }, undefined, tui, plainTheme, mockKeys, () => undefined, store);
+		const panel = new SubagentsPanelComponent({ threads }, tui, plainTheme, mockKeys, () => undefined, store);
 		try {
 			const list = panel.render(100).join("\n");
 			assert.match(list, /keyboard navigation/u);
 			assert.match(list, /ANSI width clipping/u);
 			panel.handleInput("\r");
 			assert.match(panel.render(100).join("\n"), /#1 researcher · /u);
-		} finally {
-			panel.dispose();
-		}
-	});
-});
-describe("SubagentsPanelComponent — Swarm overview layout", () => {
-	it("wraps long thread rows, strips invisible characters, and fits short terminals", () => {
-		// Variation selectors and tag characters measure 0 columns but render as boxes in many terminals.
-		const hidden = "\u{E0134}\u{E0161}\uFE09\uFE0E\u{E0041}\u200B\u202E";
-		const longTitle = "只读审计 lenovohwkit Git submodule、根目录构建脚本与驱动安装流程，并给出重写可行性方案" + hidden;
-		const snapshot: SwarmSnapshot = {
-			active: true, title: "Audit", done: false, head: 0, coordinatorLastReadSeq: 0, unreadByCoordinator: 0,
-			channels: { main: { creator: "coordinator", createdAt: "2026-01-01T00:00:00.000Z" } },
-			threads: [{ id: "T4", title: longTitle, goal: `审计细节${hidden}严禁修改`, members: ["researcher-4"] }],
-			members: [{ name: "researcher-4", role: "researcher", state: "working", cwd: process.cwd(), isolation: "shared", channels: ["main"], brief: "b", lastReadSeq: 0, lastPostSeq: 0, unread: 0 }],
-		};
-		const controller = {
-			isActive: () => true, getSwarmDir: () => undefined, getSnapshot: () => snapshot,
-			subscribe: () => () => undefined, formatCompactStatus: () => "",
-		} as unknown as SwarmController;
-		const tui = { requestRender: () => undefined, terminal: { rows: 14 } } as unknown as TUI;
-		const panel = new SubagentsPanelComponent({ threads: new Map() }, controller, tui, plainTheme, mockKeys, () => undefined, new MonitorStore());
-		try {
-			const lines = panel.render(60);
-			assert.ok(lines.every((l) => visibleWidth(l) === 60), "every row is exactly the card width");
-			assert.ok(lines.every((l) => !/[\u{E0000}-\u{E01EF}\uFE00-\uFE0E\u200B\u202E]/u.test(l)), "invisible characters are stripped");
-			assert.ok(lines.length <= Math.floor(14 * 0.85), "card fits the overlay's 85% max height");
-			assert.match(lines.join("\n"), /@researcher-4/u, "the owner stays visible after the long title wraps");
 		} finally {
 			panel.dispose();
 		}

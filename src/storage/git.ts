@@ -97,7 +97,7 @@ export function releaseWorktreeLock(tempDir: string): void {
 const withRepoLock = <T>(root: string, op: () => Promise<T>): Promise<T> => withKeyedQueue(`repo:${comparablePath(root)}`, op);
 // Linked worktrees share the main repo's .git/config, so a child agent can plant core.fsmonitor / core.hooksPath /
 // diff.external / merge.default there to make OUR later git calls run its commands in the parent process. Neutralize all
-// four on every invocation (and skip optional locks), shared with researcher's read-only git_read in core/git-read.ts:
+// four on every invocation (and skip optional locks):
 // - Hooks resolve to `<core.hooksPath>/<name>`. An empty value is not "off": Git then probes `<filesystem root>/<name>`
 //   (its own install root on Windows), which a same-user process can plant in root containers or user-local Git installs.
 //   Pointing the lookup through this module — a regular file — leaves no hook path that can ever exist.

@@ -36,15 +36,21 @@ release.
 
 ## Prompt calibration invariants
 
-- Pi surfaces delegation guidance through both tool `promptSnippet` /
-  `promptGuidelines` in `src/agents/tools.ts` and the `<subagents>`
-  directive in `src/agents/roles.ts` (kept under the `2900`-character
-  budget enforced by `test/prompt.test.ts`).
+- Pi surfaces delegation guidance through tool `promptSnippet` in
+  `src/agents/tools.ts` and the `<subagents>` directive in `src/agents/roles.ts`
+  (kept under the `2900`-character budget enforced by `test/prompt.test.ts`).
+  The directive does not vary with Pi's codemode setting.
+- State each behavioural rule once. The "children cannot see your text replies"
+  rule, for example, lives only in `<subagents>`; `subagent_message` carries no
+  duplicate `promptGuidelines`, and receipts (`BACKGROUND_RECEIPT_TAIL`) stay
+  neutral rather than urging the model to keep working.
 - Preserve the calibrated delegation balance: proactively prefer `subagent` for
   substantive legwork (multi-file exploration, bounded implementation, tests or
-  docs, check fixes), while explicitly forbidding overuse on direct answers,
-  reading 1–2 known files, trivial edits, or micro-splitting tightly coupled
-  changes.
+  docs, check fixes, read-only review), while explicitly forbidding overuse on
+  direct answers, reading 1–2 known files, trivial edits, or micro-splitting
+  tightly coupled changes. The next step after a result is the cheapest one:
+  continue the run with `subagent_message` when it holds the context, start a
+  new run only for a different deliverable, role, or workspace.
 
 ## Release on green
 

@@ -83,7 +83,7 @@ describe("child launch arguments", () => {
 		const args = buildChildLaunchArgs({ ...base, agent: { model: "anthropic/claude-sonnet" } });
 		assert.equal(valueOf(args, "--tools"), undefined);
 		assert.equal(args.includes("--no-tools"), false);
-		assert.equal(valueOf(args, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,swarm_post,swarm_board,swarm_spawn");
+		assert.equal(valueOf(args, "--exclude-tools"), "subagent,subagent_status,subagent_message");
 		assert.equal(valueOf(args, "--model"), "anthropic/claude-sonnet");
 		assert.equal(valueOf(args, "--thinking"), "high");
 	});
@@ -91,27 +91,23 @@ describe("child launch arguments", () => {
 	it("keeps an explicit role list a strict intersection, MCP tools included", () => {
 		const readOnly = buildChildLaunchArgs({ ...base, agent: { tools: ["read", "grep"] } });
 		assert.equal(valueOf(readOnly, "--tools"), "read,grep");
-		assert.equal(valueOf(readOnly, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,swarm_post,swarm_board,swarm_spawn,mcp__*");
+		assert.equal(valueOf(readOnly, "--exclude-tools"), "subagent,subagent_status,subagent_message,mcp__*");
 
 		const named = buildChildLaunchArgs({ ...base, agent: { tools: ["read", "mcp__docs__search"] } });
 		assert.equal(valueOf(named, "--tools"), "read,mcp__docs__search");
 		// `--tools` filters MCP tools once an entry names one.
-		assert.equal(valueOf(named, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,swarm_post,swarm_board,swarm_spawn");
+		assert.equal(valueOf(named, "--exclude-tools"), "subagent,subagent_status,subagent_message");
 
-		const swarmChild = buildChildLaunchArgs({
-			...base,
-			agent: { tools: ["read", "grep", "swarm_post", "swarm_board"] },
-			extraToolNames: ["swarm_post", "swarm_board"],
-		});
-		assert.equal(valueOf(swarmChild, "--tools"), "read,grep,swarm_post,swarm_board");
-		assert.equal(valueOf(swarmChild, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,swarm_spawn,mcp__*");
-
-		const swarmHelperSpawner = buildChildLaunchArgs({
-			...base,
-			agent: { tools: ["read", "edit", "swarm_post", "swarm_board", "swarm_spawn"] },
-			extraToolNames: ["swarm_post", "swarm_board", "swarm_spawn"],
-		});
-		assert.equal(valueOf(swarmHelperSpawner, "--exclude-tools"), "subagent,subagent_status,subagent_message,swarm,mcp__*");
+		// Read-only roles (researcher, verifier) get the shell-free git_read tool and never see a delegation tool.
+		for (const role of ["researcher", "verifier"]) {
+			const readOnlyChild = buildChildLaunchArgs({
+				...base,
+				agent: { tools: ["read", "grep", "git_read"] },
+				extraExtensions: ["/ext/researcher-git-extension.ts"],
+			});
+			assert.equal(valueOf(readOnlyChild, "--tools"), "read,grep,git_read", `${role} keeps only its read-only tools`);
+			assert.equal(valueOf(readOnlyChild, "--exclude-tools"), "subagent,subagent_status,subagent_message,mcp__*");
+		}
 	});
 
 	it("installs the console policy as an explicit extension only on Windows", () => {

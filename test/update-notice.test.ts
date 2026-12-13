@@ -18,7 +18,7 @@ it("announces a new version once and stays silent afterwards", async () => {
 		await announceVersionOnce(ctx, configPath);
 		await announceVersionOnce(ctx, configPath);
 		assert.equal(notices.length, 1);
-		assert.match(notices[0]!, /is new here.*\/swarm <goal>.*verifier/u);
+		assert.match(notices[0]!, /is new here.*Alt\+S/u);
 	} finally {
 		await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
 		await rm(root, { recursive: true, force: true });

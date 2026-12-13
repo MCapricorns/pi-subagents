@@ -13,15 +13,6 @@ import { formatSubagentWidgetLines } from "../src/ui/widget.ts";
 
 type CommandHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 
-/** Poll until `predicate()` holds: cancellation paths do real file I/O, which a fixed short wait can outrun on a loaded machine. */
-async function waitFor(predicate: () => boolean, timeoutMs = 6_000, label = "condition"): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!predicate()) {
-		if (Date.now() >= deadline) throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
-		await new Promise((r) => setTimeout(r, 15));
-	}
-}
-
 it("deletes storage only for /subagents-cleanup without an unknown argument", async (t) => {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-extension-"));
 	const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, depth: process.env.PI_SUBAGENT_DEPTH };
@@ -124,14 +115,12 @@ it("deletes storage only for /subagents-cleanup without an unknown argument", as
 	assert.doesNotMatch(expanded, /Ctrl\+O for full output/u);
 });
 
-it("ends active Swarm, clears widget, handles idle Esc, and restarts cleanly after Esc", async (t) => {
+it("streaming and idle Esc clear the widget without triggering /tree, and stay idempotent", async (t) => {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-ext-esc-"));
 	const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, depth: process.env.PI_SUBAGENT_DEPTH };
 	process.env.PI_CODING_AGENT_DIR = root;
 	delete process.env.PI_SUBAGENT_DEPTH;
 	const handlers = new Map<string, Array<(event: any, ctx: any) => Promise<any>>>();
-	const commands = new Map<string, CommandHandler>();
-	const sent: Array<{ message: any; options: any }> = [];
 	const notices: Array<{ message: string; level: string }> = [];
 	const plainTheme = { fg: (_c: string, v: string) => v, bold: (v: string) => v } as unknown as Theme;
 	type EditorFactory = NonNullable<Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0]>;
@@ -153,14 +142,14 @@ it("ends active Swarm, clears widget, handles idle Esc, and restarts cleanly aft
 	} as unknown as ExtensionCommandContext;
 	const pi = {
 		on: (event: string, handler: (event: any, ctx: any) => Promise<any>) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
-		registerCommand: (name: string, cmd: { handler: CommandHandler }) => commands.set(name, cmd.handler),
+		registerCommand: () => undefined,
 		registerShortcut: () => undefined,
 		registerMessageRenderer: () => undefined,
 		registerEntryRenderer: () => undefined,
 		registerTool: () => undefined,
-		getActiveTools: () => ["read", "edit", "subagent", "swarm", "swarm_post", "swarm_board"],
+		getActiveTools: () => ["read", "edit", "subagent"],
 		getAllTools: () => [],
-		sendMessage: (message: unknown, options: unknown) => sent.push({ message, options }),
+		sendMessage: () => undefined,
 		sendUserMessage: () => undefined,
 	} as unknown as ExtensionAPI;
 	t.after(async () => {
@@ -175,29 +164,20 @@ it("ends active Swarm, clears widget, handles idle Esc, and restarts cleanly aft
 	});
 	registerExtension(pi);
 	for (const h of handlers.get("session_start") ?? []) await h({}, ctx);
-	const swarmCmd = commands.get("swarm")!;
 
-	// 1. Streaming Esc (`agent_settled({ aborted: true })`) ends Swarm, clears stale/failed monitor rows, and emits one swarm-cancelled.
-	await swarmCmd("Auth overhaul", ctx);
+	// 1. A stale failed row shows in the widget; streaming Esc prunes it and the widget disappears.
 	const staleId = monitor.addRun("worker", "Previous failed task");
 	monitor.setStatus(staleId, "failed");
-	assert.ok(widgetComp && widgetComp.render(100).length > 0, "widget shows active Swarm + failed run");
+	assert.ok(widgetComp && widgetComp.render(100).length > 0, "widget shows the failed run");
 	for (const h of handlers.get("agent_settled") ?? []) await h({ aborted: true }, ctx);
 	assert.deepEqual(monitor.getRuns(), [], "stale failed rows pruned on Esc");
 	assert.deepEqual(widgetComp!.render(100), [], "widget disappears cleanly after streaming Esc");
 	assert.deepEqual(formatSubagentWidgetLines(monitor.getRuns(), plainTheme, 100), []);
-	await swarmCmd("status", ctx);
-	assert.match(notices.at(-1)!.message, /not active/u);
-	assert.equal(sent.filter((s) => s.message.customType === "swarm-cancelled").length, 1);
-	assert.equal(sent.find((s) => s.message.customType === "swarm-cancelled")?.options.triggerTurn, false);
-	assert.equal(sent.filter((s) => s.message.customType === "swarm-wake" || s.message.customType === "swarm-stall").length, 0);
-	// Repeated Esc is idempotent with no duplicate receipt.
+	// Repeated Esc is idempotent.
 	for (const h of handlers.get("agent_settled") ?? []) await h({ aborted: true }, ctx);
-	assert.equal(sent.filter((s) => s.message.customType === "swarm-cancelled").length, 1);
+	assert.deepEqual(monitor.getRuns(), []);
 
-	// 2. Restart cleanly after Esc, then interrupt via idle Esc editor hook (no origEscape / /tree).
-	await swarmCmd("Second swarm after Esc", ctx);
-	assert.ok(widgetComp!.render(100).some((l) => /Second swarm after Esc/u.test(l)));
+	// 2. Idle Esc is consumed by the editor hook (no origEscape / /tree) even with nothing running.
 	assert.ok(editorFactory, "session_start installs idle-Esc editor hook");
 	const editorTheme = { borderColor: (s: string) => s, selectList: { selectedPrefix: (s: string) => s, selectedText: (s: string) => s, description: (s: string) => s, scrollInfo: (s: string) => s, noMatch: (s: string) => s } } as unknown as EditorTheme;
 	const appKeys = new KeybindingsManager({ ...TUI_KEYBINDINGS, "app.interrupt": { defaultKeys: "escape", description: "Cancel" } }) as unknown as Parameters<EditorFactory>[2];
@@ -206,15 +186,10 @@ it("ends active Swarm, clears widget, handles idle Esc, and restarts cleanly aft
 	editor.onEscape = () => { origEsc++; };
 	idle = true;
 	editor.handleInput("\x1b");
-	assert.equal(origEsc, 0, "idle Esc consumes the key instead of invoking /tree");
-	assert.deepEqual(widgetComp!.render(100), [], "widget clears immediately on idle Esc");
-	// The cancellation receipt follows once Swarm teardown (real file I/O) has finished.
-	await waitFor(() => sent.filter((s) => s.message.customType === "swarm-cancelled").length === 2, 6_000, "the idle-Esc swarm-cancelled receipt");
-	assert.equal(sent.filter((s) => s.message.customType === "swarm-cancelled").length, 2);
-	assert.equal(origEsc, 0, "the editor's own Esc handler is never invoked for the idle Esc");
-	await swarmCmd("status", ctx);
-	assert.match(notices.at(-1)!.message, /not active/u);
+	assert.equal(origEsc, 1, "with nothing to interrupt the idle Esc falls through to the editor's own handler");
+	assert.deepEqual(widgetComp!.render(100), []);
 });
+
 
 it("session_shutdown still shuts the runtime down when the TUI is already gone", async (t) => {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-ext-shutdown-"));

@@ -52,7 +52,7 @@ export function createTickTimer(store: Pick<MonitorStore, "getRuns">, onTick: ()
 
 // --- Result inspection & builders ---
 const lastAssistant = (msgs: Message[]) => { for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i]?.role === "assistant") return msgs[i] as Extract<Message, { role: "assistant" }>; return undefined; };
-export function getFinalOutput(msgs: Message[]): string {
+function getFinalOutput(msgs: Message[]): string {
 	for (let i = msgs.length - 1; i >= 0; i--) {
 		const m = msgs[i];
 		if (m?.role !== "assistant") continue;
@@ -209,7 +209,7 @@ export function resolveRunLabels(items: readonly { task: string; explicitLabel?:
 const WT_LABELS: Partial<Record<RunIntegrationStatus, string>> = { finalizing: "applying changes", integrated: "changes applied", no_changes: "no changes" };
 export const formatWorktreeStatus = (status?: RunIntegrationStatus, applied = false): string =>
 	status === "retained" ? (applied ? "changes applied · cleanup failed · kept for recovery" : "apply failed · kept for recovery") : (status && WT_LABELS[status]) || "worktree";
-export const formatTokens = (n: number): string => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n));
+const formatTokens = (n: number): string => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n));
 export function formatUsageTokens(u?: UsageStats): string | undefined {
 	const p = u ? ([["↑", u.input], ["↓", u.output], ["R", u.cacheRead], ["W", u.cacheWrite]] as const).filter(([, n]) => n).map(([k, n]) => `${k}${formatTokens(n)}`) : [];
 	return p.length ? p.join(" ") : undefined;

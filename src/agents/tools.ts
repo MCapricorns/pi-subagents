@@ -7,39 +7,22 @@ import { Container, Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { comparablePath, errorMessage, findSessionFile, forkRetainedSession, sessionExists } from "../storage/fs.ts";
 import { isWorktreeAvailable, type IsolationMode } from "../storage/git.ts";
-import { BUILTIN_AGENT_NAMES, loadConfig, optBool, optEnum, optStr, reqStr, stringEnum, toolReply } from "../core/config.ts";
+import { BUILTIN_AGENT_NAMES, THINKING_LEVELS, loadConfig, optBool, optEnum, optStr, reqStr, stringEnum, toolReply, type ThinkingLevel } from "../core/config.ts";
 import { cleanDisplayText, emptyUsage, formatDuration, formatExpandedBrief, formatTaskSummary, formatUsage, formatWorktreeStatus, getResultError, getResultOutput, isFailedResult, monitor, resolveRunLabels, statusIcon, type SingleResult, type SubagentDetails } from "../core/monitor.ts";
-import { BACKGROUND_RECEIPT_TAIL, dispatchCapacity, duplicateDispatchRemedy, duplicatePhaseConflict, findDuplicateDispatch, formatDispatchSlots, formatPhaseLeaseReceipt, loadBuiltinAgents, MAX_CONCURRENT_SUBAGENTS, statusDisplayState } from "./roles.ts";
-import { findBatchWriteOverlaps, formatMergedWorkerTask, pendingDispatchTaskCount, releasePendingDispatch } from "./guard.ts";
+import { BACKGROUND_RECEIPT_TAIL, dispatchCapacity, duplicateDispatchRemedy, duplicatePhaseConflict, findDuplicateDispatch, formatDispatchSlots, formatPhaseLeaseReceipt, isReadOnlyRole, loadBuiltinAgents, MAX_CONCURRENT_SUBAGENTS, statusDisplayState } from "./roles.ts";
+import { findBatchWriteOverlaps, formatMergedWorkerTask, releasePendingDispatch } from "./guard.ts";
 import { awaitRunResultsAndFinalize, formatRuntimeCompletionBlock, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
 import { createDispatchCore, type DispatchCore } from "./dispatcher.ts";
 
-export const SWARM_ESCALATION_MIN_LIVE_RUNS = 3;
-interface EscalationMemberSummary { name: string; role: string; state: string }
-export interface EscalationTask { agent: string; task: string; cwd: string; isolation?: IsolationMode }
-export interface SwarmEscalationResult<M extends EscalationMemberSummary = EscalationMemberSummary> { started: boolean; startError?: string; members: M[]; failures: string[]; autoVerifier?: M }
-export interface SwarmEscalation { escalate(ctx: ExtensionContext, tasks: readonly EscalationTask[], signal?: AbortSignal): Promise<SwarmEscalationResult> }
-export const shouldEscalateToSwarm = (o: { liveAfter: number; requested: boolean | undefined; interactive: boolean }): boolean => o.interactive && o.requested !== false && o.liveAfter >= SWARM_ESCALATION_MIN_LIVE_RUNS;
-export function formatEscalationReceipt(result: SwarmEscalationResult, notes: readonly string[]): string {
-	const s = result.members.length === 1 ? "" : "s";
-	return [
-		`Escalated to Swarm: ${result.members.length} subagent run${s} became swarm member${s} (auto-escalation at ${SWARM_ESCALATION_MIN_LIVE_RUNS}+ live runs; pass \`swarm: false\` to keep plain runs).`,
-		...result.members.map((m) => `- @${m.name} [${m.role}] · ${m.state}`),
-		...(result.autoVerifier ? [`Standing verifier @${result.autoVerifier.name} joined (read-only; idle until an author or you tag it).`] : []),
-		'Swarm tools swarm_post and swarm_board are active alongside your normal tools; end Swarm with swarm({ action: "end" }) when finished.',
-		'Pi wakes you on @coordinator, @all, @#channel, or [stall] posts — never poll the board. Set the real title and goal with swarm({ action: "title", title, goal }); when the verifier approved the work, post [done] <summary> and end the swarm.',
-		...notes, ...(result.failures.length ? ['Startup failures (retry with swarm({ action: "add", ... })):', ...result.failures.map((f) => `- ${f}`)] : []),
-	].join("\n");
-}
 
-export const renderToolResult = (label: string, maxWidth = 60) => (result: { content?: unknown }, options: { expanded?: boolean }, theme: Theme): Text => {
+const renderToolResult = (label: string, maxWidth = 60) => (result: { content?: unknown }, options: { expanded?: boolean }, theme: Theme): Text => {
 	const parts = (result.content ?? []) as Array<{ type: string; text?: string }>;
 	if (options.expanded) return new Text(cleanDisplayText(parts.map((p) => (p.type === "text" && typeof p.text === "string" ? p.text : "")).join("\n")), 0, 0);
 	const first = parts.map((p) => (typeof p.text === "string" ? p.text : "")).join(" ").trim().split("\n").find((l) => l.trim()) ?? "(no output)";
 	return new Text(`${theme.fg("toolTitle", theme.bold(label))}${theme.fg("dim", formatTaskSummary(first, maxWidth, false))}`, 0, 0);
 };
 const renderTitle = (theme: Theme, label: string, accent: string) => theme.fg("toolTitle", theme.bold(label)) + theme.fg("accent", accent);
-export const defaultIsolationMode = (agentName: string, requested?: IsolationMode): IsolationMode => requested ?? (agentName === "worker" ? "worktree" : "shared");
+export const defaultIsolationMode = (agentName: string, requested?: IsolationMode): IsolationMode => requested ?? (isReadOnlyRole(agentName) ? "shared" : "worktree");
 
 const agentSchema = (description: string) => stringEnum(BUILTIN_AGENT_NAMES, { description });
 const TaskItem = Type.Object({ agent: agentSchema("Role for this task."), task: reqStr("Self-contained brief for this task; the child sees none of this conversation."), cwd: optStr("Working directory for this task, relative to batch cwd."), isolation: optEnum(["shared", "worktree"] as const, "Overrides batch isolation for this task.") });
@@ -49,7 +32,8 @@ const SubagentParams = Type.Object({
 	cwd: optStr("Working directory (or batch base directory), relative to session cwd."),
 	isolation: optEnum(["shared", "worktree"] as const, "Usually omit. Workers default to a temporary Git worktree that snapshots your current checkout, including uncommitted edits and untracked (non-ignored) files (applied back to your checkout on finish; falls back to checkout if no commit yet); researchers always read the checkout. worktree = require isolation (worker only); shared = edit checkout directly. Not a sandbox. Default for tasks in a batch."),
 	wait: optBool("Wait in-turn for a result (default: false in interactive sessions, true in print/JSON). Omit for concurrent runs; use true only for one blocking run when no other work remains. In interactive mode, wait: true returns on the first finished run and leaves remaining runs in the background; cancelling the parent stops unfinished runs."),
-	swarm: optBool("false keeps plain subagent runs even when the call would leave 3+ runs live; the default (and true) escalates such a fan-out to Swarm automatically in interactive sessions."),
+	model: optStr("Pin this run to a specific provider/model-id instead of the role's configured model (a single run only)."),
+	thinking: optEnum(THINKING_LEVELS, "Thinking level for the pinned model (ignored without model)."),
 });
 
 interface PreparedDispatchTask { index: number; agent: string; task: string; cwd: string; isolation?: IsolationMode }
@@ -94,17 +78,14 @@ function formatResultRow(r: SingleResult, theme: Theme, awaited = false, bgIds?:
 	const meta = [r.model, r.thinking && `thinking ${r.thinking}`, iso, formatUsage(r.usage)].filter(Boolean), sum = `${icon} ${theme.fg("accent", id)} · ${status}`;
 	return err ? `${sum} · ${theme.fg("error", formatTaskSummary(err, 120, false))}` : meta.length ? `${sum}${theme.fg("dim", ` · ${meta.join(" · ")}`)}` : sum;
 }
-export function registerSubagentTool(
-	pi: ExtensionAPI, runtime: SubagentRuntime, core: Pick<DispatchCore, "setEnvironment" | "startBackground" | "makeDetails"> = createDispatchCore(runtime),
-	options: { escalate?: SwarmEscalation } = {},
-): void {
-	const { startBackground, makeDetails } = core, escalation = options.escalate;
+export function registerSubagentTool(pi: ExtensionAPI, runtime: SubagentRuntime, core: Pick<DispatchCore, "setEnvironment" | "startBackground" | "makeDetails"> = createDispatchCore(runtime)): void {
+	const { startBackground, makeDetails } = core;
 	pi.registerTool({
 		name: "subagent", label: "Subagent", exposure: "model-only", executionMode: "parallel",
-		description: `Start background \`researcher\` or \`worker\` runs on their own models. Pass \`{ agent, task }\` for one run (default) or \`{ tasks }\` for up to ${MAX_CONCURRENT_SUBAGENTS} independent runs. In interactive sessions this returns a receipt immediately and delivers each result as it finishes. A call that would leave 3+ runs live escalates to Swarm automatically in interactive sessions; pass \`swarm: false\` to keep plain runs.`,
-		promptSnippet: "Delegate research (researcher) or bounded edits/checks (worker, auto worktree) to background subagents",
+		description: `Start background \`researcher\`, \`worker\`, or \`verifier\` runs on their own models. Pass \`{ agent, task }\` for one run (default) or \`{ tasks }\` for up to ${MAX_CONCURRENT_SUBAGENTS} independent runs. Returns a receipt immediately; each result is delivered when its run finishes.`,
+		promptSnippet: "Delegate research, bounded edits/checks, or a read-only review to background subagents",
 		promptGuidelines: [
-			"Prefer subagent over main-agent tools for multi-file exploration, bounded implementation, tests/docs, or check fixes; default to a single { agent, task } run.",
+			"Prefer subagent over main-agent tools for multi-file exploration, bounded implementation, tests/docs, check fixes, or reviewing finished edits; default to a single { agent, task } run.",
 			"Do not overuse subagent: handle direct answers, reading 1–2 known files, quick 1–2 edit tweaks, and tightly coupled changes in main.",
 		],
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -112,6 +93,7 @@ export function registerSubagentTool(
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			try {
 				const { agent, task, tasks } = params;
+				if (tasks !== undefined && params.model !== undefined) throw new Error("model applies to a single run only; omit it for a batch. No runs were started.");
 				if (tasks !== undefined && (!tasks.length || agent !== undefined || task !== undefined)) throw new Error("Provide a non-empty tasks array for a batch and omit top-level agent and task. No runs were started.");
 				if (tasks === undefined && (agent === undefined || task === undefined)) throw new Error("Provide { agent, task } for a single run or { tasks: [...] } for a batch. No runs were started.");
 				const mode = tasks === undefined ? "single" : "parallel", baseCwd = resolve(ctx.cwd, params.cwd ?? ".");
@@ -127,18 +109,9 @@ export function registerSubagentTool(
 					if (signal?.aborted) throw new Error("Subagent dispatch cancelled before any run started.");
 				}
 				core.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
-				if (escalation && shouldEscalateToSwarm({ liveAfter: dispatchCapacity(runtime.threads.values()).activeIds.size + pendingDispatchTaskCount(runtime, toolCallId) + launch.tasks.length, requested: params.swarm, interactive: ctx.hasUI !== false })) {
-					const conflict = parallelAdmissionConflict(launch.tasks, runtime); if (conflict) throw new Error(`Swarm escalation rejected: ${conflict} No swarm members were started.`);
-					if (params.wait === true) launch.notes.push("wait: true was ignored: Swarm members finish on the board, not in this tool result.");
-					const escalated = await escalation.escalate(ctx, launch.tasks, signal);
-					if (!escalated.startError) return toolReply(formatEscalationReceipt(escalated, launch.notes), makeDetails(mode)([]), escalated.members.length === 0);
-					if (signal?.aborted) throw new Error("Subagent dispatch cancelled before any run started.");
-					launch.notes.push(`Swarm escalation failed (${escalated.startError}); started plain subagent runs instead.`);
-				}
 				const baselineCache = launch.tasks.length > 1 ? new Map<string, string>() : undefined;
-				const results = await Promise.all(launch.tasks.map((i) => startBackground(i.agent, i.task, i.cwd, defaultIsolationMode(i.agent, i.isolation), { deliveryRoute: wait ? "await" : "background", automaticIsolation: i.isolation === undefined, baselineCache })));
-				// Release this call's reservation before a wait-mode await: the runs are live threads now, and keeping the
-				// reservation would double-count them toward Swarm escalation for the whole wait. The finally covers the rest.
+				const results = await Promise.all(launch.tasks.map((i) => startBackground(i.agent, i.task, i.cwd, defaultIsolationMode(i.agent, i.isolation), { deliveryRoute: wait ? "await" : "background", automaticIsolation: i.isolation === undefined, baselineCache, ...(params.model ? { modelOverride: params.model, thinkingOverride: params.thinking } : {}) })));
+				// Release this call's same-turn reservation before a wait-mode await; the finally covers the rest.
 				if (wait) releasePendingDispatch(runtime, toolCallId);
 				const ids = results.flatMap((r) => (r.exitCode === -1 && r.runId !== undefined ? [r.runId] : []));
 				const failures = results.flatMap((r, i) => (r.exitCode === -1 ? [] : [`- tasks[${launch.tasks[i]!.index}] (${r.agent}) failed to start: ${(getResultOutput(r).trim() || "Unknown startup failure.").replace(/\n/g, "\n  ")}`]));
@@ -159,7 +132,7 @@ export function registerSubagentTool(
 			items.forEach((item, idx) => {
 				const role = typeof item?.agent === "string" ? cleanDisplayText(item.agent) : "…", task = typeof item?.task === "string" ? item.task : "";
 				const iso = item?.isolation ?? args.isolation, mode = defaultIsolationMode(role, iso);
-				const badge = mode === "worktree" ? (iso ? "worktree" : "auto worktree") : iso === "shared" || (expanded && role === "researcher") ? "shared" : "";
+				const badge = mode === "worktree" ? (iso ? "worktree" : "auto worktree") : iso === "shared" || (expanded && isReadOnlyRole(role)) ? "shared" : "";
 				const head = (batch ? "  " : title) + theme.fg("accent", role) + (badge ? theme.fg("dim", ` [${badge}]`) : "");
 				if (expanded) { lines.push(head + theme.fg("dim", ` · ${cleanDisplayText(itemCwd(item))}`)); if (task) lines.push(formatExpandedBrief(task)); }
 				else lines.push(head + (previews[idx] ? " " + theme.fg("dim", previews[idx]!) : ""));
@@ -189,7 +162,7 @@ interface SubagentMessageResult {
 /** Shared steer/follow-up handler used by `subagent_message`, direct `@#id` mentions, and the Alt+S panel. */
 export async function sendSubagentMessage(
 	runtime: SubagentRuntime, dispatchCore: DispatchCore | undefined, ctx: ExtensionContext,
-	params: { id: number; message: string; context?: "auto" | "session" | "summary"; wait?: boolean },
+	params: { id: number; message: string; context?: "auto" | "session" | "summary"; wait?: boolean; model?: string; thinking?: ThinkingLevel },
 	opts: { signal?: AbortSignal; onProgress?: (text: string) => void } = {},
 ): Promise<SubagentMessageResult> {
 	const thread = runtime.threads.get(params.id), fail = (text: string): SubagentMessageResult => ({ ok: false, text, details: {} });
@@ -233,7 +206,7 @@ export async function sendSubagentMessage(
 		if (opts.signal?.aborted) throw new Error("Follow-up cancelled before dispatch.");
 		if (runtime.threads.get(thread.id) !== thread || thread.retired || thread.lifecycleOperation || thread.state !== "completed") throw new Error("The source run changed while the follow-up was prepared.");
 		const selectedContext = copyDir ? "session" : "summary", wait = params.wait ?? (ctx.hasUI === false);
-		const result = await dispatchCore.startBackground(thread.agentName, task, thread.cwd, thread.isolation, { deliveryRoute: wait ? "await" : "background", automaticIsolation: thread.automaticIsolation, ...(copyDir ? { resumeSession: { sessionId: thread.sessionId!, sessionDir: copyDir } } : { stdinText: buildSummaryFollowUp(thread, params.message) }) });
+		const result = await dispatchCore.startBackground(thread.agentName, task, thread.cwd, thread.isolation, { deliveryRoute: wait ? "await" : "background", automaticIsolation: thread.automaticIsolation, ...(params.model ? { modelOverride: params.model, thinkingOverride: params.thinking } : {}), ...(copyDir ? { resumeSession: { sessionId: thread.sessionId!, sessionDir: copyDir } } : { stdinText: buildSummaryFollowUp(thread, params.message) }) });
 		if (result.runId === undefined) throw new Error(result.errorMessage || "Follow-up dispatch failed.");
 		copyDir = undefined;
 		const receipt = `Follow-up #${result.runId} from #${thread.id} with ${selectedContext === "session" ? "its retained session" : "a summary only"}${fallbackReason ? ` (${fallbackReason})` : ""}`;
@@ -286,9 +259,8 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 	});
 	pi.registerTool({
 		...meta, name: "subagent_message", label: "Subagent Message",
-		description: "Steer a running or queued/starting child (returns its acknowledgement; messages to a starting run are buffered and delivered automatically), or give a completed run its next bounded step in the same role and workspace (uses one dispatch slot and returns a new run id). A follow-up continues an existing run, so it never escalates to Swarm.",
+		description: "Steer a running or queued/starting child (returns its acknowledgement; messages to a starting run are buffered and delivered automatically), or give a completed run its next bounded step in the same role and workspace (uses one dispatch slot and returns a new run id). Prefer it over a new run whenever the child already holds the needed context.",
 		promptSnippet: "Steer a running subagent or continue a completed run",
-		promptGuidelines: ["Subagents cannot see your text replies: whenever you or the user change, add to, or correct direction for an active run, call subagent_message in that turn instead of only replying in text."],
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 		parameters: Type.Object({
 			id: Type.Integer({ minimum: 1, description: "Exact run id in this session." }), message: reqStr("Steering instruction or follow-up step."),

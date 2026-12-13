@@ -5,10 +5,9 @@ import { basename, dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import {
 	ensureSafeSubagentsRoot, dirMtimeWithFiles, errorMessage, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, hasForeignLiveActiveLock,
-	hasLiveActiveLock, hasLiveManifestLock, ignore, isCanonicalAbsolute, isMissingPathError, isOwnedTempDirLive, isPathInside,
+	hasLiveActiveLock, hasLiveManifestLock, ignore, isCanonicalAbsolute, isMissingPathError, isPathInside,
 	isTempOwnerAlive, listProjectDirs, managedRecoveryGroup, overlapsAnyPath, probeTrustedStorageRoot, PROJECT_SUBDIR_SET,
-	pruneEmptyProjectDirs, readPlainDirEntries, readTempOwnerMarker, readVersionedManifest, removeSessionArtifact,
-	resolveSessionArtifactPath, samePath, SESSION_DIR_PREFIX, SWARM_DIR_PREFIX, sweepProjectDurableDirs,
+	pruneEmptyProjectDirs, readPlainDirEntries, readTempOwnerMarker, readVersionedManifest, removeSessionArtifact, resolveSessionArtifactPath, samePath, SESSION_DIR_PREFIX, sweepProjectDurableDirs,
 	sweepProjectResultArtifacts, sweepProjectTempDirs, withExistingManifestMutation, withManifestMutation,
 	WORKTREE_DIR_PREFIX, writeVersionedManifest,
 } from "./fs.ts";
@@ -25,7 +24,7 @@ interface ProjectUsage { path: string; bytes: number; sessions: number; worktree
 export interface CleanupUsage { projects: ProjectUsage[]; totalBytes: number }
 export interface CleanupResult { before: CleanupUsage; after: CleanupUsage; freedBytes: number; removedProjects: string[] }
 interface CleanupThreadLike { cwd: string; state: string; lifecycleOperation?: string; sessionDir?: string; sessionId?: string; worktree?: { tempDir?: string }; lastResult?: { resultFile?: string } }
-export interface CleanupRuntime { threads: ReadonlyMap<unknown, CleanupThreadLike>; resultFiles?: Set<string>; sessionDirs?: ReadonlySet<string>; swarmSessions?: ReadonlySet<string>; swarmProjects?: ReadonlySet<string> }
+export interface CleanupRuntime { threads: ReadonlyMap<unknown, CleanupThreadLike>; resultFiles?: Set<string>; sessionDirs?: ReadonlySet<string> }
 
 const bestEffort = (fn: () => void) => { try { fn(); } catch {} };
 const isActive = (t: CleanupThreadLike) => t.lifecycleOperation !== undefined || t.state === "queued" || t.state === "running" || t.state === "interrupting";
@@ -225,12 +224,9 @@ export function cleanupLegacySubagentsRoot(cfg: string, now = Date.now()): numbe
 	pruneEmptyProjectDirs(legacy);
 	return Math.max(0, before - directoryBytes(legacy));
 }
-const activeProjectDirs = (cfg: string, rt: Pick<CleanupRuntime, "threads" | "swarmProjects">) => new Set([
-	...[...rt.threads.values()].filter(isActive).map((t) => getProjectRoot(cfg, t.cwd)),
-	...[...(rt.swarmProjects ?? [])].map((cwd) => getProjectRoot(cfg, cwd)),
-]);
+const activeProjectDirs = (cfg: string, rt: Pick<CleanupRuntime, "threads">) => new Set([...rt.threads.values()].filter(isActive).map((t) => getProjectRoot(cfg, t.cwd)));
 const protectedPathsOf = (rt: CleanupRuntime, claimed: ReadonlySet<string>) => [
-	...claimed, ...(rt.sessionDirs ?? []), ...(rt.swarmSessions ?? []),
+	...claimed, ...(rt.sessionDirs ?? []),
 	// Active runs keep their session artifact and whole worktree group (worktree + patch) even if a lock file is missing.
 	...[...rt.threads.values()].flatMap((t) => { if (!isActive(t)) return []; const a = resolveSessionArtifactPath(t.sessionDir, t.sessionId), wt = t.worktree?.tempDir; return [...(a ? [a] : []), ...(wt ? [wt] : [])]; }),
 ];
@@ -268,10 +264,8 @@ async function reclaimWithinBudgets(root: string, keep: (p: string) => boolean, 
 	return freed;
 }
 async function pruneInactiveProjects(cfg: string, root: string, claimed: ReadonlySet<string>, activeProjects: ReadonlySet<string> | undefined, now: number): Promise<string[]> {
-	const liveSwarms = listProjectDirs(root).filter((d) => (readPlainDirEntries(join(d, "swarm")) ?? []).some((e) => e.isDirectory() && !e.isSymbolicLink() && e.name.startsWith(SWARM_DIR_PREFIX) && isOwnedTempDirLive(join(d, "swarm", e.name))));
-	const prot = new Set<string>([...(activeProjects ?? []), ...liveSwarms]);
-	const stale = await pruneStaleProjectRoots(cfg, { referenced: prot.size ? new Set([...claimed, ...prot]) : claimed, now }).catch(() => [] as string[]);
-	const empty = pruneEmptyProjectDirs(root, prot.size ? { keepProject: (d) => prot.has(d) } : undefined);
+	const stale = await pruneStaleProjectRoots(cfg, { referenced: activeProjects?.size ? new Set([...claimed, ...activeProjects]) : claimed, now }).catch(() => [] as string[]);
+	const empty = pruneEmptyProjectDirs(root, activeProjects?.size ? { keepProject: (d) => activeProjects.has(d) } : undefined);
 	return [...new Set([...stale, ...empty])];
 }
 async function collectClaimed(cfg: string, now: number): Promise<Set<string>> {
@@ -320,7 +314,7 @@ export async function runAutomaticCleanup(rt: { configPath: string } & CleanupRu
 	await pruneInactiveProjects(rt.configPath, root, rt.resultFiles?.size ? new Set([...claimed, ...rt.resultFiles]) : claimed, activeProjectDirs(rt.configPath, rt), now);
 	return { freedBytes: Math.max(0, freed + cleanupLegacySubagentsRoot(rt.configPath, now)), skipped: false };
 }
-export async function runStartupCleanup(rt: { configPath: string } & Pick<CleanupRuntime, "threads" | "swarmProjects" | "resultFiles">): Promise<void> {
+export async function runStartupCleanup(rt: { configPath: string } & Pick<CleanupRuntime, "threads" | "resultFiles">): Promise<void> {
 	const now = Date.now();
 	noteAutomaticCleanupRun(now);
 	const root = getSubagentsRoot(rt.configPath);

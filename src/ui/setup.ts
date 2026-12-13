@@ -2,12 +2,12 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionCommandContext, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Input, fuzzyFilter, truncateToWidth, visibleWidth, type Component, type Focusable, type KeybindingsManager, type TUI } from "@earendil-works/pi-tui";
-import { BUILTIN_AGENT_NAMES, CURRENT_MAIN_MODEL, DEFAULT_AGENT_SETTINGS, DEFAULT_THINKING_LEVEL, FOLLOW_WORKER_MODEL, VERIFIER_FOLLOW_MAIN, availableModelsInScope, buildModelPickerItems, currentModelRef, getConfigPath, initializeConfig, loadConfig, resolveRoleModel, resolveVerifierModel, strongestThinkingLevel, supportedThinkingLevels, updateConfig, type AgentName, type ConfigInitialization, type ModelPickerItem, type SubagentsConfig, type ThinkingLevel } from "../core/config.ts";
+import { BUILTIN_AGENT_NAMES, CURRENT_MAIN_MODEL, DEFAULT_AGENT_SETTINGS, DEFAULT_THINKING_LEVEL, FOLLOW_WORKER_MODEL, LEGACY_VERIFIER_FOLLOW_MAIN, availableModelsInScope, buildModelPickerItems, currentModelRef, getConfigPath, initializeConfig, loadConfig, resolveRoleModel, strongestThinkingLevel, supportedThinkingLevels, updateConfig, type AgentName, type ConfigInitialization, type ModelPickerItem, type SubagentsConfig, type ThinkingLevel } from "../core/config.ts";
 import { errorMessage } from "../storage/fs.ts";
 
-type SetupRole = AgentName | "verifier";
 const PAGE_SIZE = 10, PASTE_START = "\x1b[200~", PASTE_END = "\x1b[201~";
-const ROLE_TITLES: Record<SetupRole, string> = { researcher: "Researcher", worker: "Worker", verifier: "Verifier" };
+const ROLE_TITLES: Record<AgentName, string> = { researcher: "Researcher", worker: "Worker", verifier: "Verifier" };
+const ROLE_DEFAULTS: Record<AgentName, string> = { researcher: "Follow main · medium", worker: "Follow main · medium", verifier: "Follow worker · strongest" };
 const THINKING_HINTS: Record<ThinkingLevel, string> = { off: "no reasoning tokens", minimal: "minimal reasoning", low: "light reasoning", medium: "balanced reasoning", high: "deep reasoning", xhigh: "extra-deep reasoning", max: "strongest reasoning" };
 const INIT_ACTIONS: Record<ConfigInitialization, string> = {
 	reset: "replaced your older-format settings with defaults at ",
@@ -15,6 +15,7 @@ const INIT_ACTIONS: Record<ConfigInitialization, string> = {
 	repaired: "repaired invalid role settings at ", created: "initialized role settings at ",
 };
 
+/** Searchable single-choice list used for picking a role's model. */
 export function promptSelectOne(ctx: Pick<ExtensionCommandContext, "ui">, title: string, hint: string, items: ModelPickerItem[]): Promise<string | undefined> {
 	return ctx.ui.custom<string | undefined>((tui: TUI, theme: Theme, keys: KeybindingsManager, done): Component & Focusable => {
 		let focused = false, cursor = Math.max(0, items.findIndex((item) => item.saved)), inPaste = false, filtered = items;
@@ -60,42 +61,40 @@ export function promptSelectOne(ctx: Pick<ExtensionCommandContext, "ui">, title:
 	}, { blocked: { kind: "question", message: title } });
 }
 
-function describeRole(role: SetupRole, ctx: ExtensionContext, models: readonly Model<Api>[], config: SubagentsConfig) {
-	const mainRef = currentModelRef(ctx), followMain = "Follow main" + (mainRef ? ` (${mainRef})` : "");
-	const v = role === "verifier" ? resolveVerifierModel(config, ctx, models) : undefined, r = v ?? resolveRoleModel(config, role as AgentName, ctx, models);
-	const saved = v ? config.verifier?.thinking : config[role as AgentName].thinking;
-	const base = v ? (v.modelSource === "worker" ? "Follow worker" + (v.ref ? ` (${v.ref})` : "") : v.modelSource === "main" ? followMain : v.unavailableSelectedRef ?? v.ref ?? "Follow worker")
-		: config[role as AgentName].model ?? followMain;
-	const thinkingLabel = v?.thinkingSource === "strongest" ? "strongest" + (r.model ? ` (${r.thinkingLevel})` : "")
-		: r.thinkingLevel + (saved && r.thinkingLevel !== saved ? ` (${saved} saved)` : "");
-	return { modelLabel: base + (r.unavailableSelectedRef ? "  [unavailable]" : ""), thinkingLabel, unavailable: r.unavailableSelectedRef, model: r.model };
+/** One-line summary of a role's effective model and thinking, shared by the role menu and Alt+S. */
+function describeRole(role: AgentName, config: SubagentsConfig, ctx: Pick<ExtensionContext, "model" | "modelRegistry" | "scopedModels">, models: readonly Model<Api>[]) {
+	const r = resolveRoleModel(config, role, ctx, models);
+	const saved = config[role].thinking;
+	const followMain = "Follow main" + (currentModelRef(ctx) ? ` (${currentModelRef(ctx)})` : ""), pinned = config[role].model;
+	const follow = role === "verifier" && pinned === FOLLOW_WORKER_MODEL ? "Follow worker" + (r.ref ? ` (${r.ref})` : "") : pinned && !(role === "verifier" && pinned === LEGACY_VERIFIER_FOLLOW_MAIN) ? pinned : followMain;
+	const thinkingLabel = r.unavailableSelectedRef ? (saved ?? "") : role === "verifier" && !saved ? `strongest (${r.thinkingLevel})` : r.thinkingLevel + (saved && r.thinkingLevel !== saved ? ` (${saved} saved)` : "");
+	return { modelLabel: follow + (r.unavailableSelectedRef ? "  [unavailable]" : ""), thinkingLabel, unavailable: r.unavailableSelectedRef, model: r.model };
 }
 
-async function editRole(role: SetupRole, ctx: ExtensionContext, configPath: string): Promise<void> {
-	const title = ROLE_TITLES[role], isV = role === "verifier";
+async function editRole(role: AgentName, ctx: ExtensionContext, configPath: string): Promise<void> {
+	const title = ROLE_TITLES[role];
 	while (true) {
-		const config = await loadConfig(configPath), models = availableModelsInScope(ctx), info = describeRole(role, ctx, models, config);
+		const config = await loadConfig(configPath), models = availableModelsInScope(ctx), info = describeRole(role, config, ctx, models), isV = role === "verifier";
 		const entries = [
 			["model", "Model".padEnd(14) + info.modelLabel], ["thinking", "Thinking".padEnd(14) + info.thinkingLabel],
-			["reset", `Reset ${title} to default (${isV ? "Follow worker · strongest" : "Follow main · medium"})`], ["back", "Back"],
+			["reset", `Reset ${title} to default (${ROLE_DEFAULTS[role]})`], ["back", "Back"],
 		] as const;
-		const choice = await ctx.ui.select(`${title}${isV ? " (Swarm)" : ""} · model & thinking`, entries.map(([, l]) => l));
+		const choice = await ctx.ui.select(`${title} · model & thinking`, entries.map(([, l]) => l));
 		const action = entries.find(([, l]) => l === choice)?.[0];
 		if (!action || action === "back") return;
-		if (action === "reset") { await updateConfig(configPath, (n) => { if (isV) delete n.verifier; else n[role] = { ...DEFAULT_AGENT_SETTINGS }; }); continue; }
+		if (action === "reset") { await updateConfig(configPath, (n) => { n[role] = { ...(role === "verifier" ? { model: FOLLOW_WORKER_MODEL } : { ...DEFAULT_AGENT_SETTINGS }) }; }); continue; }
 		if (action === "model") {
-			const mainRef = currentModelRef(ctx), workerRef = isV ? resolveRoleModel(config, "worker", ctx, models).ref : undefined;
-			const configuredRef = isV ? (config.verifier?.model && config.verifier.model !== VERIFIER_FOLLOW_MAIN ? config.verifier.model : undefined) : config[role].model;
+			const mainRef = currentModelRef(ctx);
+			const configuredRef = isV ? (config.verifier.model !== FOLLOW_WORKER_MODEL ? config.verifier.model : undefined) : config[role].model;
 			const hint = !models.length
 				? `${info.unavailable ? `Saved model ${info.unavailable} is unavailable. ` : ""}No models are available in this session. Sign in with /login (or add an API key), or choose ${isV ? "Follow worker" : "Follow main"}.`
 				: info.unavailable ? `Saved model ${info.unavailable} is unavailable; choose another to resume ${title}.`
-					: isV ? "Follow worker uses Worker's model at its strongest thinking level (default)." : "Follow main uses whatever model the main window runs.";
+				: isV ? "Follow worker uses Worker's model at its strongest thinking level (default)." : "Follow main uses whatever model the main window runs.";
 			const picked = await promptSelectOne(ctx, `${title} model`, hint, buildModelPickerItems({
-				models, configuredRef, mainRef, ...(isV ? { includeFollowWorker: true, workerRef, followWorkerSelected: !config.verifier?.model, followMainSelected: config.verifier?.model === VERIFIER_FOLLOW_MAIN } : {}),
+				models, configuredRef, mainRef, ...(isV ? { followWorker: { workerRef: resolveRoleModel(config, "worker", ctx, models).ref, selected: config.verifier.model === FOLLOW_WORKER_MODEL } } : {}),
 			}));
 			if (picked !== undefined) await updateConfig(configPath, (n) => {
-				if (isV) { if (picked === FOLLOW_WORKER_MODEL) { if (n.verifier) delete n.verifier.model; } else (n.verifier ??= {}).model = picked === CURRENT_MAIN_MODEL ? VERIFIER_FOLLOW_MAIN : picked; }
-				else if (picked === CURRENT_MAIN_MODEL) delete n[role].model; else n[role].model = picked;
+				if (isV) n.verifier.model = picked === CURRENT_MAIN_MODEL ? LEGACY_VERIFIER_FOLLOW_MAIN : picked; else if (picked === CURRENT_MAIN_MODEL) delete n[role].model; else n[role].model = picked;
 			});
 			continue;
 		}
@@ -104,13 +103,13 @@ async function editRole(role: SetupRole, ctx: ExtensionContext, configPath: stri
 			ctx.ui.notify(info.unavailable ? `Saved ${title} model ${info.unavailable} is unavailable, so its thinking levels cannot be read. Pick an available model first.` : `No active model is selected for ${title} yet, so its thinking levels are unknown. Pick a model first (or select a main model).`, "info");
 			continue;
 		}
-		const saved = isV ? config.verifier?.thinking : config[role].thinking;
-		const strongest = isV ? `strongest — highest supported (${strongestThinkingLevel(info.model)}) (default)${!saved ? " ✓" : ""}` : undefined;
+		const saved = config[role].thinking;
 		const levelOpts = levels.map((l) => `${l} — ${THINKING_HINTS[l]}${!isV && l === DEFAULT_THINKING_LEVEL ? " (default)" : ""}${l === saved ? " ✓" : ""}`);
+		const strongest = isV ? `strongest — highest supported (${strongestThinkingLevel(info.model)}) (default)${!saved ? " ✓" : ""}` : undefined;
 		const picked = await ctx.ui.select(`${title} thinking`, strongest ? [strongest, ...levelOpts] : levelOpts);
 		if (picked === undefined) continue;
-		if (strongest && picked === strongest) await updateConfig(configPath, (n) => { if (n.verifier) delete n.verifier.thinking; });
-		else { const l = levels[levelOpts.indexOf(picked)]; if (l) await updateConfig(configPath, (n) => { if (isV) (n.verifier ??= {}).thinking = l; else n[role].thinking = l; }); }
+		if (strongest && picked === strongest) await updateConfig(configPath, (n) => { delete n.verifier.thinking; });
+		else { const l = levels[levelOpts.indexOf(picked)]; if (l) await updateConfig(configPath, (n) => { n[role].thinking = l; }); }
 	}
 }
 
@@ -121,15 +120,15 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 		if (init) ctx.ui.notify("pi-subagents: " + INIT_ACTIONS[init] + configPath + ".", "info");
 		while (true) {
 			const config = await loadConfig(configPath), models = availableModelsInScope(ctx);
-			const rows: Array<{ label: string; role?: SetupRole; reset?: true }> = [
-				...(["researcher", "worker", "verifier"] as const).map((role) => { const i = describeRole(role, ctx, models, config); return { label: (ROLE_TITLES[role] + (role === "verifier" ? " (Swarm)" : "")).padEnd(20) + i.modelLabel + " · " + i.thinkingLabel, role }; }),
+			const rows: Array<{ label: string; role?: AgentName; reset?: true }> = [
+				...BUILTIN_AGENT_NAMES.map((role) => { const i = describeRole(role, config, ctx, models); return { label: (ROLE_TITLES[role] + ":").padEnd(13) + i.modelLabel + " · " + i.thinkingLabel, role }; }),
 				{ label: "Reset all roles to defaults", reset: true }, { label: "Done" },
 			];
 			const choice = await ctx.ui.select("Subagents · roles, models & thinking", rows.map((r) => r.label)), hit = rows.find((r) => r.label === choice);
 			if (!hit || (!hit.role && !hit.reset)) return;
 			if (hit.reset) {
 				if (await ctx.ui.select("Reset Researcher, Worker (Follow main · medium), and Verifier (Follow worker · strongest) to defaults?", ["Reset all roles", "Cancel"]) === "Reset all roles")
-					await updateConfig(configPath, (n) => { for (const r of BUILTIN_AGENT_NAMES) n[r] = { ...DEFAULT_AGENT_SETTINGS }; delete n.verifier; });
+					await updateConfig(configPath, (n) => { for (const r of BUILTIN_AGENT_NAMES) n[r] = r === "verifier" ? { model: FOLLOW_WORKER_MODEL } : { ...DEFAULT_AGENT_SETTINGS }; });
 			} else await editRole(hit.role!, ctx, configPath);
 		}
 	} catch (error) { ctx.ui.notify("pi-subagents setup failed: " + errorMessage(error), "error"); }
@@ -138,6 +137,6 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 export async function ensureDefaultConfig(ctx: ExtensionContext, configPath: string = getConfigPath()): Promise<void> {
 	try {
 		const result = await initializeConfig(configPath);
-		if (result) ctx.ui.notify(`pi-subagents: ${INIT_ACTIONS[result]}${configPath}. Run /subagents-setup to configure Researcher, Worker, and Swarm Verifier. Researcher/Worker default to Follow main · medium; Verifier defaults to Follow worker · strongest.`, "info");
+		if (result) ctx.ui.notify(`pi-subagents: ${INIT_ACTIONS[result]}${configPath}. Run /subagents-setup to configure Researcher, Worker, and Verifier. Researcher/Worker default to Follow main · medium; Verifier defaults to Follow worker · strongest.`, "info");
 	} catch (error) { ctx.ui.notify(`pi-subagents could not initialize settings: ${errorMessage(error)}. Fix the config path and run /subagents-setup.`, "warning"); }
 }

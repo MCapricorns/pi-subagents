@@ -71,7 +71,7 @@ describe("retention preserves uncertain recovery references", () => {
 				try {
 					assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true, budgetBytes: 0 })).skipped, true, failure);
 					await assert.rejects(runStorageCleanup(configPath));
-					await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
+					await runStartupCleanup({ configPath, threads: new Map() });
 					assert.equal(await originalRead(path, "utf8"), bytes, "an unavailable manifest is never rewritten as empty");
 					assert.equal(existsSync(join(retained, "2026_retained.jsonl")), true);
 					assert.equal(await originalRead(join(group, "changes.patch"), "utf8"), "retained edits\n");
@@ -105,7 +105,7 @@ describe("retention preserves uncertain recovery references", () => {
 					assert.ok(error.message.includes(path), "names the manifest the user must repair");
 					return true;
 				});
-				await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
+				await runStartupCleanup({ configPath, threads: new Map() });
 				assert.equal(await readFile(path, "utf8"), bytes, "a corrupt record is never rewritten away");
 				assert.equal(existsSync(join(group, "changes.patch")), true, "the record's artifacts stay protected");
 			}
@@ -191,7 +191,7 @@ describe("retention and live ownership", () => {
 				durableId: "fixture-71", runId: 71, createdAt: Date.now() - RECOVERY_RECORD_MAX_AGE_MS - 60_000, integrated: false,
 				worktreePath: join(group, "worktree"), patchPath: join(group, "changes.patch"),
 			}]);
-			await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
+			await runStartupCleanup({ configPath, threads: new Map() });
 			assert.deepEqual(await readRecoveryRecords(configPath), []);
 			assert.equal(existsSync(group), false);
 		});
@@ -207,7 +207,7 @@ describe("retention and live ownership", () => {
 			const path = getRecoveryManifestPath(configPath);
 			await writeFile(path, JSON.stringify({ version: 1, records: [null] }), "utf8");
 			await assert.rejects(readRecoveryRecords(configPath), /record must be an object/u);
-			await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
+			await runStartupCleanup({ configPath, threads: new Map() });
 			assert.equal(existsSync(group), true, "protected worktree stays untouched");
 			assert.equal(existsSync(staleTmp), true, "startup cleanup aborts before deleting temp files when manifest is unreadable");
 		});

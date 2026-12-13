@@ -136,7 +136,7 @@ describe("recovery manifest path validation and retention", () => {
 			await writeFile(join(group, TEMP_OWNER_FILE_NAME), `${JSON.stringify({ pid: 2147483647, createdAt: 1 })}\n`, "utf8");
 			await persistRecoveryRecords(configPath, [record]);
 
-			await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
+			await runStartupCleanup({ configPath, threads: new Map() });
 			assert.equal(existsSync(group), true);
 			assert.equal(await readFile(join(group, "changes.patch"), "utf8"), "retained patch\n");
 		});

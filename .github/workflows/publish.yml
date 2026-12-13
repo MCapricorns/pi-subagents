@@ -49,6 +49,17 @@ jobs:
 
       - run: npm ci
 
+      - name: Extract this version's changelog entry
+        id: changelog
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          node scripts/release-notes.mjs "$version" > "$RUNNER_TEMP/release-notes.md"
+          test -s "$RUNNER_TEMP/release-notes.md" || { echo "CHANGELOG.md has no entry for $version"; exit 1; }
+          echo "--- Release notes for v$version ---"
+          cat "$RUNNER_TEMP/release-notes.md"
+
       - name: Publish unpublished version
         id: npm
         env:
@@ -59,8 +70,7 @@ jobs:
             unset NODE_AUTH_TOKEN
           fi
           name="$(node -p "require('./package.json').name")"
-          version="$(node -p "require('./package.json').version")"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          version="${{ steps.changelog.outputs.version }}"
           if npm view "$name@$version" version >/dev/null 2>&1; then
             echo "$name@$version is already on npm"
             echo "published=false" >> "$GITHUB_OUTPUT"
@@ -75,9 +85,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version="${{ steps.npm.outputs.version }}"
+          version="${{ steps.changelog.outputs.version }}"
           if gh release view "v$version" >/dev/null 2>&1; then
             echo "GitHub Release v$version already exists"
             exit 0
           fi
-          gh release create "v$version" --title "v$version" --generate-notes --target "$GITHUB_SHA"
+          gh release create "v$version" --title "v$version" --notes-file "$RUNNER_TEMP/release-notes.md" --target "$GITHUB_SHA"

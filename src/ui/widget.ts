@@ -1,30 +1,22 @@
-/** Active-runs widget, Swarm summary header, idle-Esc editor hook, and session-start announcements. */
+/** Active-runs widget, idle-Esc editor hook, and session-start announcements. */
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, type EditorComponent } from "@earendil-works/pi-tui";
-import { BUILTIN_AGENT_NAMES, VERIFIER_FOLLOW_MAIN, availableModelsInScope, findModelByRef, loadConfig, unavailableModelHint } from "../core/config.ts";
+import { FOLLOW_WORKER_MODEL, describeRoleModels, loadConfig } from "../core/config.ts";
 import { createTickTimer, formatElapsed, formatTaskSummary, isRunActiveStatus, monitor, retainedBadge, RUN_STATE_ORDER, runIconStatus, runLabel, runPriority, splitRow, statusIcon, statusLabel, type RunView } from "../core/monitor.ts";
 import { announceRecoveryRecords } from "../storage/cleanup.ts";
 import { ensureSafeSubagentsRoot, errorMessage } from "../storage/fs.ts";
-import { countSwarmMemberStates } from "../swarm/board.ts";
 import { ensureDefaultConfig } from "./setup.ts";
 
 const WIDGET_ID = "pi-subagents", SEP = " · ", PKG_URL = new URL("../../package.json", import.meta.url);
 export const MAX_VISIBLE_WIDGET_TASKS = 4;
-export interface SwarmWidgetSnapshot { active: boolean; title: string; done?: boolean; head: number; members: readonly { state: string }[] }
-export interface SwarmWidgetSource { getSnapshot(): SwarmWidgetSnapshot; subscribe(cb: () => void): () => void }
 export type IdleEscapeContext = Pick<ExtensionContext, "mode" | "isIdle"> & { ui: Pick<ExtensionContext["ui"], "setEditorComponent"> & Partial<Pick<ExtensionContext["ui"], "getEditorComponent">> };
 export type IdleEscapeHandler = (editor: EditorComponent) => boolean;
 type EscapableEditor = EditorComponent & { onEscape?: () => void; isShowingAutocomplete?: () => boolean };
 type ThemeColor = "error" | "warning" | "accent" | "success" | "dim";
-let swarmWidgetSource: SwarmWidgetSource | undefined;
-const swarmSourceListeners = new Set<() => void>(), installedEscapeUis = new WeakSet<object>();
-export function setSwarmWidgetSource(source: SwarmWidgetSource | undefined): void {
-	swarmWidgetSource = source;
-	for (const listener of [...swarmSourceListeners]) try { listener(); } catch { /* ignore */ }
-}
+const installedEscapeUis = new WeakSet<object>();
 /** Shared right-column telemetry formatter for widget rows and Alt+S panel run rows. */
 export function formatRightTelemetry({ model, thinking, state, elapsed }: { model?: string; thinking?: string; state: string; elapsed: string }, { width, minWideWidth = 60, maxRight = width - Math.min(28, Math.ceil(width / 2)) - 2, narrowFallback, theme, stateColor = "dim" }: { width: number; minWideWidth?: number; maxRight?: number; narrowFallback?: "elapsed" | "tail"; theme?: Theme; stateColor?: ThemeColor }): string {
 	const fg = (c: ThemeColor, s: string) => (theme && s ? theme.fg(c, s) : s), sep = fg("dim", SEP);
@@ -36,17 +28,6 @@ export function formatRightTelemetry({ model, thinking, state, elapsed }: { mode
 	}
 	return tail;
 }
-
-/** One-line Swarm header rendered above the subagents widget. */
-export function formatSwarmWidgetSummary(s: SwarmWidgetSnapshot, theme: Theme, width: number): string {
-	if (width <= 0) return "";
-	const { working, waiting, failed } = countSwarmMemberStates(s.members);
-	const counts = `${working} working · ${waiting} waiting${failed > 0 ? ` · ${failed} failed` : ""}`, raw = s.title.trim(), posts = `#${s.head} post${s.head === 1 ? "" : "s"}`;
-	const lead = `${raw && raw.toLowerCase() !== "swarm" ? ` · ${formatTaskSummary(raw, 28, false)}` : ""}${s.done ? " [done]" : ""} · ${counts}`, prefix = theme.fg("accent", theme.bold("Swarm"));
-	const tails = [`${lead} · ${posts} · Alt+S board`, `${lead} · ${posts}`, ` · ${counts} · #${s.head}`];
-	return tails.map((t) => prefix + theme.fg("dim", t)).find((c) => visibleWidth(c) <= width) ?? truncateToWidth(prefix + theme.fg("dim", tails[2]!), width, "…");
-}
-
 function detailLine(run: RunView, theme: Theme, width: number): string | undefined {
 	const badge = retainedBadge(run);
 	if (!run.activity) return badge && visibleWidth(badge) <= width - 4 ? theme.fg("dim", "    " + badge) : undefined;
@@ -57,22 +38,21 @@ function detailLine(run: RunView, theme: Theme, width: number): string | undefin
 	return theme.fg("dim", "    " + line);
 }
 
-export function formatSubagentWidgetLines(runs: readonly RunView[], theme: Theme, width: number, now = Date.now(), swarmSnapshot?: SwarmWidgetSnapshot): string[] {
+export function formatSubagentWidgetLines(runs: readonly RunView[], theme: Theme, width: number, now = Date.now()): string[] {
 	if (width <= 0) return [];
 	const visible = runs.filter((r) => isRunActiveStatus(r.status) || r.status === "failed");
-	const swarmHeader = swarmSnapshot?.active ? formatSwarmWidgetSummary(swarmSnapshot, theme, width) : undefined;
-	if (!visible.length) return swarmHeader ? [swarmHeader] : [];
+	if (!visible.length) return [];
 	const rows = visible.map((run) => {
 		const state = statusLabel(run), narrowState = width < 60 && state !== "running" ? SEP + state : "";
 		const label = run.label ?? runLabel(run.task, { maxWidth: Math.max(1, width - 18), cwd: run.cwd });
-		const left = `${statusIcon(runIconStatus(run), theme)} ${theme.fg("dim", "#" + run.id)} ${run.explicitLabel ? "swarm" : run.agent}${narrowState}${SEP}${label}`;
+		const left = `${statusIcon(runIconStatus(run), theme)} ${theme.fg("dim", "#" + run.id)} ${run.agent}${narrowState}${SEP}${label}`;
 		const right = formatRightTelemetry({ model: run.model, thinking: run.thinking, state, elapsed: formatElapsed(run, now) }, { width });
 		return { primary: splitRow(left, right && theme.fg("dim", right), width, Math.min(28, Math.ceil(width / 2))), detail: detailLine(run, theme, width), state, priority: runPriority(run.status) };
 	});
 	const counts = RUN_STATE_ORDER.map((s) => [s, rows.filter((r) => r.state === s).length] as const).filter(([, n]) => n > 0).map(([s, n]) => `${n} ${s}`).join(SEP);
 	const base = theme.bold("Subagents") + theme.fg("dim", "  " + counts), hinted = base + theme.fg("dim", SEP + "Alt+S");
 	const ordered = [...rows].sort((a, b) => a.priority - b.priority).slice(0, MAX_VISIBLE_WIDGET_TASKS);
-	const lines = [swarmHeader ?? (visibleWidth(hinted) <= width ? hinted : base), ...ordered.flatMap((r) => (r.detail ? [r.primary, r.detail] : [r.primary]))];
+	const lines = [visibleWidth(hinted) <= width ? hinted : base, ...ordered.flatMap((r) => (r.detail ? [r.primary, r.detail] : [r.primary]))];
 	if (rows.length > ordered.length) lines.push(theme.fg("dim", `… +${rows.length - ordered.length} task${rows.length - ordered.length === 1 ? "" : "s"}`));
 	return lines.slice(0, 10).map((line) => truncateToWidth(line, width, "…"));
 }
@@ -80,20 +60,18 @@ export function formatSubagentWidgetLines(runs: readonly RunView[], theme: Theme
 export function installActiveRunsWidget(ctx: Pick<ExtensionContext, "mode" | "ui">): void {
 	if (ctx.mode !== "tui") return;
 	ctx.ui.setWidget(WIDGET_ID, (tui, theme) => {
-		let disposed = false, cache: { width: number; lines: readonly string[] } | undefined, unsubSwarm: (() => void) | undefined;
+		let disposed = false, cache: { width: number; lines: readonly string[] } | undefined;
 		const invalidate = () => { cache = undefined; }, ticker = createTickTimer(monitor, () => { invalidate(); tui.requestRender(); });
 		const onUpdate = () => { if (!disposed) { invalidate(); ticker.sync(); tui.requestRender(); } };
-		const unsubMonitor = monitor.subscribe(onUpdate), bindSwarm = () => { unsubSwarm?.(); unsubSwarm = swarmWidgetSource?.subscribe(onUpdate); onUpdate(); };
-		unsubSwarm = swarmWidgetSource?.subscribe(onUpdate); swarmSourceListeners.add(bindSwarm); ticker.sync();
+		const unsubMonitor = monitor.subscribe(onUpdate); ticker.sync();
 		return {
-			render: (w: number) => cache?.width === w ? cache.lines : (cache = { width: w, lines: formatSubagentWidgetLines(monitor.getRuns(), theme, w, Date.now(), swarmWidgetSource?.getSnapshot()) }).lines,
-			invalidate, dispose() { disposed = true; invalidate(); unsubMonitor(); unsubSwarm?.(); ticker.stop(); swarmSourceListeners.delete(bindSwarm); unsubSwarm = undefined; },
+			render: (w: number) => cache?.width === w ? cache.lines : (cache = { width: w, lines: formatSubagentWidgetLines(monitor.getRuns(), theme, w) }).lines,
+			invalidate, dispose() { disposed = true; invalidate(); unsubMonitor(); ticker.stop(); },
 		};
 	}, { placement: "aboveEditor" });
 }
 export const clearActiveRunsWidget = (ctx: Pick<ExtensionContext, "mode" | "ui">): void => { if (ctx.mode === "tui") ctx.ui.setWidget(WIDGET_ID, undefined); };
-
-/** Chain the TUI editor so Escape interrupts active Swarm/subagent runs when the parent turn is idle. */
+/** Chain the TUI editor so Escape interrupts active subagent runs when the parent turn is idle. */
 export function installIdleEscapeHook(ctx: IdleEscapeContext, onIdleInterrupt: IdleEscapeHandler): void {
 	if (ctx.mode !== "tui" || typeof ctx.ui.setEditorComponent !== "function" || installedEscapeUis.has(ctx.ui)) return;
 	installedEscapeUis.add(ctx.ui);
@@ -125,7 +103,7 @@ export async function announceVersionOnce(ctx: Pick<ExtensionContext, "ui">, con
 		if ((await readFile(file, "utf8").catch(() => "")).trim() === version) return;
 		await writeFile(file, version, "utf8");
 	} catch { return; }
-	ctx.ui.notify(`pi-subagents ${version} is new here. Try Swarm mode for big jobs: /swarm <goal> — named workers plus a nitpicking verifier that reviews their work.`, "info");
+	ctx.ui.notify(`pi-subagents ${version} is new here. Press Alt+S to pick a model for a run, steer it, or start a new one.`, "info");
 }
 
 export function registerAnnouncements(pi: ExtensionAPI, runtime: { configPath: string }, options: { waitForStartup?: () => Promise<void>; onIdleInterrupt?: (ctx: ExtensionContext, editor: EditorComponent) => boolean } = {}): void {
@@ -137,9 +115,14 @@ export function registerAnnouncements(pi: ExtensionAPI, runtime: { configPath: s
 			let config;
 			try { config = await loadConfig(runtime.configPath); } catch (e) { ctx.ui.notify(`pi-subagents: ${errorMessage(e)} Dispatch is paused until fixed.`, "warning"); return; }
 			try {
-				const modelCtx = { model: ctx.model, modelRegistry: ctx.modelRegistry, scopedModels: ctx.scopedModels ?? [] }, models = availableModelsInScope(modelCtx), v = config.verifier?.model;
-				for (const [role, ref, scope] of [...BUILTIN_AGENT_NAMES.map((r) => [r, config[r].model, "this role"] as const), ["verifier", v === VERIFIER_FOLLOW_MAIN ? undefined : v, "Swarm verifier"] as const])
-					if (ref && !findModelByRef(models, ref)) ctx.ui.notify(`pi-subagents: ${role} model ${ref} is unavailable. Its setting is preserved and dispatch is paused for ${scope} — ${unavailableModelHint(ref, modelCtx)}`, "warning");
+				const modelCtx = { model: ctx.model, modelRegistry: ctx.modelRegistry, scopedModels: ctx.scopedModels ?? [] }, entries = describeRoleModels(config, modelCtx);
+				// The verifier inherits Worker's model by default, so Worker's outage pauses both: say so once instead of twice.
+				const workerDown = config.verifier.model === FOLLOW_WORKER_MODEL && entries.find((e) => e.role === "worker")?.unavailable;
+				for (const entry of entries) {
+					if (!entry.unavailable || entry.inherited) continue;
+					const inherits = entry.role === "worker" && workerDown ? " Verifier follows worker, so its dispatch is paused too." : "";
+					ctx.ui.notify(`pi-subagents: ${entry.role} model ${entry.unavailableRef} is unavailable. Its setting is preserved and dispatch is paused for this role.${inherits} — ${entry.text.split(" — ").at(-1)}`, "warning");
+				}
 			} catch { /* non-fatal */ }
 		});
 		await Promise.all([checkModels, announceVersionOnce(ctx, runtime.configPath), (options.waitForStartup?.() ?? Promise.resolve()).then(() => announceRecoveryRecords(runtime.configPath, ctx).catch((e) => ctx.ui.notify(`pi-subagents: recovery inspection failed; continuing startup: ${errorMessage(e)}`, "warning")))]);

@@ -11,7 +11,6 @@ import type { ThreadState } from "../src/agents/roles.ts";
 import { RunControl } from "../src/agents/runner.ts";
 import {
 	clearThreadLease,
-	detectCodemodeState,
 	evaluateMainToolCall,
 	extractBriefTargets,
 	findBatchWriteOverlaps,
@@ -434,40 +433,6 @@ describe("runtime lease guard", () => {
 			await h.emit("tool_execution_end", { type: "tool_execution_end", toolCallId: "msg-1", toolName: "subagent_message", isError: true });
 			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "msg-3", toolName: "subagent_message", input: { id: 9, message: "Focus on tests" } }), undefined);
 
-			// Real calls to model-only tools via tools.* inside codemode are blocked with direct-call guidance.
-			for (const [id, code, expected] of [
-				["cm-1", 'await tools.subagent({ agent: "researcher", task: "Inspect" })', /subagent is a direct model-only tool.*Call subagent directly/u],
-				["cm-2", 'await tools["subagent_status"]({})', /subagent_status is a direct model-only tool/u],
-				["cm-2b", "await tools?.subagent_message({ id: 1, message: 'Continue' })", /subagent_message is a direct model-only tool/u],
-				["cm-2c", "await tools?.['subagent']({ agent: 'worker', task: 'x' })", /subagent is a direct model-only tool/u],
-				["cm-sw1", 'await tools.swarm({ action: "status" })', /swarm is a direct model-only tool.*Call swarm directly/u],
-				["cm-sw2", 'await tools["swarm_post"]({ text: "hi" })', /swarm_post is a direct model-only tool/u],
-				["cm-sw3", "await tools?.swarm_board({})", /swarm_board is a direct model-only tool/u],
-				["cm-sw4", "await tools[`swarm_spawn`]({})", /swarm_spawn is a direct model-only tool/u],
-				["cm-tpl", "await tools.read({ path: `${await tools.subagent({})}` })", /subagent is a direct model-only tool/u],
-				["cm-re-quote", 'const re = /"foo/; await tools.subagent({ agent: "worker", task: "x" })', /subagent is a direct model-only tool/u],
-				["cm-re-slash", 'const re = /https?:\\/\\//; await tools.subagent({ agent: "worker", task: "x" })', /subagent is a direct model-only tool/u],
-				["cm-re-class", 'const re = /[/"\']/g; await tools.swarm({ action: "status" })', /swarm is a direct model-only tool/u],
-				["cm-div-then-call", 'const ratio = a / b; await tools.subagent({ agent: "worker", task: "x" })', /subagent is a direct model-only tool/u],
-			] as const) {
-				const res = await h.emit("tool_call", { type: "tool_call", toolCallId: id, toolName: "codemode", input: { code } });
-				assert.equal(res?.block, true, `expected ${id} to block`);
-				assert.match(res?.reason ?? "", expected);
-			}
-
-			// CM-4: Comments, string literals, template text, and array literals mentioning tools.subagent* are NEVER blocked.
-			for (const [id, code] of [
-				["cm-ok-1", 'await tools.read({ path: "src/ok.ts" })'],
-				["cm-ok-2", 'await tools.edit({ path: "test/lease-guard.test.ts", oldText: "a", newText: \'await tools.subagent({ agent: "worker" })\' })'],
-				["cm-ok-3", 'await tools.write({ path: "a.ts", content: "await tools[\\"swarm_post\\"]({})" })'],
-				["cm-ok-4", "await tools.grep({ pattern: `tools.subagent_status` })"],
-				["cm-ok-5", '// await tools.subagent({})\n/* tools.swarm({ action: "end" }) */\nawait tools.read({ path: "a.ts" })'],
-				["cm-ok-6", 'const samples = ["tools.subagent", "tools.swarm_post"]; await tools.read({ path: "a.ts" })'],
-				["cm-ok-7", "const s = `prefix ${(() => ({ ok: 1 }))()} tools.subagent({})`; await tools.read({ path: 'a.ts' })"],
-				["cm-ok-8", 'const re = /tools\\.subagent\\(/iu; await tools.read({ path: "a.ts" })'],
-			] as const) {
-				assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: id, toolName: "codemode", input: { code } }), undefined, `${id} must not false-positive`);
-			}
 		} finally { await h.cleanup(); }
 	});
 
@@ -660,12 +625,12 @@ describe("runtime lease guard", () => {
 		} finally { await h.cleanup(); }
 	});
 
-	it("keeps all tools usable in Swarm and Normal modes, guarding only worker write leases and real script tools", async () => {
+	it("keeps all tools usable while a worker is live, guarding only worker write leases", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-lease-swarm-guard-"));
 		const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
 		const pi = {
 			on: (event: string, cb: (event: any, ctx: any) => any) => { handlers.set(event, [...(handlers.get(event) ?? []), cb]); },
-			getActiveTools: () => ["read", "edit", "write", "bash", "powershell", "my_custom_shell", "codemode", "custom_script", "tool_search", "swarm", "swarm_post", "swarm_board"],
+			getActiveTools: () => ["read", "edit", "write", "bash", "powershell", "my_custom_shell", "codemode", "custom_script", "tool_search", "subagent_status", "subagent_message"],
 			getAllTools: () => [
 				{ name: "tool_search", reachesTools: () => "all" },
 				{ name: "custom_script", reachesTools: true },
@@ -684,15 +649,12 @@ describe("runtime lease guard", () => {
 			return undefined;
 		};
 		try {
-			// Active Swarm with a live worker owning src/owned.ts.
-			runtime.swarmProjects.add(root);
+			// A live worker owning src/owned.ts.
 			runtime.threads.set(1, makeThread(1, "worker", "Owned paths: src/owned.ts", root, "running"));
 
-			// Every non-colliding tool stays 100% usable during active Swarm.
+			// Every non-colliding tool stays 100% usable while the worker runs.
 			for (const [toolName, input] of [
-				["swarm", { action: "status" }],
-				["swarm_post", { text: "@verifier check" }],
-				["swarm_board", {}],
+				["subagent_status", {}],
 				["read", { path: "src/owned.ts" }],
 				["grep", { path: "src", pattern: "owned" }],
 				["find", { path: "src", pattern: "*.ts" }],
@@ -715,13 +677,8 @@ describe("runtime lease guard", () => {
 			for (const parentId of [undefined, "codemode-call-1"]) {
 				const blocked = await emitTool("edit", { path: "src/owned.ts", oldText: "a", newText: "b" }, parentId);
 				assert.equal(blocked?.block, true);
-				assert.match(blocked?.reason ?? "", /already owns edits to src\/owned\.ts.*steer it with swarm_post/u);
+				assert.match(blocked?.reason ?? "", /already owns edits to src\/owned\.ts.*steer it with subagent_message/u);
 			}
-
-			// Custom script tools with reachesTools still block direct model-only tool calls.
-			const badCustomScript = await emitTool("custom_script", { code: 'await tools.subagent({ agent: "worker", task: "x" })' });
-			assert.equal(badCustomScript?.block, true);
-			assert.match(badCustomScript?.reason ?? "", /direct model-only tool/u);
 		} finally {
 			runtime.threads.clear();
 			await runtime.shutdown();
@@ -731,44 +688,4 @@ describe("runtime lease guard", () => {
 		}
 	});
 
-	it("detects codemode off, on, only, and live toggles without misclassifying tool_search", () => {
-		let active = ["read", "edit", "tool_search"];
-		let codemodeSetting: string | undefined;
-		const allTools = [
-			{ name: "tool_search", reachesTools: () => "all" },
-			{ name: "codemode", reachesTools: () => "all" },
-			{ name: "custom_script", reachesTools: true },
-		];
-		const pi = {
-			getActiveTools: () => active,
-			getAllTools: () => allTools,
-			getSettings: () => (codemodeSetting ? { codemode: { mode: codemodeSetting } } : {}),
-		};
-
-		// tool_search active without codemode -> off (CM-1).
-		assert.deepEqual(detectCodemodeState(pi), { mode: "off" });
-
-		// codemode active without only setting or hiddenTools -> on.
-		active = ["read", "codemode", "tool_search"];
-		assert.deepEqual(detectCodemodeState(pi), { mode: "on", scriptToolName: "codemode" });
-
-		// codemode.mode === "only" -> only.
-		codemodeSetting = "only";
-		assert.deepEqual(detectCodemodeState(pi), { mode: "only", scriptToolName: "codemode" });
-
-		// hiddenTools fallback also detects only even if getSettings is absent/default.
-		codemodeSetting = "on";
-		assert.deepEqual(detectCodemodeState(pi, ["read", "edit", "write"]), { mode: "only", scriptToolName: "codemode" });
-		assert.deepEqual(detectCodemodeState(pi, []), { mode: "on", scriptToolName: "codemode" });
-
-		// Custom script tool detected when codemode is inactive; codemode wins when both are active.
-		active = ["read", "custom_script", "tool_search"];
-		assert.deepEqual(detectCodemodeState(pi), { mode: "on", scriptToolName: "custom_script" });
-		active = ["read", "custom_script", "codemode"];
-		assert.deepEqual(detectCodemodeState(pi), { mode: "on", scriptToolName: "codemode" });
-
-		// Live toggle back to off adapts immediately.
-		active = ["read", "edit", "write"];
-		assert.deepEqual(detectCodemodeState(pi), { mode: "off" });
-	});
 });

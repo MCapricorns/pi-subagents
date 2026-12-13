@@ -703,7 +703,7 @@ describe("automatic cleanup", () => {
 	it("runStartupCleanup fails closed on corrupt manifests and protects overlapping recovery/active paths", async () => {
 		await fixture(async (configPath, cwd) => {
 			// Missing storage root exits cleanly without throwing.
-			await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
+			await runStartupCleanup({ configPath, threads: new Map() });
 
 			const projectRoot = getProjectRoot(configPath, cwd);
 			const deadSession = join(projectRoot, "sessions", "pi-subagent-session-dead-startup");
@@ -719,7 +719,7 @@ describe("automatic cleanup", () => {
 
 			// Corrupt recovery manifest must abort all deletions.
 			await writeFile(getRecoveryManifestPath(configPath), "{corrupt");
-			await runStartupCleanup({ configPath, threads: new Map(), swarmProjects: new Set() });
+			await runStartupCleanup({ configPath, threads: new Map() });
 			assert.equal(existsSync(deadSession), true, "dead session untouched when recovery manifest is corrupt");
 
 			// Valid recovery record + active thread protect overlapping paths while reclaiming unclaimed dead dirs.
@@ -738,7 +738,6 @@ describe("automatic cleanup", () => {
 			await runStartupCleanup({
 				configPath,
 				threads: new Map([[1, active]]),
-				swarmProjects: new Set(),
 			});
 			assert.equal(existsSync(deadSession), false, "unclaimed dead session is swept on startup");
 			assert.equal(existsSync(activeSession), true, "active thread session is protected via overlapsAnyPath");

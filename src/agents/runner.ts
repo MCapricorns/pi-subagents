@@ -11,17 +11,15 @@ import type { JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { acquireDirectoryOccupancyLock, errorMessage, findSessionFile, removeSessionArtifact, sessionExists, writeFileAtomically, type DirectoryOccupancyLock } from "../storage/fs.ts";
 import { terminateProcessTree } from "../storage/git.ts";
 import { DEFAULT_THINKING_LEVEL, type ThinkingLevel } from "../core/config.ts";
-import { RESEARCHER_GIT_TOOL_NAME } from "../core/git-read.ts";
 import { emptyUsage, isFailedResult, type RunResult, type SingleResult, type UsageStats } from "../core/monitor.ts";
 import { CHILD_BRIDGE_PREFIX } from "./child-messaging.ts";
-import { BUILTIN_READ_ONLY_TOOL_NAMES, MAX_CONCURRENT_SUBAGENTS, SUBAGENT_TOOL_NAMES, type AgentConfig, type ToolMetadata } from "./roles.ts";
+import { BUILTIN_READ_ONLY_TOOL_NAMES, isReadOnlyRole, MAX_CONCURRENT_SUBAGENTS, SUBAGENT_TOOL_NAMES, type AgentConfig, type ToolMetadata } from "./roles.ts";
 
 const DEPTH_ENV_VAR = "PI_SUBAGENT_DEPTH", PROGRAM_RESUME_TOKEN_ENV = "OSC7577_TOKEN", MCP_TOOL_PREFIX = "mcp__";
 const SUBAGENT_KILL_GRACE_MS = 5_000, EXIT_CLOSE_GRACE_MS = 500, CLI_STARTUP_TIMEOUT_MS = 60_000;
 const MAX_REFERENCED_FILES = 20, MAX_FAILED_TOOLS = 50, MAX_STDOUT_LINE_CHARS = 16 * 1024 * 1024;
 export const CHILD_STDERR_MAX_CHARS = 32_000;
 const HIDDEN_CONSOLE_PATH = fileURLToPath(new URL("../core/hidden-console.cjs", import.meta.url));
-const RESEARCHER_GIT_EXTENSION_PATH = fileURLToPath(new URL("../core/git-read.ts", import.meta.url));
 const INTERACTIVE_UI_METHODS = new Set(["select", "confirm", "input", "editor"]);
 const RESUME_CONTINUATION_RULES =
 	"Use the earlier session history as evidence. The current objective below takes precedence over earlier task requests; preserve earlier constraints unless it changes them. Reuse relevant completed work and checks, and re-run relevant checks after any new edits. The workspace may have changed while this thread was inactive: before editing a file, re-read it unless you read it during this continuation. The current cwd is authoritative; do not reuse paths to an earlier temporary worktree. Finish with the result-only handoff your role requires.";
@@ -38,7 +36,7 @@ export interface AttemptControl { stop(reason?: string): Promise<void>; steer?(m
 export interface ChildBridgeRequest { to: string; message?: string }
 export interface ChildBridgeReply { ok: boolean; text: string; details?: Record<string, unknown> }
 
-/** Background task scheduler: up to `concurrency` slotted tasks (default MAX_CONCURRENT_SUBAGENTS) run concurrently; unslotted tasks (Swarm members) start at once and never hold a slot. */
+/** Background task scheduler: up to `concurrency` tasks (default MAX_CONCURRENT_SUBAGENTS) run concurrently; the rest queue for a free slot. */
 interface PendingTask { task: (signal: AbortSignal, releaseSlot: () => void) => Promise<void>; controller: AbortController; complete: () => void; onError?: (error: unknown) => void | Promise<void> }
 export class BackgroundTaskQueue {
 	private readonly concurrency: number;
@@ -56,7 +54,7 @@ export class BackgroundTaskQueue {
 	get activeCount(): number { return this.executing.size; }
 	get pendingCount(): number { return this.pending.length + this.waiting.size; }
 	waitForIdle(): Promise<void> { return this.owned.size === 0 ? Promise.resolve() : new Promise<void>((r) => this.idleWaiters.add(r)); }
-	enqueue(task: PendingTask["task"], onError?: PendingTask["onError"], options?: { waitBeforeSlot?: (signal: AbortSignal) => Promise<void>; onSlotWait?: (activeCount: number) => void; unslotted?: boolean }): AbortController {
+	enqueue(task: PendingTask["task"], onError?: PendingTask["onError"], options?: { waitBeforeSlot?: (signal: AbortSignal) => Promise<void>; onSlotWait?: (activeCount: number) => void }): AbortController {
 		const controller = new AbortController();
 		if (this.stopped) { controller.abort(); this.completions.set(controller, Promise.resolve()); return controller; }
 		let complete!: () => void;
@@ -64,7 +62,6 @@ export class BackgroundTaskQueue {
 		this.owned.add(controller);
 		const entry: PendingTask = { task, controller, complete, onError };
 		const enqueuePending = () => {
-			if (options?.unslotted) return void this.launch(entry, false);
 			this.pending.push(entry); this.drain(); if (this.pending.includes(entry)) options?.onSlotWait?.(this.executing.size);
 		};
 		if (!options?.waitBeforeSlot) { enqueuePending(); return controller; }
@@ -196,13 +193,19 @@ function recordReferencedFiles(files: Set<string>, value: unknown, depth = 0): v
 		if (files.size >= MAX_REFERENCED_FILES) return;
 	}
 }
-const buildResearcherActivationScript = (launchTools: readonly string[] | undefined, extraToolNames: readonly string[]): string => [
+/** Child-side extension that keeps a read-only role to its approved read-only tools, including the ones Pi only exposes through codemode/deferred. */
+const buildReadOnlyActivationScript = (launchTools: readonly string[] | undefined, extraToolNames: readonly string[]): string => [
 	"export default function (pi) {",
 	` const approved = new Set(${JSON.stringify(launchTools)}), builtins = new Set(${JSON.stringify(BUILTIN_READ_ONLY_TOOL_NAMES)}), trusted = new Set(${JSON.stringify(extraToolNames)});`,
 	" const activate = () => { const active = new Set(pi.getActiveTools()), reg = new Map(pi.getAllTools().map(t => [t.name, t])), next = []; for (const n of approved) { const t = reg.get(n); if (!t || t.reachesTools || t.annotations?.destructiveHint) continue; if (trusted.has(n)) { next.push(n); continue; } const ro = t.annotations?.readOnlyHint ?? (builtins.has(n) && t.sourceInfo?.source === 'builtin'); if (ro && (active.has(n) || t.exposure === 'codemode' || t.exposure === 'deferred')) next.push(n); } if (next.length !== active.size || next.some(n => !active.has(n))) pi.setActiveTools(next); return [...approved].every(n => !n.startsWith('mcp__') || reg.has(n)); };",
 	" pi.on('before_agent_start', async () => { for (const end = Date.now() + 10_000; !activate() && Date.now() < end; ) await new Promise(r => setTimeout(r, 25)); });",
 	" pi.on('turn_end', () => { activate(); });\n}\n",
 ].join("\n");
+/**
+ * Child-side extension for write-capable roles: Pi treats tools whose exposure is `codemode`/`deferred` as script-only, but a
+ * worker that inherits a script tool would otherwise see them as top-level active tools and fail to call them through the script.
+ * This drops them from the active set so they are reachable only the way Pi intends. Not prompt adaptation: runtime correctness.
+ */
 const buildWorkerIndirectHygieneScript = (): string => [
 	"export default function (pi) {",
 	" let ran = false;",
@@ -243,21 +246,22 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 	const addScratch = (name: string, content: string): string => { const p = join(options.scratchRoot, name); scratchFiles.push(p); setupTasks.push(mkdir(dirname(p), { recursive: true, mode: 0o700 }).then(() => writeFile(p, content, "utf8"))); return p; };
 	try {
 		if (signal?.aborted || control?.isStopRequested()) return abortedResult();
-		const extraToolNames = options.extraToolNames ? [...new Set(options.extraToolNames)] : [], activateResearcher = agent.name === "researcher" && !!agent.tools?.length;
-		const launchTools = agent.tools ? [...new Set([...agent.tools, ...(activateResearcher ? [RESEARCHER_GIT_TOOL_NAME] : []), ...extraToolNames])] : undefined;
+		const extraToolNames = options.extraToolNames ? [...new Set(options.extraToolNames)] : [], activateReadOnly = isReadOnlyRole(agent.name) && !!agent.tools?.length;
+		const launchTools = agent.tools ? [...new Set([...agent.tools, ...extraToolNames])] : undefined;
 		const toolInfoByName = options.toolInfos?.length ? new Map(options.toolInfos.map((t) => [t.name, t])) : undefined;
-		const sanitizeWorkerIndirect = !activateResearcher && Boolean(launchTools?.some((t) => (toolInfoByName ? Boolean(toolInfoByName.get(t)?.reachesTools) : (t === "codemode" || t === "tool_search"))));
+		const sanitizeWorkerIndirect = !activateReadOnly && Boolean(launchTools?.some((t) => (toolInfoByName ? Boolean(toolInfoByName.get(t)?.reachesTools) : (t === "codemode" || t === "tool_search"))));
 		let promptPath: string | undefined, toolActivationPath: string | undefined;
-		if (agent.systemPrompt.trim() || activateResearcher || sanitizeWorkerIndirect) {
+		if (agent.systemPrompt.trim() || activateReadOnly || sanitizeWorkerIndirect) {
 			scratchLock = acquireDirectoryOccupancyLock(options.scratchRoot, `.active-${process.pid}-attempt-${attemptToken}.lock`);
-			if (agent.systemPrompt.trim() || activateResearcher) promptPath = addScratch(`prompt-${process.pid}-${attemptToken}-${agent.name.replace(/[^\w.-]+/g, "_")}.md`, agent.systemPrompt);
+			if (agent.systemPrompt.trim()) promptPath = addScratch(`prompt-${process.pid}-${attemptToken}-${agent.name.replace(/[^\w.-]+/g, "_")}.md`, agent.systemPrompt);
 		}
-		if (activateResearcher) toolActivationPath = addScratch(`activate-${process.pid}-${attemptToken}.mjs`, buildResearcherActivationScript(launchTools, extraToolNames));
+		// Read-only roles re-filter their tools inside the child: the brief may be steered into asking for a shell, and this is the last line of defence.
+		if (activateReadOnly) toolActivationPath = addScratch(`activate-${process.pid}-${attemptToken}.mjs`, buildReadOnlyActivationScript(launchTools, extraToolNames));
 		else if (sanitizeWorkerIndirect) toolActivationPath = addScratch(`activate-${process.pid}-${attemptToken}.mjs`, buildWorkerIndirectHygieneScript());
 		const [executionCwd] = await Promise.all([realpath(options.cwd ?? options.defaultCwd), ...setupTasks]);
 		const sessionFile = options.sessionDir && options.sessionId ? findSessionFile(options.sessionDir, options.sessionId) : undefined;
 		if (sessionFile) await prepareSessionCwd(sessionFile, options.sessionId!, executionCwd);
-		const exts = [...(activateResearcher ? [RESEARCHER_GIT_EXTENSION_PATH] : []), ...(options.extraExtensions ?? [])];
+		const exts = [...(options.extraExtensions ?? [])];
 		const args = buildChildLaunchArgs({
 			agent: launchTools ? { ...agent, tools: launchTools } : agent, thinkingLevel: options.thinkingLevel, sessionDir: options.sessionDir, sessionId: options.sessionId,
 			resumeExistingSession: sessionFile !== undefined, ...(exts.length ? { extraExtensions: exts } : {}), ...(extraToolNames.length ? { extraToolNames } : {}), promptPath, toolActivationPath,

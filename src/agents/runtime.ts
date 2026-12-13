@@ -25,8 +25,6 @@ export interface SubagentThread {
 	control: RunControl; lastSteering?: SteeringReceipt & { message: string }; queueController?: AbortController;
 	generationCompletion: Promise<void>; lifecycleVersion: number; lifecycleOperation?: ThreadLifecycleOperation;
 	sessionId?: string; sessionDir?: string; elapsedMs: number; lastResult?: SingleResult; retired?: boolean; waitingFor?: string; messagingEnabled?: boolean;
-	/** Swarm member runs bypass the plain-run dispatch slots: they start at once and do not count toward free slots. */
-	unslotted?: boolean;
 	finalizeIsolation: (result?: SingleResult) => Promise<WorktreeFinalization | undefined>;
 }
 export interface SubagentRuntime {
@@ -42,14 +40,12 @@ export interface SubagentRuntime {
 	completionBatcher: CompletionBatcher<CompletionMessageItem>; settledRuns: Map<number, SingleResult>;
 	settledListeners: Map<number, Set<(result: SingleResult) => void>>; anySettledListeners: Set<(runId: number | undefined) => void>;
 	registerRunResult: (runId: number, result: SingleResult) => void; threads: Map<number, SubagentThread>;
-	shutdownHooks: Array<() => Promise<void> | void>; sessionDirs: Set<string>; swarmProjects: Set<string>; swarmSessions: Set<string>;
+	shutdownHooks: Array<() => Promise<void> | void>; sessionDirs: Set<string>;
 	retainSession: (result: Pick<SingleResult, "sessionDir" | "sessionId">) => void; registerRunLock: (runId: number, lock: DirectoryOccupancyLock) => void;
 	releaseRunLock: (runId: number) => void; resultFiles: Set<string>; retainResultFile: (path: string) => void;
 	notifiedSharedFallbackDirs: Set<string>; retireThreadSession: (thread: SubagentThread) => void;
 	emitEvent: (channel: string, data: unknown) => void; shutdown: () => Promise<void>;
 }
-export type BeforeCancelHook = (reason: string, opts: { context?: ExtensionContext; notifyParent: boolean }) => Promise<boolean | void> | boolean | void;
-export interface CancellationHooks { beforeCancel?: BeforeCancelHook }
 export interface CancellationOptions { context?: Pick<ExtensionContext, "mode" | "ui">; notifyParent?: boolean; pruneMonitor?: boolean }
 
 export function safeNotify(ui: { notify(message: string, kind: "info" | "warning" | "error"): void } | undefined, message: string, kind: "info" | "warning" | "error"): void { try { ui?.notify(message, kind); } catch {} }
@@ -139,7 +135,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 		releaseAwaitToBackground: (ids) => { for (const id of ids) if (runDeliveries.get(id) === "await" && !runtime.settledRuns.has(id)) runDeliveries.set(id, "background"); },
 		completionBatcher: undefined as unknown as CompletionBatcher<CompletionMessageItem>,
 		settledRuns: new Map(), settledListeners: new Map(), anySettledListeners: new Set(), threads: new Map(),
-		shutdownHooks: [], sessionDirs: new Set(), swarmProjects: new Set(), swarmSessions: new Set(),
+		shutdownHooks: [], sessionDirs: new Set(),
 		retainSession: ({ sessionDir, sessionId }) => {
 			if (!sessionDir) return;
 			if (isFlatSessionsContainer(sessionDir)) { if (sessionId) retainedFlatSessions.set(flatKey(sessionDir, sessionId), { sessionDir, sessionId }); } else runtime.sessionDirs.add(sessionDir);
@@ -171,7 +167,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			for (const l of activeRunLocks.values()) l.release(); activeRunLocks.clear();
 			for (const t of runtime.threads.values()) if (t.worktree) releaseWorktreeLock(t.worktree.tempDir);
 			pruneEmptyProjectDirs(getSubagentsRoot(runtime.configPath));
-			for (const c of [runtime.settledRuns, runtime.settledListeners, runtime.anySettledListeners, runDeliveries, deferredRuns, runtime.sessionDirs, runtime.swarmProjects, runtime.swarmSessions, retainedFlatSessions, runtime.resultFiles, runtime.notifiedSharedFallbackDirs, runtime.threads]) c.clear();
+			for (const c of [runtime.settledRuns, runtime.settledListeners, runtime.anySettledListeners, runDeliveries, deferredRuns, runtime.sessionDirs, retainedFlatSessions, runtime.resultFiles, runtime.notifiedSharedFallbackDirs, runtime.threads]) c.clear();
 			runtime.shutdownHooks = []; monitor.clear();
 		},
 	};
@@ -257,7 +253,7 @@ export async function stopThreads(runtime: SubagentRuntime, targets: readonly nu
 }
 
 // --- Unified cancellation hooks ---
-const cancellations = new WeakMap<SubagentRuntime, { done: Promise<void>; notifyParent: boolean }>(), cancelHooks = new WeakMap<SubagentRuntime, CancellationHooks>(), beforeInFlight = new WeakMap<SubagentRuntime, Promise<boolean>>();
+const cancellations = new WeakMap<SubagentRuntime, { done: Promise<void>; notifyParent: boolean }>();
 export const isSettlingThread = (t: SubagentThread): boolean => !t.retired && t.lifecycleOperation === "settle";
 const formatStoppedRun = (rt: SubagentRuntime, t: SubagentThread, label?: string) => {
 	const r = rt.settledRuns.get(t.id);
@@ -272,7 +268,8 @@ export function cancelActiveWork(runtime: SubagentRuntime, reason: string, { con
 	const threads = [...runtime.threads.values()], newlyDeferred = notifyParent ? threads.filter(isSettlingThread).filter((t) => runtime.deferRunDelivery(t.id)) : [];
 	const active = threads.filter((t) => isLiveThread(t) && !(notifyParent && isSettlingThread(t))), ids = active.map((t) => t.id);
 	const labels = new Map(active.map((t) => [t.id, monitor.findRun(t.id)?.label]));
-	const runCount = plural(ids.length, "subagent run"), idList = ids.map((id) => `#${id}`).join(", "), shouldPrune = ids.length > 0 || pruneMonitor;
+	// A user-initiated cancel also sweeps finished rows so Esc always clears the widget, even with nothing left to stop.
+	const runCount = plural(ids.length, "subagent run"), idList = ids.map((id) => `#${id}`).join(", "), shouldPrune = ids.length > 0 || pruneMonitor || notifyParent;
 	if (shouldPrune) monitor.beginTurn();
 	const entry = existing ?? { done: Promise.resolve(), notifyParent }; entry.notifyParent = notifyParent;
 	const stopping = stopThreads(runtime, ids, reason).then(() => {
@@ -289,27 +286,9 @@ export function cancelActiveWork(runtime: SubagentRuntime, reason: string, { con
 	}
 	return done;
 }
-export function cancelUserWork(runtime: SubagentRuntime, reason: string, options: { context?: ExtensionContext; notifyParent?: boolean; beforeCancel?: BeforeCancelHook } = {}): Promise<void> {
-	const notifyParent = options.notifyParent ?? true, before = options.beforeCancel ?? cancelHooks.get(runtime)?.beforeCancel;
-	const finish = (handled: boolean) => cancelActiveWork(runtime, reason, { context: options.context, notifyParent, pruneMonitor: handled });
-	const runBefore = (): Promise<void> => {
-		if (!before) return finish(false);
-		try {
-			const res = before(reason, { context: options.context, notifyParent });
-			if (res && typeof (res as PromiseLike<boolean | void>).then === "function") {
-				const p = Promise.resolve(res).then((v) => v === true, () => false).finally(() => { if (beforeInFlight.get(runtime) === p) beforeInFlight.delete(runtime); });
-				beforeInFlight.set(runtime, p); return p.then(finish);
-			}
-			return finish(res === true);
-		} catch { return finish(false); }
-	};
-	const pending = beforeInFlight.get(runtime);
-	return pending ? pending.then((prev) => runBefore().then(() => { if (prev) monitor.beginTurn(); })) : runBefore();
-}
-export function registerCancellationHooks(pi: ExtensionAPI, runtime: SubagentRuntime, hooks?: CancellationHooks): (reason: string, opts?: { context?: ExtensionContext; notifyParent?: boolean }) => Promise<void> {
-	if (hooks) cancelHooks.set(runtime, hooks); else cancelHooks.delete(runtime);
+export function registerCancellationHooks(pi: ExtensionAPI, runtime: SubagentRuntime): (reason: string, opts?: { context?: ExtensionContext; notifyParent?: boolean }) => Promise<void> {
 	pi.registerEntryRenderer<string[]>(CANCELLATION_STATS_ENTRY, (e, _o, theme) => (Array.isArray(e.data) && e.data.length ? new Text([theme.bold(e.data[0]!), ...e.data.slice(1)].join("\n"), 0, 0) : undefined));
-	const cancel = (reason: string, opts: { context?: ExtensionContext; notifyParent?: boolean } = {}) => cancelUserWork(runtime, reason, opts);
+	const cancel = (reason: string, opts: { context?: ExtensionContext; notifyParent?: boolean } = {}) => cancelActiveWork(runtime, reason, opts);
 	pi.on("agent_settled", (e, ctx) => (e.aborted ? cancel("Parent run was cancelled.", { context: ctx }) : undefined));
 	pi.on("session_before_tree", (_e, ctx) => cancel("Parent navigated to another conversation branch.", { context: ctx, notifyParent: false }));
 	return cancel;

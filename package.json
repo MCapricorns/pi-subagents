@@ -1,6 +1,6 @@
 {
   "name": "@ferris1225/pi-subagents",
-  "version": "7.0.31",
+  "version": "7.0.32",
   "description": "Your best model thinks, cheaper models do the legwork: lead/worker orchestration for Pi with background subagents, retained sessions, and Git worktree isolation.",
   "type": "module",
   "license": "MIT",
@@ -20,7 +20,7 @@
     "pi-extension",
     "subagent",
     "sub-agent",
-    "swarm",
+    "verifier",
     "worktree",
     "delegation",
     "orchestration"

@@ -7,10 +7,6 @@ import { isLiveThread, normalizeTaskText, statusDisplayState } from "./roles.ts"
 import type { SubagentRuntime, SubagentThread } from "./runtime.ts";
 
 export interface WriteOwner { id: number; path: string }
-export type CodemodeMode = "off" | "on" | "only";
-export interface CodemodeState { mode: CodemodeMode; scriptToolName?: string }
-export type CodemodeDetectionSource = { getActiveTools(): readonly string[]; getAllTools(): readonly { name: string; reachesTools?: unknown }[]; getSettings?: () => { codemode?: { mode?: string } } | undefined };
-
 const WRITE_OWNER_RECHECK_MS = 2_000, BRIEF_CACHE_MAX = 256;
 type SectionKind = "explicit-write" | "negative" | "non-write";
 interface ExtractedTargets { files: Set<string>; dirs: Set<string> }
@@ -29,13 +25,6 @@ const isOwnerBusy = (t: Pick<SubagentThread, "state" | "lifecycleOperation" | "r
 const inSubagentsRoot = (rt: Pick<SubagentRuntime, "configPath">, c: string) => { try { return isSameOrInside(getSubagentsRoot(rt.configPath), c); } catch { return false; } };
 const getState = (rt: SubagentRuntime): LeaseGuardState => guardStates.get(rt) ?? (() => { const s: LeaseGuardState = { writtenFiles: new Map(), pendingDispatches: new Map(), seenSteers: new Set(), inFlightSteers: new Map() }; guardStates.set(rt, s); return s; })();
 
-export function detectCodemodeState(pi: CodemodeDetectionSource, hiddenTools?: readonly string[]): CodemodeState {
-	const active = new Set(pi.getActiveTools());
-	const scriptToolName = active.has("codemode") ? "codemode" : pi.getAllTools().find((t) => t.reachesTools && t.name !== "tool_search" && active.has(t.name))?.name;
-	if (!scriptToolName) return { mode: "off" };
-	return { mode: pi.getSettings?.()?.codemode?.mode === "only" || (hiddenTools?.length ?? 0) > 0 ? "only" : "on", scriptToolName };
-}
-
 const EDIT_EN = "touch|edit|modify|write|change|update", EDIT_ZH = "改|修改|动|编辑|写";
 const NEGATIVE_CLAUSE_RE = new RegExp(`(?:\\b(?:out[- ]of[- ]scope|not in scope|(?:do not|don't) (?:${EDIT_EN}|read|inspect|break)|must not (?:${EDIT_EN})|never (?:touch|edit|modify|write|change)|(?:avoid|without) (?:touching|editing|modifying|changing)|leave\\b[^.!?\\n]*\\buntouched|keep\\b[^.!?\\n]*\\bunchanged|excluding?|except)\\b|范围外|非本任务范围|不要(?:${EDIT_ZH}|读|碰|触碰)|不(?:修改|改动)|别改|勿(?:${EDIT_ZH}|碰)|禁止(?:修改|触碰)|严禁(?:修改|触碰|改动)|不包括|除了)`, "iu");
 const EXPLICIT_WRITE_HEADER_RE = /^(?:owned paths?|write scope|write only|write targets?|files? to (?:edit|modify|change|update|write|touch|create)|editable (?:files?|paths?)|target (?:files?|paths?)|modify only|edit only|修改文件|改动文件|改动范围|可写路径|可写文件|修改范围|编辑文件|负责文件|目标文件)$/iu;
@@ -48,9 +37,7 @@ const DESCRIPTIVE_PASSIVE_RE = /\b(?:is|are|was|were)\s+(?:(?:already|now|then|c
 const SENTENCE_END_RE = /[。!?]+|\.(?=\s|$)/u, SENTENCE_SPLIT_RE = /[;；。!?]+|\.(?=\s|$)/u;
 const FALLBACK_SUBCLAUSE_SPLIT_RE = /[,，]|\b(?:and then|then|before|after)\b|\band\s+(?=(?:edit|write|fix|modify|update|create|implement|refactor|add|remove|delete|patch|rewrite|rename|move|replace|clean|read|inspect|check|verify|review|run)\b)|(?:然后|再|并|并且)/iu;
 const STRIP_LINE_PREFIX_RE = /^\s*(?:#{1,6}\s+|(?:[-*•]|\d+[.)])\s+)+/u, BULLET_OR_INDENTED_RE = /^(?:\s*(?:[-*•]|\d+[.)])\s+|(?:\t| {2,})\S)/u;
-const PATH_LIST_CONNECTOR_RE = /^(?:and|&|or|、|和|以及)$/iu, URL_RE = /https?:\/\/\S+/giu, TOOLS_BRACKET_RE = /\btools(?:\s*\?\.)?\s*\[\s*$/u;
-const REGEX_PREV_RE = /(?:^|[([{=,:;!&|?~*%^<>]|(?<!\+)\+|(?<!-)-|(?<![.\w$])(?:return|case|throw|typeof|void|delete|in|of|yield|await))$/u;
-const CODEMODE_SUBAGENT_TOOL_RE = /\btools\s*(?:\?\.\s*\[\s*["'`]|\[\s*["'`]|\?\.\s*|\.\s*)(subagent(?:_(?:status|message))?|swarm(?:_(?:post|board|spawn))?)\b/u;
+const PATH_LIST_CONNECTOR_RE = /^(?:and|&|or|、|和|以及)$/iu, URL_RE = /https?:\/\/\S+/giu;
 // `~` and path separators in the lookbehind keep `~/x/y` (home paths) from being sliced into `/x/y` or `x/y` against cwd.
 const SLASH_PATH_RE = /(?<![A-Za-z0-9_@.~\\/-])(?:\.{1,2}[\\/]|[A-Za-z]:[\\/]|\/|[A-Za-z0-9_.-]+[\\/])[A-Za-z0-9_.*\\/-]+/gu;
 const BARE_EXT = "ts|tsx|mts|cts|js|jsx|mjs|cjs|json|md|txt|yml|yaml|toml|rs|go|py|css|scss|html|sh|ps1|sql|lock|c|cc|cpp|h|hpp|java|rb|php";
@@ -62,43 +49,6 @@ const MERGED_WORKER_HEADER_RE = new RegExp(`^${mergedWorkerHeader("\0", "\u0001"
 const cleanTok = (raw: string) => raw.trim().replace(/^[`"'(\[{<]+/u, "").replace(/[`"'),.;:!?>\]}]+$/u, "").replace(/:\d+(?::\d+)?$/u, "");
 const stripNegativeTail = (t: string) => { const m = NEGATIVE_CLAUSE_RE.exec(t); return (m ? t.slice(0, m.index) : t).trim(); };
 
-function stripJsCommentsAndStrings(code: string): string {
-	let out = "", i = 0; const tplBraces: number[] = [];
-	const scanStr = (q: string, keep: boolean) => {
-		let raw = keep ? q : "";
-		while (i < code.length) {
-			const ch = code[i]!;
-			if (ch === "\\") { raw += code.slice(i, i + 2); i += 2; continue; }
-			if (ch === q) { i++; out += keep ? raw + q : '""'; return; }
-			if (q === "`" && ch === "$" && code[i + 1] === "{") { i += 2; out += keep ? raw : '"" '; tplBraces.push(0); return; }
-			raw += ch; i++;
-		}
-		out += keep ? raw : '""';
-	};
-	const scanRegex = (): boolean => {
-		let j = i + 1, inClass = false;
-		while (j < code.length) {
-			const c = code[j]!;
-			if (c === "\n" || c === "\r") return false;
-			if (c === "\\") { j += 2; continue; }
-			if (c === "[") inClass = true; else if (c === "]") inClass = false;
-			else if (c === "/" && !inClass) { j++; while (j < code.length && /[a-z]/iu.test(code[j]!)) j++; i = j; out += " /_/ "; return true; }
-			j++;
-		}
-		return false;
-	};
-	while (i < code.length) {
-		const ch = code[i]!, next = code[i + 1];
-		if (ch === "/" && next === "/") { i += 2; while (i < code.length && code[i] !== "\n") i++; out += " "; continue; }
-		if (ch === "/" && next === "*") { const end = code.indexOf("*/", i + 2); i = end < 0 ? code.length : end + 2; out += " "; continue; }
-		if (ch === "/" && REGEX_PREV_RE.test(out.trimEnd()) && scanRegex()) continue;
-		if (ch === "'" || ch === '"' || ch === "`") { const keep = TOOLS_BRACKET_RE.test(out); i++; scanStr(ch, keep); continue; }
-		if (tplBraces.length && ch === "{") tplBraces[tplBraces.length - 1]!++;
-		else if (tplBraces.length && ch === "}") { if (tplBraces[tplBraces.length - 1] === 0) { tplBraces.pop(); i++; out += " "; scanStr("`", false); continue; } tplBraces[tplBraces.length - 1]!--; }
-		out += ch; i++;
-	}
-	return out;
-}
 
 function classifyPathToken(token: string, cwd: string): { path: string; kind: "file" | "dir" } | undefined {
 	let c = cleanTok(token);
@@ -269,19 +219,10 @@ export async function waitForWriteOwners(rt: SubagentRuntime, ownerIds: readonly
 	}
 }
 export const releasePendingDispatch = (rt: SubagentRuntime, id: string): void => { guardStates.get(rt)?.pendingDispatches.delete(id); };
-export function pendingDispatchTaskCount(rt: SubagentRuntime, exceptId: string): number { let n = 0; for (const [id, tasks] of guardStates.get(rt)?.pendingDispatches ?? []) if (id !== exceptId) n += tasks.length; return n; }
 
 export function evaluateMainToolCall(runtime: SubagentRuntime, event: ToolCallEvent, cwd: string): ToolCallEventResult | undefined {
 	if (!runtime.sessionActive) return undefined;
 	const state = getState(runtime), input = event.input as Record<string, unknown>, blk = (reason: string): ToolCallEventResult => ({ block: true, reason });
-	if (event.toolName !== "tool_search") {
-		const info = runtime.getToolInfos().find((t) => t.name === event.toolName);
-		if (info ? Boolean(info.reachesTools) : event.toolName === "codemode") {
-			const code = typeof input.code === "string" ? input.code : Object.values(input).filter((v): v is string => typeof v === "string").join("\n");
-			const m = CODEMODE_SUBAGENT_TOOL_RE.exec(stripJsCommentsAndStrings(code));
-			return m ? blk(`${m[1]!} is a direct model-only tool and does not exist on tools.* inside ${event.toolName}. Call ${m[1]!} directly as a top-level tool call instead of calling it from a ${event.toolName} script.`) : undefined;
-		}
-	}
 	if (event.toolName === "subagent") {
 		const baseCwd = resolve(cwd, typeof input.cwd === "string" ? input.cwd : ".");
 		const rawItems = Array.isArray(input.tasks) ? (!input.tasks.length || input.agent !== undefined || input.task !== undefined ? undefined : input.tasks) : [{ agent: input.agent, task: input.task }];
@@ -307,7 +248,7 @@ export function evaluateMainToolCall(runtime: SubagentRuntime, event: ToolCallEv
 		let owner: string | undefined;
 		for (const t of runtime.threads.values()) if (isOwnerBusy(t) && t.agentName === "worker" && (state.writtenFiles.get(t.id)?.has(resolved) || targetCovers(extractBriefTargets(t.task, t.cwd), resolved))) { owner = `Run #${t.id} (${t.agentName}, ${statusDisplayState(t)})`; break; }
 		if (!owner) for (const tasks of state.pendingDispatches.values()) for (const i of tasks) if (i.agent === "worker" && targetCovers(i.writeTargets, resolved)) { owner = "A pending worker dispatch in this turn"; break; }
-		if (owner) return blk(`${owner} already owns edits to ${dispRel(resolved, cwd)}. Leave leased work to its owner; wait for its automatic result or steer it with ${runtime.swarmProjects.size > 0 ? "swarm_post" : "subagent_message"}.`);
+		if (owner) return blk(`${owner} already owns edits to ${dispRel(resolved, cwd)}. Leave leased work to its owner; wait for its automatic result or steer it with subagent_message.`);
 	}
 	return undefined;
 }

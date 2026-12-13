@@ -8,10 +8,12 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { setTimeout as delay } from "node:timers/promises";
 
 export const TEMP_OWNER_FILE_NAME = "owner.json";
-export const SESSION_DIR_PREFIX = "pi-subagent-session-", WORKTREE_DIR_PREFIX = "pi-subagent-worktree-", SWARM_DIR_PREFIX = "pi-subagent-swarm-";
-const PROJECT_ROOTS_DIR = "ferris-pi-subagents", PROJECT_SUBDIRS = ["tmp", "sessions", "worktrees", "results", "swarm"] as const;
+export const SESSION_DIR_PREFIX = "pi-subagent-session-", WORKTREE_DIR_PREFIX = "pi-subagent-worktree-";
+/** `swarm/` only ever held Swarm boards (removed in 7.0.32); it is still swept so upgrades reclaim that disk, never written. */
+const LEGACY_SWARM_SUBDIR = "swarm", LEGACY_SWARM_DIR_PREFIX = "pi-subagent-swarm-";
+const PROJECT_ROOTS_DIR = "ferris-pi-subagents", PROJECT_SUBDIRS = ["tmp", "sessions", "worktrees", "results", LEGACY_SWARM_SUBDIR] as const;
 export const PROJECT_SUBDIR_SET: ReadonlySet<string> = new Set(PROJECT_SUBDIRS);
-const DURABLE_SUBDIRS = ["sessions", "worktrees", "swarm"] as const, DURABLE_PREFIXES = [SESSION_DIR_PREFIX, WORKTREE_DIR_PREFIX, SWARM_DIR_PREFIX] as const;
+const DURABLE_SUBDIRS = ["sessions", "worktrees"] as const, DURABLE_PREFIXES = [SESSION_DIR_PREFIX, WORKTREE_DIR_PREFIX] as const;
 const FLAT_TMP_RE = /^(?:prompt|activate)-(\d+)-[a-z0-9]+.*\.(?:md|mjs)$/iu, ACTIVE_LOCK_RE = /^\.active-(\d+)-.+\.lock$/iu;
 const WT_DIR_RE = /^pi-subagent-worktree-.+$/i, PROJ_DIR_RE = /^.+-[0-9a-f]{12}$/i;
 const RESULT_NAME_RE = /^(?:pi-subagent-\d{13,}-[0-9a-f]{12}|\d{13,}-[a-z0-9]{6})-[\w.-]+\.md$/;
@@ -37,10 +39,6 @@ export const isFlatSessionsContainer = (d: string): boolean => basename(resolve(
 export const isPathInside = (root: string, candidate: string): boolean => { const r = relative(root, candidate); return r === "" || (r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r)); };
 export const overlapsAnyPath = (target: string, paths: Iterable<string>): boolean => { for (const c of paths) if (isPathInside(target, c) || isPathInside(c, target)) return true; return false; };
 
-export function createSerialQueue(): <T>(fn: () => Promise<T>) => Promise<T> {
-	let tail: Promise<unknown> = Promise.resolve();
-	return (fn) => { const next = tail.then(fn); tail = next.then(ignore, ignore); return next; };
-}
 export function withKeyedQueue<T>(key: string, fn: () => Promise<T>): Promise<T> {
 	const next = (keyedQueues.get(key) ?? Promise.resolve()).then(fn);
 	const settled = next.then(ignore, ignore).then(() => { if (keyedQueues.get(key) === settled) keyedQueues.delete(key); });
@@ -129,7 +127,7 @@ export const withManifestMutation = <T>(path: string, mutate: () => Promise<T>):
 export const withExistingManifestMutation = <T>(path: string, whenMissing: T, mutate: () => Promise<T>): Promise<T> =>
 	withKeyedQueue(`manifest:${comparablePath(path)}`, async () => (!existsSync(path) && !existsSync(`${path}.lock`) ? whenMissing : runWithDirLock(path, mutate)));
 
-/** Exclusive file lock with dead-PID + stale-age reaping (shared by Swarm board appends). */
+/** Exclusive file lock with dead-PID + stale-age reaping. */
 export function withFileLock<T>(lockPath: string, fn: () => Promise<T>, opts: { timeoutMs?: number; staleMs?: number; pidGraceMs?: number } = {}): Promise<T> {
 	const [timeoutMs, staleMs, pidGraceMs] = [opts.timeoutMs ?? 4_000, opts.staleMs ?? 15_000, opts.pidGraceMs ?? 250];
 	return withKeyedQueue(`filelock:${comparablePath(lockPath)}`, async () => {
@@ -266,7 +264,7 @@ export function readTempOwnerMarker(dir: string): TempOwner | undefined {
 		return typeof p.pid === "number" && Number.isInteger(p.pid) && p.pid > 0 ? { pid: p.pid, createdAt: typeof p.createdAt === "number" ? p.createdAt : 0, ...(typeof p.bootId === "number" && Number.isFinite(p.bootId) ? { bootId: p.bootId } : {}) } : undefined;
 	} catch { return undefined; }
 }
-export const isOwnedTempDirLive = (dir: string, owner = readTempOwnerMarker(dir)): boolean => hasLiveActiveLock(dir) || (owner !== undefined && isTempOwnerAlive(owner));
+const isOwnedTempDirLive = (dir: string, owner = readTempOwnerMarker(dir)): boolean => hasLiveActiveLock(dir) || (owner !== undefined && isTempOwnerAlive(owner));
 export const createOwnedTempDir = (parentDir: string, prefix: string): Promise<string> => retryWinFs(async () => {
 	await mkdir(parentDir, { recursive: true, mode: 0o700 });
 	const dir = await mkdtemp(join(parentDir, prefix));
@@ -334,7 +332,10 @@ export function sweepProjectTempDirs(root: string, opts: SweepOptions = {}): voi
 	}
 }
 export function sweepProjectDurableDirs(root: string, opts: SweepOptions = {}): void {
-	for (const proj of listProjectDirs(root)) for (const sub of DURABLE_SUBDIRS) sweepOrphanDirs(join(proj, sub), DURABLE_PREFIXES, opts);
+	for (const proj of listProjectDirs(root)) {
+		for (const sub of DURABLE_SUBDIRS) sweepOrphanDirs(join(proj, sub), DURABLE_PREFIXES, opts);
+		sweepOrphanDirs(join(proj, LEGACY_SWARM_SUBDIR), [LEGACY_SWARM_DIR_PREFIX], opts);
+	}
 }
 
 export const findSessionFile = (dir: string, id: string): string | undefined => { try { const f = readdirSync(dir, { withFileTypes: true }).find((e) => e.isFile() && e.name.endsWith(`_${id}.jsonl`)); return f ? join(dir, f.name) : undefined; } catch { return undefined; } };

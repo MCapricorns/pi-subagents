@@ -11,7 +11,7 @@ import {
 	FOLLOW_WORKER_MODEL,
 	resolveAgentModelRoute,
 	resolveDispatchModelRoute,
-	resolveVerifierModel,
+	resolveRoleModel,
 	strongestThinkingLevel,
 	type AgentModelRouteInput,
 	type ResolvedAgentModelRoute,
@@ -109,7 +109,7 @@ describe("setup model catalog", () => {
 		assert.deepEqual(availableModelsInScope({ ...context, scopedModels: [] }), [live, outside]);
 	});
 
-	it("resolves verifier model to Worker's strongest mode by default, supports Follow main / pinned / fail-closed", () => {
+	it("resolves the verifier role to Worker's strongest mode by default, Follow main, or a pinned model (fail-closed)", () => {
 		const main = model("test", "main");
 		const worker = { ...model("openai", "gpt-5.4"), reasoning: true };
 		const plain = { ...model("test", "plain"), reasoning: false };
@@ -117,39 +117,32 @@ describe("setup model catalog", () => {
 
 		// Default: follow worker at strongest thinking level.
 		const cfgWorker = { ...DEFAULT_CONFIG, worker: { model: "openai/gpt-5.4", thinking: "low" as const } };
-		const def = resolveVerifierModel(cfgWorker, ctx);
+		const def = resolveRoleModel(cfgWorker, "verifier", ctx);
 		assert.equal(def.ref, "openai/gpt-5.4");
-		assert.equal(def.modelSource, "worker");
-		assert.equal(def.thinkingSource, "strongest");
 		assert.equal(def.thinkingLevel, strongestThinkingLevel(worker));
 		assert.equal(strongestThinkingLevel(plain), "off");
 
 		// Fail-closed when worker model is unavailable and verifier follows worker.
 		const missingWorker = { ...DEFAULT_CONFIG, worker: { model: "test/missing", thinking: "medium" as const } };
-		const blocked = resolveVerifierModel(missingWorker, ctx);
+		const blocked = resolveRoleModel(missingWorker, "verifier", ctx);
 		assert.equal(blocked.ref, undefined);
 		assert.equal(blocked.unavailableSelectedRef, "test/missing");
 
 		// Follow main with explicit thinking.
-		const followMain = resolveVerifierModel({ ...cfgWorker, verifier: { model: "main", thinking: "medium" } }, ctx);
+		const followMain = resolveRoleModel({ ...cfgWorker, verifier: { model: "main", thinking: "medium" } }, "verifier", ctx);
 		assert.equal(followMain.ref, "test/main");
-		assert.equal(followMain.modelSource, "main");
-		assert.equal(followMain.thinkingSource, "configured");
 		assert.equal(followMain.thinkingLevel, "medium");
 
-		// Pinned verifier model with strongest default.
-		const pinned = resolveVerifierModel({ ...cfgWorker, verifier: { model: "test/plain" } }, ctx);
+		// Pinned verifier model with its own saved thinking.
+		const pinned = resolveRoleModel({ ...cfgWorker, verifier: { model: "test/plain", thinking: "low" } }, "verifier", ctx);
 		assert.equal(pinned.ref, "test/plain");
-		assert.equal(pinned.modelSource, "pinned");
 		assert.equal(pinned.thinkingLevel, "off");
 
 		// Model picker places Follow worker first when requested.
 		const picker = buildModelPickerItems({
 			models: [main, worker],
 			mainRef: "test/main",
-			workerRef: "openai/gpt-5.4",
-			includeFollowWorker: true,
-			followWorkerSelected: true,
+			followWorker: { workerRef: "openai/gpt-5.4", selected: true },
 		});
 		assert.equal(picker[0]?.value, FOLLOW_WORKER_MODEL);
 		assert.equal(picker[0]?.saved, true);

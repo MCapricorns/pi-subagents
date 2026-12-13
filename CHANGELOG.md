@@ -1,5 +1,19 @@
 # Changelog
 
+## 7.0.32
+
+- **Swarm mode removed.** The board, channels, `swarm*` tools, `/swarm` command, skill, auto-escalation at 3+ live runs, standing verifier, and sign-off gate are gone. Every run is a plain slotted run; `unslotted` dispatch, `beforeCancel` hooks, and Swarm-only storage protection went with them.
+- **`verifier` is a first-class leaf role.** Dispatch it with `subagent({ agent: "verifier", task })` for an independent read-only review of finished work; it returns `Verdict: approved | changes requested`, `Findings:` with `path:line`, and `Unchecked:`. It is read-only like `researcher`, defaults to Worker's model at its strongest thinking level, and follows main or a pinned model when configured. The `verifier` config section now holds `model`/`thinking` like every other role (omitting `thinking` means "strongest"; the legacy `"main"` follow-main spelling still loads).
+- **Simplified, deduplicated system prompt.** The stable `<subagents>` section names the three roles, when to stay in main, how to brief, and one rule for picking the next step: continue a finished run with `subagent_message` when it holds the context, start a new run only for a different deliverable, role, or workspace. The "children cannot see your text replies" reminder appears once instead of three times, receipts no longer urge the model to keep working, and the lease header is back to one line. Read-only roles state up front that they have no shell and no Git.
+- **Alt+S panel rebuilt around a model list.** The run list keeps details (usage, isolation, recovery paths, colorized patch preview, result file) and the spend ledger. Press `m` on a run (or Enter in its details) to open the model list for that run — its role's model first, then every in-scope model, type to filter — and the panel continues a completed run, steers a live one, or starts a new run with the picked model. With no runs, Enter starts a worker directly. `x` twice stops a run.
+- **`subagent` and `subagent_message` accept `model` + `thinking`** to pin a run (or a follow-up run) to a specific model; an explicit pick may use the main model even when `/scoped-models` hides it.
+- **`git_read` removed.** Read-only roles no longer get a shell-free Git tool; the researcher prompt tells them to report Git-dependent claims under `Gaps` instead of guessing, and main (which has a shell) or a worker can run them.
+- **Codemode prompt adaptation removed.** `<subagents>` no longer varies with Pi's codemode setting (Pi's own prompt already explains where workspace tools run), and the guard that blocked `tools.subagent(...)` inside scripts is gone. Child-side tool activation for read-only roles and indirect tools is unchanged runtime behaviour.
+- **Startup is quieter.** A worker outage pauses a verifier that follows it; the notice now says so once on the worker row instead of reporting the same missing model twice.
+- **Esc always clears the widget.** A user cancel now prunes finished rows even with nothing left to stop.
+- **Release notes come from this file.** CI extracts the version's section from `CHANGELOG.md` (`scripts/release-notes.mjs`), fails the publish when it is missing or empty, and uses it as the GitHub Release body instead of a generated link.
+- **Smaller codebase.** Production code drops from about 6,150 to 4,300 lines: `src/swarm/*`, `skills/swarm`, `src/core/git-read.ts`, and seven Swarm/codemode/git-read test files are deleted, and the remaining tests cover the new panel flow and role routing.
+
 ## 7.0.31
 
 - **Uncapped Swarm members:** Swarm members (and `swarm_spawn` helpers) start immediately outside the five plain-run dispatch slots (`unslotted` queue entries that never hold a slot or count toward free slots), and `swarm({ action: "add", tasks })` accepts any number of shards.

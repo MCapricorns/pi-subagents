@@ -1,6 +1,5 @@
 /** `/subagents-doctor` read-only environment, config, model-scope, Git worktree, and storage diagnostics. */
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { detectCodemodeState, type CodemodeDetectionSource } from "../agents/guard.ts";
 import { dispatchCapacity, MAX_CONCURRENT_SUBAGENTS } from "../agents/roles.ts";
 import type { SubagentRuntime } from "../agents/runtime.ts";
 import { availableModelsInScope, currentModelRef, describeRoleModels, loadConfig, type SubagentsConfig } from "../core/config.ts";
@@ -8,15 +7,12 @@ import { monitor, plural, summarizeRoleSpend } from "../core/monitor.ts";
 import { formatBytes, getRecoveryManifestPath, measureStorageUsage, readRecoveryRecords } from "../storage/cleanup.ts";
 import { errorMessage, getSubagentsRoot, probeTrustedStorageRoot } from "../storage/fs.ts";
 import { isWorktreeAvailable, runCommand } from "../storage/git.ts";
-import type { SwarmController } from "../swarm/controller.ts";
 
 interface DoctorReport { text: string; level: "info" | "warning" | "error" }
 
 export async function runDoctor(
-	pi: CodemodeDetectionSource,
 	ctx: Pick<ExtensionContext, "cwd" | "model" | "modelRegistry" | "scopedModels">,
 	runtime: Pick<SubagentRuntime, "configPath" | "threads">,
-	swarm?: Pick<SwarmController, "isActive">,
 ): Promise<DoctorReport> {
 	const lines: string[] = ["pi-subagents doctor"];
 	let hasError = false, hasWarning = false;
@@ -76,8 +72,8 @@ export async function runDoctor(
 	}
 
 	// 4. Runtime mode, slots & session spend
-	const cm = detectCodemodeState(pi), { available } = dispatchCapacity(runtime.threads.values());
-	lines.push(`✓ Runtime: codemode=${cm.mode}${cm.scriptToolName ? ` (${cm.scriptToolName})` : ""} · slots ${available}/${MAX_CONCURRENT_SUBAGENTS} free${swarm?.isActive() ? " · Swarm active" : ""}`);
+	const { available } = dispatchCapacity(runtime.threads.values());
+	lines.push(`✓ Runtime: slots ${available}/${MAX_CONCURRENT_SUBAGENTS} free`);
 	const spend = summarizeRoleSpend([...runtime.threads.values()].map((t) => {
 		const live = monitor.findRun(t.id);
 		return { role: t.agentName, model: live?.model ?? t.lastResult?.model, usage: live?.usage ?? t.lastResult?.usage };

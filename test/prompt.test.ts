@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { CodemodeMode } from "../src/agents/guard.ts";
 import {
 	DELEGATION_LEASE_SECTION,
 	DELEGATION_SECTION,
@@ -15,10 +14,9 @@ import {
 function renderSections(
 	agents: AgentConfig[],
 	leases: Iterable<PhaseLeaseSource> = [],
-	options?: { codemodeMode?: CodemodeMode; scriptToolName?: string; swarmAvailable?: boolean },
 ): string {
 	const sections: Record<string, string> = {};
-	installDelegationSections(sections, agents, leases, "", options);
+	installDelegationSections(sections, agents, leases, "");
 	return Object.values(sections).join("\n\n");
 }
 
@@ -45,7 +43,7 @@ describe("renderSections", () => {
 		assert.equal(renderSections([]), "");
 	});
 
-	it("renders the streamlined orchestration contract within budget and gates codemode guidance", () => {
+	it("renders the streamlined orchestration contract within budget", () => {
 		const roles = loadBuiltinAgents();
 		const directive = renderSections(roles);
 		assert.ok(directive.length < 2_900, `directive is ${directive.length} characters`);
@@ -53,69 +51,30 @@ describe("renderSections", () => {
 			assert.equal(directive.split(role.description).length - 1, 1);
 			assert.ok(!directive.includes(role.systemPrompt));
 		}
-		assert.match(directive, /Stay on planning, judgment, and review in main; dispatch `researcher` before planning on unfamiliar code, and `worker` once paths and acceptance criteria are clear\./u);
-		assert.match(directive, /Typical researcher work:.*Typical worker work:/su);
-		assert.match(directive, /Also stay in main for user-facing design choices, explicit "do it yourself" requests, or steps cheaper to do than brief\. Keep related edits with their tests in one worker; questions and review-only requests authorize research, not edits\./u);
-		assert.match(directive, /### Briefs and execution/u);
+		assert.match(directive, /Main stays on planning, judgment, review, and the final answer; dispatch `researcher` before planning on unfamiliar code, `worker` once paths and acceptance criteria are clear, and `verifier` for an independent read-only review of finished edits\./u);
+		assert.match(directive, /Do it in main instead for direct answers, user-facing design choices, explicit "do it yourself" requests, reading 1–2 known files, quick 1–2 file tweaks, tightly coupled changes, or anything cheaper to do than to brief\./u);
+		assert.match(directive, /### Briefs/u);
+		assert.match(directive, /Worker: `Owned paths:` \(guards overlapping edits\), out-of-scope limits, acceptance criteria, checks to run\. Keep related edits with their tests in one worker\./u);
+		assert.match(directive, /Research or verification: question, sources, what it decides; name the runs, diffs, or files to inspect\./u);
 		assert.match(directive, /Batch with `\{ tasks \}` only for genuinely independent phases \(separate questions or disjoint files\); sequence dependent steps\./u);
-		assert.match(directive, /Children may run on smaller models and already load project instructions — don't repeat them\./u);
-		assert.match(directive, /Research: question, sources, evidence, what it decides\. Worker: `Owned paths:` \(guards overlapping edits\), out-of-scope limits, acceptance criteria, checks\./u);
-		assert.match(directive, /After dispatching, only touch untouched files or end your turn with no tool calls; results arrive as each run finishes\./u);
-		assert.match(directive, /Main owns the plan, review, final checks, and the answer\. Read each result file as soon as it arrives \(don't wait for siblings\); treat worker "done" as a handoff, not approval — verify the diff, callers, acceptance criteria, and check evidence\./u);
-		assert.match(directive, /Reuse child findings and passing checks while code is unchanged; never redo or re-delegate finished work\./u);
-		assert.match(directive, /Prefer `subagent_message` to steer a running child or send fixes to a completed run/u);
-		assert.match(directive, /Children cannot see your text replies: whenever you or the user add, change, or correct direction for a live run, call `subagent_message` in that turn instead of replying in text alone\./u);
-		assert.doesNotMatch(directive, /codemode/iu);
-		assert.doesNotMatch(directive, /Before an authorized push/u);
-		assert.doesNotMatch(directive, /workflow/iu);
-		assert.doesNotMatch(directive, /Running subagents:|Active phase leases:/u);
+		assert.match(directive, /### Runs/u);
+		assert.match(directive, /Pick the cheapest next step: continue a finished run with `subagent_message` when it already holds the context \(a fix-up, a re-check, a follow-up in the same workspace\); start a new run only for a different deliverable, role, or workspace\./u, "the prompt tells the model how to choose between continuing and starting");
+		assert.match(directive, /Children cannot see your text replies\. To change or correct direction for a live run, call `subagent_message` in that turn\. Check failures with `subagent_status` before re-briefing or taking over\./u);
+		assert.match(directive, /### Review\n- Read each result as soon as it arrives \(don't wait for siblings\)\. Main owns the plan, review, and final checks; treat worker "done" as a handoff, not approval — verify the diff, callers, acceptance criteria, and check evidence yourself or with a `verifier` run\. Reuse child findings and passing checks while code is unchanged; never redo or re-delegate finished work\./u);
+		assert.doesNotMatch(directive, /codemode|Swarm|swarm/iu);
+		assert.doesNotMatch(directive, /Before an authorized push|workflow|Running subagents:|Active phase leases:/u);
 
-		const withoutCodemode = renderSections(roles, [], { codemodeMode: "off" });
-		assert.equal(withoutCodemode, directive);
-		assert.doesNotMatch(withoutCodemode, /codemode/iu);
-
-		assert.doesNotMatch(directive, /Swarm/u);
-
-		const withCodemode = renderSections(roles, [], { codemodeMode: "on" });
-		assert.ok(withCodemode.length < 2_900, `directive with codemode is ${withCodemode.length} characters`);
-		assert.match(withCodemode, /Use `codemode` only for small main-side lookups or batches; call `subagent\*` tools directly, never inside `codemode`\./u);
-
-		const withSwarm = renderSections(roles, [], { swarmAvailable: true });
-		assert.ok(withSwarm.length < 2_900, `directive with swarm is ${withSwarm.length} characters`);
-		assert.match(withSwarm, /A `subagent` call that would leave 3\+ runs live escalates to Swarm automatically in interactive sessions: the tasks become named members and a verifier joins\./u);
-		assert.match(withSwarm, /Pass `swarm: false` only when plain runs are clearly better/u);
-		assert.doesNotMatch(withSwarm, /codemode/iu);
-
-		const withBoth = renderSections(roles, [], { codemodeMode: "on", swarmAvailable: true });
-		assert.ok(withBoth.length < 2_900, `directive with codemode+swarm is ${withBoth.length} characters`);
-		assert.match(withBoth, /call `subagent\*` and `swarm\*` tools directly, never inside `codemode`\./u);
-
-		const modeOff = renderSections(roles, [], { codemodeMode: "off" });
-		assert.equal(modeOff, directive);
-		assert.doesNotMatch(modeOff, /codemode/iu);
-
-		const modeOn = renderSections(roles, [], { codemodeMode: "on", scriptToolName: "codemode" });
-		assert.equal(modeOn, withCodemode);
-		assert.ok(modeOn.length < 2_900, `directive in codemode=on is ${modeOn.length} characters`);
-
-		const modeOnly = renderSections(roles, [], { codemodeMode: "only", scriptToolName: "codemode" });
-		assert.ok(modeOnly.length < 2_900, `directive in codemode=only is ${modeOnly.length} characters`);
-		assert.match(modeOnly, /Workspace tools run inside `codemode`; call `subagent\*` tools directly at top level, never inside `codemode`\./u);
-
-		const modeOnlySwarm = renderSections(roles, [], { codemodeMode: "only", scriptToolName: "codemode", swarmAvailable: true });
-		assert.ok(modeOnlySwarm.length < 2_900, `directive in codemode=only+swarm is ${modeOnlySwarm.length} characters`);
-		assert.match(modeOnlySwarm, /Workspace tools run inside `codemode`; call `subagent\*` and `swarm\*` tools directly at top level, never inside `codemode`\./u);
-
+		// The stable prompt names every built-in role so one cached contract serves all sessions; only the catalog line follows the configured agents.
 		const workerOnly = renderSections([agent("worker")]);
 		assert.match(workerOnly, /- worker: worker description/u);
 		assert.match(workerOnly, /Worker: `Owned paths:`/u);
 		assert.match(workerOnly, /treat worker "done" as a handoff/u);
-		assert.doesNotMatch(workerOnly, /\bresearcher\b|Research:/u);
+		assert.doesNotMatch(workerOnly, /- researcher:/u);
 
 		const researcherOnly = renderSections([agent("researcher")]);
 		assert.match(researcherOnly, /- researcher: researcher description/u);
-		assert.match(researcherOnly, /Research: question, sources, evidence, what it decides\./u);
-		assert.doesNotMatch(researcherOnly, /\bworker\b|Worker:/u);
+		assert.match(researcherOnly, /Research or verification:/u);
+		assert.doesNotMatch(researcherOnly, /- worker:/u);
 	});
 
 	it("keeps the stable contract cached when only leases change", () => {
@@ -128,7 +87,7 @@ describe("renderSections", () => {
 		const stable = sections[DELEGATION_SECTION];
 		assert.match(stable ?? "", /- researcher: /u);
 		assert.doesNotMatch(stable ?? "", /Running subagents|Active phase leases/u);
-		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /Running subagents \(leave their files alone; they cannot see your text replies — send mid-run changes or direction via subagent_message\):/u);
+		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /Running subagents \(leave their files alone\):/u);
 		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /#3 researcher \(running\)/u);
 		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /4\/5 free/u);
 
@@ -157,12 +116,13 @@ describe("renderSections", () => {
 			lease({ id: 18, state: "queued", task: "Check the public entry point" }),
 			lease({ id: 19, lifecycleOperation: "stop", task: "Release the previous worktree" }),
 		]);
-		for (const id of [11, 14, 15, 17, 18]) {
-			assert.match(directive, new RegExp(`#${id} `, "u"));
-		}
+		// Seven runs are live (running, queued, interrupting, settling, stopping); five are listed and two are counted as omitted.
+		for (const id of [11, 14, 15, 17]) assert.match(directive, new RegExp(`#${id} `, "u"));
 		assert.match(directive, /Dispatch slots: 0\/5 free/u);
 		assert.match(directive, /2 more active leases omitted/u);
-		assert.doesNotMatch(directive, /#13 |#19 /u);
+		assert.match(directive, /2 more active leases omitted/u);
+		assert.match(directive, /#13 worker \(settling\)/u, "a settling run stays visible so the model knows its result is imminent");
+		assert.doesNotMatch(directive, /#18 |#19 /u, "the overflow runs are only counted");
 		assert.doesNotMatch(directive, /#1 /u);
 		assert.match(directive, /Finished recently[\s\S]*#2 [\s\S]*#3 [\s\S]*#4 [\s\S]*#12 researcher \(completed\)[\s\S]*#16 researcher \(failed\)/u);
 	});
@@ -178,9 +138,7 @@ describe("renderSections", () => {
 		assert.match(single, /#21 worker \(running\): Implement duplicate rejection/u);
 		assert.match(single, /Dispatch slots: 3\/5 free/u);
 		assert.doesNotMatch(single, /#19|#20/u);
-		assert.match(single, /Do only work that touches none of these runs' files/u);
-		assert.match(single, /end your turn now with no tool calls and no polling/u);
-		assert.match(single, /Each result arrives as soon as its run finishes; read it right away\./u);
+		assert.match(single, /Results arrive automatically; don't poll/u);
 		assert.doesNotMatch(single, /never blocks|dispatch more|keep working/u);
 	});
 

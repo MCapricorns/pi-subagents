@@ -25,11 +25,11 @@ const READ_ONLY = tool("docs_search", { readOnlyHint: true });
 const CODEMODE = tool("codemode", undefined, () => "all", "direct");
 
 describe("loadBuiltinAgents", () => {
-	it("defines read-only researcher and write-capable worker leaf contracts", () => {
+	it("defines read-only researcher and verifier plus a write-capable worker leaf contract", () => {
 		const agents = loadBuiltinAgents();
-		assert.deepEqual(agents.map((agent) => agent.name), ["researcher", "worker"]);
-		const [researcher, worker] = agents;
-		assert.ok(researcher && worker);
+		assert.deepEqual(agents.map((agent) => agent.name), ["researcher", "worker", "verifier"]);
+		const [researcher, worker, verifier] = agents;
+		assert.ok(researcher && worker && verifier);
 		for (const agent of agents) {
 			assert.equal(agent.model, undefined);
 			assert.equal(agent.tools, undefined);
@@ -46,7 +46,10 @@ describe("loadBuiltinAgents", () => {
 		assert.match(worker.systemPrompt, /Never claim a check passed without running it on the final code/u);
 		assert.match(worker.systemPrompt, /^Status: done, partial, or blocked[\s\S]*^Changes: [\s\S]*^Checks: /mu);
 		assert.match(worker.systemPrompt, /do not paste raw diffs.*under ~80 lines/u);
-	});
+
+		assert.doesNotMatch(verifier.systemPrompt, /script tool/u);
+		assert.match(verifier.systemPrompt, /Stay read-only/u);
+		assert.match(verifier.systemPrompt, /^Verdict: approved, or changes requested\.[\s\S]*^Findings: [\s\S]*^Unchecked: /mu);
 });
 
 describe("resolveAgentTools", () => {
@@ -123,14 +126,13 @@ describe("resolveAgentTools", () => {
 		const agent = loadBuiltinAgents().find((entry) => entry.name === "worker");
 		const researcher = loadBuiltinAgents().find((entry) => entry.name === "researcher");
 		assert.ok(agent && researcher);
-		assert.deepEqual(resolveAgentTools(agent, ["read", "powershell", "codemode", "edit", "subagent", "subagent_status", "subagent_message", "swarm", "swarm_post", "swarm_board", "swarm_spawn"], [CODEMODE]).tools,
+		assert.deepEqual(resolveAgentTools(agent, ["read", "powershell", "codemode", "edit", "subagent", "subagent_status", "subagent_message"], [CODEMODE]).tools,
 			["read", "powershell", "codemode", "edit", "grep", "find", "ls"]);
-		assert.deepEqual(resolveAgentTools(researcher, ["read", "swarm", "swarm_post", "swarm_board", "swarm_spawn"], [
-			tool("swarm", { readOnlyHint: true }),
-			tool("swarm_board", { readOnlyHint: true }),
-			tool("swarm_post", { readOnlyHint: false }),
-			tool("swarm_spawn", { readOnlyHint: false }),
-		]).tools, ["read", "grep", "find", "ls"]);
+		const verifier = loadBuiltinAgents().find((entry) => entry.name === "verifier")!;
+		for (const ro of [researcher, verifier]) {
+			assert.deepEqual(resolveAgentTools(ro, ["read", "edit", "bash", "subagent_message"], [tool("bash", { readOnlyHint: false })]).tools, ["read", "grep", "find", "ls"], `${ro.name} keeps only read-only tools`);
+		}
+	});
 	});
 
 	it("hands a read-only role the script-only read-only tools the session can reach", () => {

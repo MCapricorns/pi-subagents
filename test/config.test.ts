@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import {
-	BUILTIN_AGENT_NAMES, DEFAULT_CONFIG, DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_RESULT_LINES,
+	BUILTIN_AGENT_NAMES, DEFAULT_CONFIG, DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_RESULT_LINES, FOLLOW_WORKER_MODEL,
 	initializeConfig, loadConfig, normalizeConfig, updateConfig,
 } from "../src/core/config.ts";
 
@@ -17,8 +17,9 @@ async function fixture(t: TestContext) {
 
 describe("worker configuration", () => {
 	it("ships implementation and read-only research with independent default settings", () => {
-		assert.deepEqual(BUILTIN_AGENT_NAMES, ["researcher", "worker"]);
-		assert.deepEqual(DEFAULT_CONFIG, { version: 2, researcher: { thinking: "medium" }, worker: { thinking: "medium" } });
+		assert.deepEqual(BUILTIN_AGENT_NAMES, ["researcher", "worker", "verifier"]);
+		assert.deepEqual(DEFAULT_CONFIG, { version: 2, researcher: { thinking: "medium" }, worker: { thinking: "medium" }, verifier: { model: FOLLOW_WORKER_MODEL } }, "the verifier omits thinking so it always runs its model's strongest level");
+		assert.deepEqual(DEFAULT_CONFIG.verifier, normalizeConfig(undefined).verifier, "verifier defaults to Worker's model at its strongest thinking");
 		assert.equal(DEFAULT_MAX_RESULT_LINES, 120);
 		assert.equal(DEFAULT_IDLE_TIMEOUT_SEC, 1800);
 	});
@@ -141,7 +142,7 @@ describe("worker configuration", () => {
 		assert.equal(await initializeConfig(path), undefined);
 		assert.equal(await readFile(path, "utf8"), badThinking);
 		assert.equal(await initializeConfig(path, { repair: true }), "repaired");
-		assert.deepEqual(await loadConfig(path), { version: 2, researcher: { model: "test/search", thinking: "medium" }, worker: { model: "test/worker", thinking: "medium" } });
+		assert.deepEqual(await loadConfig(path), { ...DEFAULT_CONFIG, researcher: { model: "test/search", thinking: "medium" }, worker: { model: "test/worker", thinking: "medium" } });
 	});
 
 	it("repairs a broken file only when setup asks, keeping every valid field", async (t) => {
@@ -189,12 +190,15 @@ describe("worker configuration", () => {
 		await assert.rejects(loadConfig(path));
 	});
 
-	it("validates, normalizes, and repairs optional verifier settings fail-closed", async (t) => {
+	it("validates, normalizes, and repairs verifier settings fail-closed", async (t) => {
 		const { path } = await fixture(t);
-		assert.deepEqual(normalizeConfig({ ...DEFAULT_CONFIG, verifier: {} }), DEFAULT_CONFIG, "empty verifier block is omitted");
+		// An empty or missing verifier block falls back to the role default: follow worker at the strongest thinking level.
+		assert.deepEqual(normalizeConfig({ ...DEFAULT_CONFIG, verifier: {} }), DEFAULT_CONFIG, "empty verifier block means follow worker");
+		assert.deepEqual(normalizeConfig({ version: 2, researcher: { thinking: "medium" }, worker: { thinking: "medium" } }), DEFAULT_CONFIG, "a two-role config gains the verifier default");
 		assert.deepEqual(
 			normalizeConfig({ ...DEFAULT_CONFIG, verifier: { model: "main", thinking: "xhigh" } }),
 			{ ...DEFAULT_CONFIG, verifier: { model: "main", thinking: "xhigh" } },
+			'"main" is the legacy follow-main spelling and is kept as such',
 		);
 		assert.deepEqual(
 			normalizeConfig({ ...DEFAULT_CONFIG, verifier: { model: " test/strong " } }),
@@ -207,11 +211,11 @@ describe("worker configuration", () => {
 		await writeFile(path, JSON.stringify({ ...DEFAULT_CONFIG, verifier: { model: "bad-ref", thinking: "high" } }));
 		await assert.rejects(loadConfig(path), /Invalid verifier\.model/u);
 		assert.equal(await initializeConfig(path, { repair: true }), "repaired");
-		assert.deepEqual(await loadConfig(path), { ...DEFAULT_CONFIG, verifier: { thinking: "high" } });
+		assert.deepEqual(await loadConfig(path), { ...DEFAULT_CONFIG, verifier: { model: FOLLOW_WORKER_MODEL, thinking: "high" } }, "an invalid model falls back to follow worker while the saved thinking is kept");
 
 		await writeFile(path, JSON.stringify({ ...DEFAULT_CONFIG, verifier: { model: "test/strong", thinking: "turbo" } }));
 		await assert.rejects(loadConfig(path), /Invalid verifier\.thinking/u);
 		assert.equal(await initializeConfig(path, { repair: true }), "repaired");
-		assert.deepEqual(await loadConfig(path), { ...DEFAULT_CONFIG, verifier: { model: "test/strong" } });
+		assert.deepEqual(await loadConfig(path), { ...DEFAULT_CONFIG, verifier: { model: "test/strong" } }, "an invalid thinking falls back to the strongest level");
 	});
 });
