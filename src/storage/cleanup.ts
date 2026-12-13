@@ -7,9 +7,8 @@ import {
 	ensureSafeSubagentsRoot, dirMtimeWithFiles, errorMessage, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, hasForeignLiveActiveLock,
 	hasLiveActiveLock, hasLiveManifestLock, ignore, isCanonicalAbsolute, isMissingPathError, isPathInside,
 	isTempOwnerAlive, listProjectDirs, managedRecoveryGroup, overlapsAnyPath, probeTrustedStorageRoot, PROJECT_SUBDIR_SET,
-	pruneEmptyProjectDirs, readPlainDirEntries, readTempOwnerMarker, readVersionedManifest, removeSessionArtifact, resolveSessionArtifactPath, samePath, SESSION_DIR_PREFIX, sweepProjectDurableDirs,
-	sweepProjectResultArtifacts, sweepProjectTempDirs, withExistingManifestMutation, withManifestMutation,
-	WORKTREE_DIR_PREFIX, writeVersionedManifest,
+	pruneEmptyProjectDirs, readPlainDirEntries, readTempOwnerMarker, readVersionedManifest, resolveSessionArtifactPath, samePath, SESSION_DIR_PREFIX, sweepProjectDurableDirs,
+	sweepProjectResultArtifacts, sweepProjectTempDirs, withExistingManifestMutation, withManifestMutation, writeVersionedManifest,
 } from "./fs.ts";
 import { removeWorktreeGroup, type WorktreeFinalization } from "./git.ts";
 
@@ -20,15 +19,11 @@ const PROJECT_BUDGET = 256 * 1024 * 1024, TOTAL_BUDGET = 512 * 1024 * 1024;
 let lastAutomaticCleanupAt = 0;
 
 export interface RecoveryRecord { durableId: string; runId: number; createdAt: number; integrated: boolean; originalRoot?: string; worktreePath?: string; patchPath?: string; error?: string }
-interface ProjectUsage { path: string; bytes: number; sessions: number; worktrees: number }
-export interface CleanupUsage { projects: ProjectUsage[]; totalBytes: number }
-export interface CleanupResult { before: CleanupUsage; after: CleanupUsage; freedBytes: number; removedProjects: string[] }
-interface CleanupThreadLike { cwd: string; state: string; lifecycleOperation?: string; sessionDir?: string; sessionId?: string; worktree?: { tempDir?: string }; lastResult?: { resultFile?: string } }
+interface CleanupThreadLike { cwd: string; state: string; lifecycleOperation?: string; sessionDir?: string; sessionId?: string; worktree?: { tempDir?: string } }
 export interface CleanupRuntime { threads: ReadonlyMap<unknown, CleanupThreadLike>; resultFiles?: Set<string>; sessionDirs?: ReadonlySet<string> }
 
 const bestEffort = (fn: () => void) => { try { fn(); } catch {} };
 const isActive = (t: CleanupThreadLike) => t.lifecycleOperation !== undefined || t.state === "queued" || t.state === "running" || t.state === "interrupting";
-const isSettled = (t: CleanupThreadLike) => (t.state === "completed" || t.state === "failed" || t.state === "stopped") && t.lifecycleOperation === undefined;
 const pathExistsFailClosed = (p: string) => { try { lstatSync(p); return true; } catch (e) { return !isMissingPathError(e); } };
 
 // --- Recovery manifest ---
@@ -186,22 +181,6 @@ function directoryBytes(path: string): number {
 	}
 	return total;
 }
-const summarizeUsage = (projects: ProjectUsage[]): CleanupUsage => { const sorted = [...projects].sort((a, b) => b.bytes - a.bytes); return { projects: sorted, totalBytes: sorted.reduce((s, p) => s + p.bytes, 0) }; };
-export const measureDurableUsage = (root: string): CleanupUsage => summarizeUsage(listProjectDirs(root).map((path) => ({
-	path, bytes: directoryBytes(path),
-	sessions: (readPlainDirEntries(join(path, "sessions")) ?? []).filter((e) => !e.isSymbolicLink() && ((e.isDirectory() && e.name.startsWith(SESSION_DIR_PREFIX)) || (e.isFile() && e.name.endsWith(".jsonl")))).length,
-	worktrees: (readPlainDirEntries(join(path, "worktrees")) ?? []).filter((e) => e.isDirectory() && !e.isSymbolicLink() && e.name.startsWith(WORKTREE_DIR_PREFIX)).length,
-})));
-export function measureStorageUsage(cfg: string): CleanupUsage {
-	const a = getSubagentsRoot(cfg), l = getLegacySubagentsRoot(cfg);
-	return summarizeUsage((samePath(a, l) ? [a] : [a, l]).flatMap((r) => measureDurableUsage(r).projects));
-}
-export function formatBytes(bytes: number): string {
-	if (bytes < 1024) return bytes + " B";
-	const units = ["KB", "MB", "GB", "TB"]; let v = bytes / 1024, u = 0;
-	while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
-	return v.toFixed(v >= 10 ? 0 : 1) + " " + units[u];
-}
 
 // --- Unified fail-closed cleanup sweeps ---
 const sweepManagedRoot = (root: string, now: number, keep?: (p: string) => boolean, keepRes?: (p: string) => boolean, bestEffortOnly = false) => {
@@ -278,29 +257,6 @@ async function collectClaimed(cfg: string, now: number): Promise<Set<string>> {
 	return referencedRecoveryPaths(cfg, recs);
 }
 
-export async function runStorageCleanup(cfg: string, opts: { now?: number; runtime?: CleanupRuntime } = {}): Promise<CleanupResult> {
-	const now = opts.now ?? Date.now(), root = getSubagentsRoot(cfg), before = measureStorageUsage(cfg);
-	const claimed = await collectClaimed(cfg, now), keep = (p: string) => overlapsAnyPath(p, opts.runtime ? protectedPathsOf(opts.runtime, claimed) : [...claimed]);
-	const protRes = new Set<string>(), settled: CleanupThreadLike[] = [];
-	for (const t of opts.runtime?.threads.values() ?? []) if (isSettled(t)) settled.push(t); else if (t.lastResult?.resultFile) protRes.add(t.lastResult.resultFile);
-	sweepManagedRoot(root, now, keep, (p) => keep(p) || protRes.has(p));
-	if (opts.runtime) {
-		const dels: Array<Promise<void>> = [], seen = new Set<string>();
-		const queueRm = (f: string) => { if (!seen.has(f)) { seen.add(f); dels.push(rm(f, { force: true }).then(() => { opts.runtime?.resultFiles?.delete(f); }).catch(ignore)); } };
-		for (const t of settled) {
-			const art = resolveSessionArtifactPath(t.sessionDir, t.sessionId);
-			if (t.sessionDir && (!art || !keep(art))) try { removeSessionArtifact(t.sessionDir, t.sessionId); } catch {}
-			if (t.lastResult?.resultFile && !keep(t.lastResult.resultFile)) queueRm(t.lastResult.resultFile);
-		}
-		for (const f of opts.runtime.resultFiles ?? []) if (!protRes.has(f) && !keep(f)) queueRm(f);
-		if (dels.length) await Promise.all(dels);
-		await reclaimWithinBudgets(root, keep, now, PROJECT_BUDGET, TOTAL_BUDGET);
-	}
-	const removedProjects = await pruneInactiveProjects(cfg, root, protRes.size ? new Set([...claimed, ...protRes]) : claimed, opts.runtime ? activeProjectDirs(cfg, opts.runtime) : undefined, now);
-	cleanupLegacySubagentsRoot(cfg, now);
-	const after = measureStorageUsage(cfg);
-	return { before, after, freedBytes: Math.max(0, before.totalBytes - after.totalBytes), removedProjects };
-}
 export async function runAutomaticCleanup(rt: { configPath: string } & CleanupRuntime, opts: { now?: number; budgetBytes?: number; totalBudgetBytes?: number; force?: boolean } = {}): Promise<{ freedBytes: number; skipped: boolean }> {
 	const now = opts.now ?? Date.now();
 	if (!opts.force && now - lastAutomaticCleanupAt < AUTO_INTERVAL_MS) return { freedBytes: 0, skipped: true };

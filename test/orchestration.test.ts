@@ -70,7 +70,7 @@ it("upgrades old settings silently and installs live orchestration without chang
 	assert.deepEqual(await loadConfig(configPath), DEFAULT_CONFIG);
 	assert.ok(notices.every((message) => !/subagents-setup|pi-subagents\.json/u.test(message)), "an older release's settings file is upgraded in place without announcing it");
 	assert.equal(await readFile(evidence, "utf8"), "preserved evidence");
-	assert.deepEqual(commands, ["subagents-setup", "subagents-doctor", "subagents-cleanup", "subagents-stop"]);
+	assert.deepEqual(commands, ["subagents-setup"]);
 	assert.deepEqual(shortcuts, ["alt+s"]);
 
 	const before = handlers.get("before_agent_start")![0]!;

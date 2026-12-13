@@ -7,11 +7,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { describe, it, mock } from "node:test";
-import { getProjectRoot, getSubagentsRoot, TEMP_OWNER_FILE_NAME, withManifestMutation } from "../src/storage/fs.ts";
+import { getProjectRoot, getSubagentsRoot, listProjectDirs, TEMP_OWNER_FILE_NAME, withManifestMutation } from "../src/storage/fs.ts";
 import {
 	announceRecoveryRecords,
 	getRecoveryManifestPath,
-	measureDurableUsage,
 	persistRecoveryRecords,
 	PROJECT_ROOT_MAX_AGE_MS,
 	pruneStaleProjectRoots,
@@ -207,7 +206,8 @@ describe("recovery lock isolation", () => {
 			const path = getRecoveryManifestPath(configPath);
 			const lockDir = `${path}.lock`;
 			await withManifestMutation(path, async () => {
-				assert.deepEqual(measureDurableUsage(getSubagentsRoot(configPath)).projects, []);
+				// listProjectDirs is what filters the held lock directory out, so the listing itself is asserted here.
+				assert.deepEqual(listProjectDirs(getSubagentsRoot(configPath)), []);
 			});
 			assert.equal(existsSync(lockDir), false, "successful mutation must release the root lock");
 			await withManifestMutation(path, async () => undefined);

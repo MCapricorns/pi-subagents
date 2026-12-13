@@ -3,16 +3,15 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { Text } from "@earendil-works/pi-tui";
 import { createDispatchCore } from "./src/agents/dispatcher.ts";
 import { registerLeaseGuardHooks } from "./src/agents/guard.ts";
-import { buildOrchestrationSection, installDelegationSections, isLiveThread, statusDisplayState } from "./src/agents/roles.ts";
+import { buildOrchestrationSection, installDelegationSections, isLiveThread } from "./src/agents/roles.ts";
 import { currentSubagentDepth } from "./src/agents/runner.ts";
-import { createRuntime, formatRuntimeCompletionBlock, isSettlingThread, parseExactRunId, registerCancellationHooks, stopThreads, type SubagentThread } from "./src/agents/runtime.ts";
+import { createRuntime, formatRuntimeCompletionBlock, isSettlingThread, registerCancellationHooks, stopThreads, type SubagentThread } from "./src/agents/runtime.ts";
 import { defaultIsolationMode, registerLookupTools, registerSubagentTool, sendSubagentMessage } from "./src/agents/tools.ts";
 import { loadBuiltinAgents } from "./src/agents/roles.ts";
 import { availableModelsInScope, buildModelPickerItems, CURRENT_MAIN_MODEL, currentModelRef, FOLLOW_WORKER_MODEL, getConfigPath, loadConfig, resolveRoleModel, supportedThinkingLevels, THINKING_LEVELS, type ModelPickerItem, type ThinkingLevel } from "./src/core/config.ts";
 import { cleanDisplayText, formatRetainedWorktreeNote, getResultOutput, monitor, plural } from "./src/core/monitor.ts";
-import { formatBytes, measureStorageUsage, runStartupCleanup, runStorageCleanup } from "./src/storage/cleanup.ts";
-import { errorMessage, getSubagentsRoot } from "./src/storage/fs.ts";
-import { runDoctor } from "./src/ui/doctor.ts";
+import { runStartupCleanup } from "./src/storage/cleanup.ts";
+import { errorMessage } from "./src/storage/fs.ts";
 import { buildMentionSuggestions, LEADING_TOKEN_RE, parseDirectMention } from "./src/ui/mentions.ts";
 import { openSubagentsPanel, readResultPreview, type SubagentsPanelActions } from "./src/ui/panel.ts";
 import { runSetup } from "./src/ui/setup.ts";
@@ -130,47 +129,6 @@ export default function (pi: ExtensionAPI): void {
 	});
 	pi.registerShortcut?.("alt+s", { description: "Open the subagents panel: pick a model, then continue, steer, or start a run", handler: async (ctx) => { await openSubagentsPanel(ctx, runtime, panelActions(ctx)); } });
 	pi.registerCommand("subagents-setup", { description: "Configure Researcher, Worker, and Verifier models and thinking levels", handler: async (_a, ctx) => { await runSetup(ctx, configPath); } });
-	pi.registerCommand("subagents-doctor", {
-		description: "Inspect pi-subagents config, model availability, Git worktree readiness, and storage health",
-		handler: async (_a, ctx) => { const report = await runDoctor(ctx, runtime); ctx.ui.notify(report.text, report.level); },
-	});
-	pi.registerCommand("subagents-cleanup", {
-		description: "Report and reclaim pi-subagents storage; /subagents-cleanup dry-run only reports",
-		handler: async (args, ctx) => {
-			const mode = args.trim();
-			if (mode && mode !== "dry-run") return void ctx.ui.notify(`pi-subagents cleanup: unknown argument "${mode}"; nothing was deleted. Use /subagents-cleanup or /subagents-cleanup dry-run.`, "warning");
-			if (mode === "dry-run") {
-				const u = measureStorageUsage(configPath), detail = u.projects.slice(0, 5).map((p) => `${p.path.split(/[\\/]/u).at(-1)} ${formatBytes(p.bytes)} (${plural(p.sessions, "session")}, ${plural(p.worktrees, "worktree")})`);
-				return void ctx.ui.notify(`pi-subagents storage (${getSubagentsRoot(configPath)}): ${formatBytes(u.totalBytes)} in ${plural(u.projects.length, "project")}${detail.length ? " · " + detail.join(" · ") : ""}.${u.totalBytes > 0 ? " Run /subagents-cleanup to reclaim old artifacts." : ""}`, "info");
-			}
-			try {
-				const r = await runStorageCleanup(configPath, { runtime });
-				if (!r.freedBytes && !r.removedProjects.length) return void ctx.ui.notify(`pi-subagents cleanup: nothing to reclaim (${formatBytes(r.after.totalBytes)} in active/retained storage).`, "info");
-				ctx.ui.notify(`pi-subagents cleanup: ${[`freed ${formatBytes(r.freedBytes)} (${formatBytes(r.before.totalBytes)} → ${formatBytes(r.after.totalBytes)})`, ...(r.removedProjects.length ? [`removed ${plural(r.removedProjects.length, "idle project root")}`] : []), "kept every referenced artifact"].join("; ")}.`, "info");
-			} catch (error) { ctx.ui.notify(`pi-subagents cleanup aborted without deleting artifacts: ${errorMessage(error)}`, "error"); }
-		},
-	});
-	pi.registerCommand("subagents-stop", {
-		description: "Stop active subagent runs immediately (/subagents-stop [id|all])",
-		handler: async (args, ctx) => {
-			if (!runtime.sessionActive) return;
-			const trimmed = args.trim(), stoppable = (t: SubagentThread) => isLiveThread(t) && !isSettlingThread(t);
-			let targets: number[];
-			if (!trimmed || trimmed.toLowerCase() === "all") {
-				targets = [...runtime.threads.values()].filter(stoppable).map((t) => t.id);
-				if (!targets.length) return void ctx.ui.notify("No active subagent runs to stop.", "info");
-			} else {
-				const id = parseExactRunId(trimmed); if (id === undefined) return void ctx.ui.notify(`Invalid run id "${trimmed}". Use /subagents-stop, /subagents-stop all, or /subagents-stop <id>.`, "warning");
-				const t = runtime.threads.get(id); if (!t) return void ctx.ui.notify(`No subagent run matches #${id}.`, "warning");
-				if (!stoppable(t)) return void ctx.ui.notify(`Run #${id} is already ${statusDisplayState(t)}.`, "info");
-				targets = [id];
-			}
-			const res = await stopThreads(runtime, targets, "Stopped by /subagents-stop.");
-			if (!runtime.sessionActive) return;
-			if (!res.stopped.length) return void ctx.ui.notify("No active subagent runs remained to stop.", "info");
-			ctx.ui.notify(reportStopped(res, "with /subagents-stop", ctx), formatRetainedWorktreeNote(res.retainedIntegration, res.recoveryPaths) ? "warning" : "info");
-		},
-	});
 
 	pi.on("session_start", async (_e, ctx) => {
 		installAutocompleteProvider(ctx, runtime);

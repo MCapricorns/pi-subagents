@@ -12,10 +12,7 @@ import { RunControl } from "../src/agents/runner.ts";
 import { createRuntime, stopThreads, type SubagentThread } from "../src/agents/runtime.ts";
 import { DEFAULT_CONFIG, resolveDispatchModelRoute } from "../src/core/config.ts";
 import { MonitorStore, monitor, summarizeRoleSpend } from "../src/core/monitor.ts";
-import { getRecoveryManifestPath } from "../src/storage/cleanup.ts";
 import { getSubagentsRoot } from "../src/storage/fs.ts";
-import { BackgroundTaskQueue } from "../src/agents/runner.ts";
-import { runDoctor } from "../src/ui/doctor.ts";
 import { buildMentionSuggestions, parseDirectMention } from "../src/ui/mentions.ts";
 import { SubagentsPanelComponent, type SubagentsPanelActions } from "../src/ui/panel.ts";
 
@@ -89,54 +86,6 @@ describe("direct @mention routing and autocomplete", () => {
 		assert.deepEqual(buildMentionSuggestions("@6", threads).map((s) => s.value), ["@6"]);
 		assert.match(suggestions[1]!.description ?? "", /follow-up · researcher · completed/u);
 		assert.deepEqual(buildMentionSuggestions("@z", threads), []);
-	});
-});
-
-describe("/subagents-doctor diagnostics", () => {
-	it("reports healthy config, model routing, Git worktree readiness, storage, and flags corrupt config/recovery", async (t) => {
-		const root = await mkdtemp(join(tmpdir(), "pi-doctor-"));
-		const configPath = join(root, "pi-subagents.json");
-		const subagentsRoot = getSubagentsRoot(configPath);
-		t.after(async () => {
-			await rm(subagentsRoot, { recursive: true, force: true });
-			await rm(root, { recursive: true, force: true });
-		});
-		await writeFile(configPath, JSON.stringify(DEFAULT_CONFIG), "utf8");
-
-		const main = makeModel("anthropic", "claude-sonnet");
-				const ctx = { cwd: process.cwd(), model: main, scopedModels: [], modelRegistry: { getAvailable: () => [main] } } as unknown as ExtensionContext;
-
-		const backgroundQueue = new BackgroundTaskQueue();
-		t.after(() => backgroundQueue.cancelAll());
-		const healthy = await runDoctor(ctx, { configPath, threads: new Map(), backgroundQueue });
-		assert.equal(healthy.level, "info", healthy.text);
-		assert.match(healthy.text, /✓ Config: .*\(v3, maxConcurrent 8\)/u, "the config line reports the stored limit");
-		assert.match(healthy.text, /✓ Runtime: slots 8\/8 free/u, "the runtime line reports the scheduler's capacity");
-		assert.match(healthy.text, /✓ researcher: anthropic\/claude-sonnet/u);
-		assert.match(healthy.text, /✓ verifier: anthropic\/claude-sonnet \(follows worker\)/u);
-		assert.match(healthy.text, /✓ Git worktree: ready/u);
-		assert.match(healthy.text, /✓ Recovery: clean/u);
-		assert.doesNotMatch(healthy.text, /swarm/iu);
-
-		// Non-Git cwd triggers warning about auto shared fallback.
-		const nonGit = await runDoctor({ ...ctx, cwd: root }, { configPath, threads: new Map(), backgroundQueue });
-		assert.equal(nonGit.level, "warning");
-		assert.match(nonGit.text, /⚠ Git worktree: unavailable/u);
-
-		// Corrupt recovery manifest surfaces error level without deleting anything.
-		const recPath = getRecoveryManifestPath(configPath);
-		await mkdir(getSubagentsRoot(configPath), { recursive: true });
-		await writeFile(recPath, JSON.stringify({ version: 1, records: [null] }), "utf8");
-		const corruptRec = await runDoctor(ctx, { configPath, threads: new Map(), backgroundQueue });
-		assert.equal(corruptRec.level, "error");
-		assert.match(corruptRec.text, /✗ Recovery:/u);
-		await rm(recPath, { force: true });
-
-		// Corrupt config surfaces error level.
-		await writeFile(configPath, "{broken", "utf8");
-		const badCfg = await runDoctor(ctx, { configPath, threads: new Map(), backgroundQueue });
-		assert.equal(badCfg.level, "error");
-		assert.match(badCfg.text, /✗ Config:/u);
 	});
 });
 
@@ -321,12 +270,8 @@ describe("audit regressions and pi.events lifecycle bus", () => {
 		});
 		registerExtension(pi);
 
-		assert.deepEqual([...commands.keys()].sort(), ["subagents-cleanup", "subagents-doctor", "subagents-setup", "subagents-stop"]);
-		const notices: Array<{ msg: string; level: string }> = [];
-		const ctx = { cwd: root, hasUI: false, mode: "print", scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: (msg: string, level: string) => notices.push({ msg, level }) } };
-		await commands.get("subagents-doctor")!("", ctx);
-		assert.match(notices.at(-1)!.msg, /pi-subagents doctor/u);
-
+		assert.deepEqual([...commands.keys()], ["subagents-setup"]);
+		const ctx = { cwd: root, hasUI: false, mode: "print", scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: () => undefined } };
 		const res = await inputHandlers[0]!({ text: "@main explain this", source: "interactive" }, ctx);
 		assert.deepEqual(res, { action: "transform", text: "explain this" });
 	});

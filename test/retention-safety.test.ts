@@ -13,7 +13,6 @@ import {
 	RECOVERY_RECORD_MAX_AGE_MS,
 	runAutomaticCleanup,
 	runStartupCleanup,
-	runStorageCleanup,
 } from "../src/storage/cleanup.ts";
 
 async function fixture(run: (configPath: string, cwd: string) => Promise<void>): Promise<void> {
@@ -70,7 +69,6 @@ describe("retention preserves uncertain recovery references", () => {
 				}
 				try {
 					assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true, budgetBytes: 0 })).skipped, true, failure);
-					await assert.rejects(runStorageCleanup(configPath));
 					await runStartupCleanup({ configPath, threads: new Map() });
 					assert.equal(await originalRead(path, "utf8"), bytes, "an unavailable manifest is never rewritten as empty");
 					assert.equal(existsSync(join(retained, "2026_retained.jsonl")), true);
@@ -100,7 +98,8 @@ describe("retention preserves uncertain recovery references", () => {
 				const bytes = JSON.stringify({ version: 1, records: [record] });
 				await writeFile(path, bytes);
 				assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true, budgetBytes: 0 })).skipped, true);
-				await assert.rejects(runStorageCleanup(configPath), (error: Error) => {
+				// The automatic paths only skip; the message that names the manifest comes from the manifest read the startup announcement surfaces.
+				await assert.rejects(readRecoveryRecords(configPath), (error: Error) => {
 					assert.match(error.message, /runId and createdAt must be valid numbers/u);
 					assert.ok(error.message.includes(path), "names the manifest the user must repair");
 					return true;
@@ -129,7 +128,7 @@ describe("retention preserves uncertain recovery references", () => {
 			});
 			syncBuiltinESMExports();
 			try {
-				await runStorageCleanup(configPath);
+				assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, false);
 				assert.equal(existsSync(join(group, "changes.patch")), true, "a failed deletion keeps its artifacts protected in the same round");
 				assert.equal((await readRecoveryRecords(configPath)).length, 1, "the failed deletion stays in the manifest");
 			} finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
@@ -166,9 +165,7 @@ describe("retention and live ownership", () => {
 		await fixture(async (configPath, cwd) => {
 			const retained = await session(configPath, cwd, process.ppid);
 			age([join(retained, "owner.json"), join(retained, "2026_retained.jsonl"), retained], 4 * 24 * 60 * 60_000);
-			await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true, budgetBytes: 0 });
-			assert.equal(existsSync(retained), true);
-			await runStorageCleanup(configPath);
+			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true, budgetBytes: 0 })).skipped, false);
 			assert.equal(existsSync(retained), true);
 		});
 	});
@@ -177,7 +174,7 @@ describe("retention and live ownership", () => {
 		await fixture(async (configPath, cwd) => {
 			const retained = await session(configPath, cwd, process.pid);
 			await rm(join(retained, "2026_retained.jsonl"));
-			await runStorageCleanup(configPath);
+			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, false);
 			assert.equal(existsSync(retained), true);
 		});
 	});

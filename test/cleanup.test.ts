@@ -5,8 +5,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { acquireDirectoryOccupancyLock, createOwnedTempDir, currentBootId, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, isPathInside, managedRecoveryGroup, sweepProjectDurableDirs, sweepProjectTempDirs, withFileLock, writeResultArtifact } from "../src/storage/fs.ts";
-import { announceRecoveryRecords, cleanupLegacySubagentsRoot, formatBytes, getRecoveryManifestPath, measureDurableUsage, measureStorageUsage, noteAutomaticCleanupRun, persistRecoveryRecords, PROJECT_ROOT_MAX_AGE_MS, pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS, runAutomaticCleanup, runStartupCleanup, runStorageCleanup } from "../src/storage/cleanup.ts";
+import { acquireDirectoryOccupancyLock, createOwnedTempDir, currentBootId, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, isPathInside, listProjectDirs, managedRecoveryGroup, probeTrustedStorageRoot, sweepProjectDurableDirs, sweepProjectTempDirs, withFileLock, writeResultArtifact } from "../src/storage/fs.ts";
+import { announceRecoveryRecords, cleanupLegacySubagentsRoot, getRecoveryManifestPath, noteAutomaticCleanupRun, persistRecoveryRecords, PROJECT_ROOT_MAX_AGE_MS, pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS, runAutomaticCleanup, runStartupCleanup } from "../src/storage/cleanup.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { emptyUsage, type SingleResult } from "../src/core/monitor.ts";
 import { RunControl } from "../src/agents/runner.ts";
@@ -28,7 +28,7 @@ async function fixture(run: (configPath: string, cwd: string) => Promise<void>):
 }
 
 describe("storage cleanup", () => {
-	it("reports per-project usage and reclaims dead, unclaimed artifacts", async () => {
+	it("reclaims dead, unclaimed artifacts", async () => {
 		await fixture(async (configPath, cwd) => {
 			const projectRoot = getProjectRoot(configPath, cwd);
 			const session = join(projectRoot, "sessions", "pi-subagent-session-dead");
@@ -43,17 +43,11 @@ describe("storage cleanup", () => {
 			await mkdir(join(projectRoot, "results"), { recursive: true });
 			await writeFile(join(projectRoot, "results", "2100000000000-abcdef-old.md"), "z".repeat(1_024));
 
-			const usage = measureDurableUsage(getSubagentsRoot(configPath));
-			assert.equal(usage.projects.length, 1);
-			assert.ok(usage.projects[0]!.bytes >= 6_000);
-			assert.equal(usage.projects[0]!.sessions, 1);
-			assert.equal(usage.projects[0]!.worktrees, 1);
-
-			const result = await runStorageCleanup(configPath, { now: Date.now() + 30 * 24 * 60 * 60 * 1_000 });
+			const result = await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true, now: Date.now() + 30 * 24 * 60 * 60 * 1_000 });
+			assert.equal(result.skipped, false);
 			assert.equal(existsSync(session), false);
 			assert.equal(existsSync(worktree), false);
 			assert.ok(result.freedBytes > 0);
-			assert.ok(formatBytes(result.freedBytes).length > 0);
 		});
 	});
 
@@ -77,11 +71,11 @@ describe("storage cleanup", () => {
 			const stale = new Date(Date.now() - 5 * 60 * 1_000);
 			utimesSync(lock, stale, stale);
 
-			const result = await runStorageCleanup(configPath);
+			const result = await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true });
+			assert.equal(result.skipped, false);
 			assert.equal(existsSync(manifest), false);
 			assert.equal(existsSync(lock), false);
 			assert.equal(existsSync(transcript), false);
-			assert.ok(result.freedBytes > 0);
 		});
 	});
 
@@ -95,7 +89,7 @@ describe("storage cleanup", () => {
 			await mkdir(lock, { recursive: true });
 			await writeFile(join(lock, `${process.pid}-${currentBootId()}-11111111-1111-1111-1111-111111111111`), "");
 
-			await runStorageCleanup(configPath);
+			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, false);
 			assert.equal(existsSync(manifest), true, "a live lock owner may still be checkpointing");
 			assert.equal(existsSync(lock), true);
 
@@ -103,7 +97,7 @@ describe("storage cleanup", () => {
 			await rm(lock, { recursive: true, force: true });
 			await mkdir(lock, { recursive: true });
 			await writeFile(join(lock, `999999-${currentBootId()}-22222222-2222-2222-2222-222222222222`), "");
-			await runStorageCleanup(configPath);
+			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, false);
 			assert.equal(existsSync(manifest), false);
 			assert.equal(existsSync(lock), false);
 		});
@@ -118,7 +112,7 @@ describe("storage cleanup", () => {
 			const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1_000);
 			utimesSync(stale, old, old);
 
-			await runStorageCleanup(configPath);
+			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, false);
 
 			assert.equal(existsSync(fresh), true);
 			assert.equal(existsSync(stale), false);
@@ -137,13 +131,12 @@ describe("storage cleanup", () => {
 			await mkdir(root, { recursive: true });
 			await symlink(sessions, join(root, "sessions"), "junction");
 			const now = Date.now() + 3_600_000;
-			await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true, now, budgetBytes: 0 });
-			await runStorageCleanup(configPath, { now });
+			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true, now, budgetBytes: 0 })).skipped, false);
 			assert.equal(existsSync(transcript), true);
 		});
 	});
 
-	it("reclaims expired settled sessions of the current process when given runtime", async () => {
+	it("reclaims expired settled sessions of the current process and prunes the emptied project root", async () => {
 		await fixture(async (configPath, cwd) => {
 			const projectRoot = getProjectRoot(configPath, cwd);
 			const session = join(projectRoot, "sessions", "pi-subagent-session-current-expired");
@@ -153,7 +146,8 @@ describe("storage cleanup", () => {
 			const old = new Date(Date.now() - 45 * 60_000);
 			for (const path of [join(session, "owner.json"), join(session, "transcript.jsonl"), session]) utimesSync(path, old, old);
 
-			const result = await runStorageCleanup(configPath, { runtime: { threads: new Map() } });
+			const result = await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true });
+			assert.equal(result.skipped, false);
 			assert.equal(existsSync(session), false);
 			assert.equal(existsSync(projectRoot), false, "empty project root is removed after its last container empties");
 			assert.ok(result.freedBytes >= 2_048);
@@ -288,7 +282,6 @@ describe("automatic cleanup", () => {
 			const oldDate = new Date(Date.now() - 48 * 60 * 60 * 1_000);
 			utimesSync(oldFile, oldDate, oldDate);
 
-			assert.ok(measureStorageUsage(configPath).totalBytes > 0);
 			const freed = cleanupLegacySubagentsRoot(configPath);
 			assert.ok(freed > 0);
 			assert.equal(existsSync(legacyRoot), false, "drained legacy root is removed completely");
@@ -372,7 +365,7 @@ describe("automatic cleanup", () => {
 		});
 	});
 
-	it("expires abandoned recovery records after RECOVERY_RECORD_MAX_AGE_MS and immediately reclaims settled sessions on manual cleanup", async () => {
+	it("expires abandoned recovery records after RECOVERY_RECORD_MAX_AGE_MS", async () => {
 		await fixture(async (configPath, cwd) => {
 			const group = join(getProjectRoot(configPath, cwd), "worktrees", "pi-subagent-worktree-expired");
 			await mkdir(join(group, "worktree"), { recursive: true });
@@ -390,26 +383,6 @@ describe("automatic cleanup", () => {
 			await pruneRecoveryRecords(configPath);
 			assert.deepEqual(await readRecoveryRecords(configPath), []);
 			assert.equal(existsSync(group), false, "expired recovery worktree group is removed");
-
-			// Explicit /subagents-cleanup reclaims a freshly settled thread's session immediately,
-			// while keeping a running thread's session intact.
-			const settledSession = join(getProjectRoot(configPath, cwd), "sessions", "pi-subagent-session-just-settled");
-			const runningSession = join(getProjectRoot(configPath, cwd), "sessions", "pi-subagent-session-running");
-			await mkdir(settledSession, { recursive: true });
-			await mkdir(runningSession, { recursive: true });
-			await writeFile(join(settledSession, "transcript.jsonl"), "s".repeat(1_024));
-			await writeFile(join(runningSession, "transcript.jsonl"), "r".repeat(1_024));
-			const result = await runStorageCleanup(configPath, {
-				runtime: {
-					threads: new Map<number, SubagentThread>([
-						[1, thread(1, "completed", settledSession)],
-						[2, thread(2, "running", runningSession)],
-					]),
-				},
-			});
-			assert.equal(existsSync(settledSession), false, "explicit cleanup reclaims freshly settled session");
-			assert.equal(existsSync(runningSession), true, "running session stays protected");
-			assert.ok(result.freedBytes >= 1_024);
 		});
 	});
 
@@ -419,9 +392,9 @@ describe("automatic cleanup", () => {
 			await mkdir(join(group, "worktree"), { recursive: true });
 			await writeFile(join(group, "owner.json"), JSON.stringify({ pid: 999_999, createdAt: 0 }));
 			const active = { ...thread(1, "running", join(cwd, "no-session")), worktree: { tempDir: group } } as unknown as SubagentThread;
-			await runStorageCleanup(configPath, { runtime: { threads: new Map([[1, active]]) } });
+			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map([[1, active]]) }, { force: true })).skipped, false);
 			assert.equal(existsSync(group), true, "an active thread's worktree temp dir is protected");
-			await runStorageCleanup(configPath, { runtime: { threads: new Map() } });
+			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, false);
 			assert.equal(existsSync(group), false, "once no run claims it, the dead-owner group is reclaimed");
 		});
 	});
@@ -445,7 +418,7 @@ describe("automatic cleanup", () => {
 			useTmp(alias);
 			assert.notEqual(getSubagentsRoot(configPath), realRoot);
 			assert.equal((await readRecoveryRecords(configPath)).length, 1, "the record survives a read through the alternate spelling");
-			await runStorageCleanup(configPath);
+			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, false);
 			assert.equal(existsSync(join(group, "changes.patch")), true, "cleanup preserves the dead-owner retained worktree under the alternate root spelling");
 			const notices: string[] = [];
 			await announceRecoveryRecords(configPath, { cwd, ui: { notify: (m) => { notices.push(m); } } });
@@ -475,8 +448,9 @@ describe("automatic cleanup", () => {
 			utimesSync(victimFile, oldDate, oldDate);
 			await symlink(externalTarget, getSubagentsRoot(configPath), "junction");
 
-			await assert.rejects(runStorageCleanup(configPath), /untrusted subagents storage root/iu);
+			assert.throws(() => probeTrustedStorageRoot(getSubagentsRoot(configPath)), /untrusted subagents storage root/iu);
 			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, true);
+			await runStartupCleanup({ configPath, threads: new Map() });
 			assert.equal(existsSync(victimFile), true, "symlink target contents must remain untouched");
 			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
 
@@ -486,8 +460,8 @@ describe("automatic cleanup", () => {
 			await writeFile(join(expiredSession, "2026_expired.jsonl"), "expired transcript\n");
 			await writeFile(getRecoveryManifestPath(configPath), "{corrupt");
 
-			await assert.rejects(runStorageCleanup(configPath));
 			assert.equal((await runAutomaticCleanup({ configPath, threads: new Map() }, { force: true })).skipped, true);
+			await runStartupCleanup({ configPath, threads: new Map() });
 			assert.equal(existsSync(expiredSession), true, "expired session stays untouched when recovery manifest is corrupt");
 		});
 	});
@@ -507,9 +481,8 @@ describe("automatic cleanup", () => {
 			utimesSync(runningFile, oldDate, oldDate);
 			utimesSync(settledFile, oldDate, oldDate);
 
-			const usage = measureDurableUsage(getSubagentsRoot(configPath));
-			assert.equal(usage.projects.length, 1);
-			assert.equal(usage.projects[0]!.sessions, 3);
+			assert.equal(listProjectDirs(getSubagentsRoot(configPath)).length, 1);
+			assert.equal(fs.readdirSync(sessionsDir).filter((name) => name.endsWith(".jsonl")).length, 3);
 
 			const pi = {
 				on: () => undefined,
@@ -662,7 +635,7 @@ describe("automatic cleanup", () => {
 		});
 	});
 
-	it("protects current-session resultFiles across automatic sweeps, 100-file pruning, and manual cleanup of active runs", async () => {
+	it("protects current-session resultFiles across automatic sweeps and 100-file pruning", async () => {
 		await fixture(async (configPath, cwd) => {
 			const runtime = createRuntime({ getActiveTools: () => [], getAllTools: () => [], on: () => undefined } as unknown as ExtensionAPI, configPath);
 			const resultsRoot = join(getProjectRoot(configPath, cwd), "results");
@@ -682,20 +655,6 @@ describe("automatic cleanup", () => {
 			}
 			assert.equal(existsSync(protectedResult), true, "100-file cap must not evict current-session resultFiles");
 			assert.equal(existsSync(overflowVictim), false, "100-file cap still evicts older unprotected files");
-
-			const activeResult = writeResultArtifact("active thread result\n", "worker", resultsRoot);
-			const activeThread = thread(1, "running", join(getProjectRoot(configPath, cwd), "sessions", "pi-subagent-session-active"));
-			activeThread.cwd = cwd;
-			activeThread.lastResult = { agent: "worker", task: "active", exitCode: -1, messages: [], stderr: "", usage: emptyUsage(), resultFile: activeResult };
-			runtime.threads.set(1, activeThread);
-			const settledThread = thread(2, "completed", join(getProjectRoot(configPath, cwd), "sessions", "pi-subagent-session-done"));
-			settledThread.cwd = cwd;
-			settledThread.lastResult = { agent: "worker", task: "done", exitCode: 0, messages: [], stderr: "", usage: emptyUsage(), resultFile: protectedResult };
-			runtime.threads.set(2, settledThread);
-
-			await runStorageCleanup(configPath, { now: future, runtime });
-			assert.equal(existsSync(activeResult), true, "/subagents-cleanup keeps non-settled thread result files");
-			assert.equal(existsSync(protectedResult), false, "/subagents-cleanup reclaims settled thread result files");
 			await runtime.shutdown();
 		});
 	});

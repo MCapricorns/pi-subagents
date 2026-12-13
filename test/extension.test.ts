@@ -13,7 +13,7 @@ import { formatSubagentWidgetLines } from "../src/ui/widget.ts";
 
 type CommandHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 
-it("deletes storage only for /subagents-cleanup without an unknown argument", async (t) => {
+it("session start discards a leftover run-recovery manifest, and the result renderer expands saved files only when expanded", async (t) => {
 	const root = await mkdtemp(join(tmpdir(), "pi-subagents-extension-"));
 	const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, depth: process.env.PI_SUBAGENT_DEPTH };
 	process.env.PI_CODING_AGENT_DIR = root;
@@ -48,53 +48,16 @@ it("deletes storage only for /subagents-cleanup without an unknown argument", as
 	});
 	registerExtension(pi);
 
-	// A session whose owner died is exactly what a real cleanup reclaims.
-	const session = join(getProjectRoot(join(root, "pi-subagents.json"), join(root, "project")), "sessions", "pi-subagent-session-dead");
-	await mkdir(session, { recursive: true });
-	await writeFile(join(session, "owner.json"), JSON.stringify({ pid: 999_999, createdAt: 0 }));
-	const notices: Array<{ message: string; level: string }> = [];
-	const ctx = { ui: { notify: (message: string, level: string) => notices.push({ message, level }) } } as unknown as ExtensionCommandContext;
-	const cleanup = commands.get("subagents-cleanup");
-	assert.ok(cleanup);
-
-	await cleanup("--dry-run", ctx);
-	assert.equal(existsSync(session), true);
-	assert.deepEqual(notices.at(-1)?.level, "warning");
-	assert.match(notices.at(-1)!.message, /unknown argument "--dry-run"; nothing was deleted/u);
-
-	await cleanup("dry-run", ctx);
-	assert.equal(existsSync(session), true);
-	assert.match(notices.at(-1)!.message, /^pi-subagents storage \(.*\): .*1 session.*Run \/subagents-cleanup/u);
-
-	await cleanup("", ctx);
-	assert.equal(existsSync(session), false);
-	assert.match(notices.at(-1)!.message, /^pi-subagents cleanup: freed/u);
-
-	await cleanup("", ctx);
-	assert.match(notices.at(-1)!.message, /^pi-subagents cleanup: nothing to reclaim/u);
-
-	const stopCmd = commands.get("subagents-stop");
-	assert.ok(stopCmd);
-	await stopCmd("", ctx);
-	assert.match(notices.at(-1)!.message, /No active subagent runs to stop/u);
-	await stopCmd("abc", ctx);
-	assert.match(notices.at(-1)!.message, /Invalid run id "abc"/u);
-	await stopCmd("#99", ctx);
-	assert.match(notices.at(-1)!.message, /No subagent run matches #99/u);
-
+	// A leftover run-recovery manifest protects nothing now: session start discards it before sweeping.
 	const projectDir = join(root, "project");
 	await mkdir(projectDir, { recursive: true });
 	const configPath = join(root, "pi-subagents.json");
 	const legacyManifest = join(getProjectRoot(configPath, projectDir), "pi-subagents-threads.json");
 	await mkdir(dirname(legacyManifest), { recursive: true });
 	await writeFile(legacyManifest, JSON.stringify({ version: 1, records: [{ durableId: "ext-7", runId: 7 }] }));
-	const startCtx = { cwd: projectDir, hasUI: false, mode: "print", scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: ctx.ui };
+	const startCtx = { cwd: projectDir, hasUI: false, mode: "print", scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: () => undefined } };
 	for (const handler of startHandlers) await handler({}, startCtx);
 	assert.equal(existsSync(legacyManifest), false, "session start discards a leftover run-recovery manifest");
-	await stopCmd("", { ...ctx, cwd: projectDir } as unknown as ExtensionCommandContext);
-	assert.match(notices.at(-1)!.message, /No active subagent runs to stop/u);
-	await stopCmd("#7", { ...ctx, cwd: projectDir } as unknown as ExtensionCommandContext);
-	assert.match(notices.at(-1)!.message, /No subagent run matches #7/u);
 
 	const renderer = renderers.get("subagent-result");
 	assert.ok(renderer);
@@ -230,6 +193,4 @@ it("session_shutdown still shuts the runtime down when the TUI is already gone",
 
 	for (const handler of shutdownHandlers) await handler({}, ctx);
 	assert.deepEqual(monitor.getRuns(), [], "the runtime shut down although disposing the widget threw");
-	await commands.get("subagents-stop")!("abc", ctx);
-	assert.deepEqual(notices, [], "and it is no longer active: tools that need a live session stay silent instead of answering");
 });
