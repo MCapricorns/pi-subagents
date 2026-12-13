@@ -1,5 +1,11 @@
 # Changelog
 
+## 7.0.35
+
+- **The panel shows what a run was really told.** Every message sent to a run after its brief (through `subagent_message`, `@#id` at the prompt, the `Alt+S` panel, or a sibling run) is logged with its time, source, and text (up to 4 KiB), and reported with what was observed rather than what was attempted: `delivered` only once the child echoed the message into its own conversation or accepted the first prompt that carries it (a steer buffered before the run started, or a follow-up), `queued` or `buffered` while it is still waiting, `handled` when an input hook in the child consumed it so that it never reached the model, `unconfirmed` when no acknowledgement or a rewritten echo arrived or the run was stopped before the child could confirm delivery, and `rejected` or `dropped` with the reason. `Alt+S` lists them under the task and counts them on the run row. A delivered message entered the context of the child; whether the model acted on it is not something the extension can see.
+- **One command is left: `/subagents-setup`.** `/subagents-doctor`, `/subagents-cleanup`, and `/subagents-stop` are gone together with the code only they used. Stop a run with `x` in the panel or with `Esc`. Storage is reclaimed automatically at session start, after each run settles, and with each prompt you send (at most once every 5 minutes) under the same fail-closed rules, which are now tested through the automatic cleanup paths.
+- **README rewritten** in the order the extension is used: how it works, install, settings, widget and panel, isolation, storage, events.
+
 ## 7.0.34
 
 - **Run rows show the model's name.** The `Alt+S` run list and the widget above the editor name a model by the last segment of its reference (`muse-ember-1.1` for `magpie/zenmux-builder/meta/muse-ember-1.1`). A row shows the model in full or not at all, so a long reference used to vanish from running rows once the elapsed time made the right column too wide, while the same run still showed it while queued. The detail view and receipts keep the full reference.
