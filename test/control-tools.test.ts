@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import fsPromises, { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import { DEFAULT_CONFIG } from "../src/core/config.ts";
 import { getProjectRoot, getSubagentsRoot } from "../src/storage/fs.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -549,11 +550,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		}
 	});
 
-	it("allows steering an active run at 5/5 capacity and queues a 6th follow-up continuation", async () => {
+	it("allows steering an active run at full capacity and queues a sixth follow-up continuation", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-followup-cap-"));
 		let starts = 0;
 		const core = { setEnvironment() {}, async startBackground() { starts++; return { runId: 90 }; } } as unknown as DispatchCore;
 		const { runtime, tools } = harness(join(root, "config.json"), core);
+		// Five slots come from the settings, so the receipts below must report the configured limit rather than the default.
+		await writeFile(join(root, "config.json"), JSON.stringify({ ...DEFAULT_CONFIG, maxConcurrent: 5 }));
 		for (const id of [1, 2, 3, 4, 5]) {
 			const active = makeThread(id, "running");
 			attachRunning(active.control, { stop: async () => {}, steer: async () => ({ disposition: "queued", acknowledgedAt: Date.now(), requestId: `steer-${id}` }) });

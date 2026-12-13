@@ -296,5 +296,6 @@ export function createDispatchCore(runtime: SubagentRuntime): DispatchCore {
 		else monitor.setActivity(runId, e.kind === "thinking" ? "thinking" : "responding");
 	};
 	const startBackground = createBackgroundDispatcher({ runtime, finishRun, makeLiveHandler, getEnvironment: () => { if (!environment) throw new Error("pi-subagents dispatch environment is not ready yet."); return environment; } });
-	return { setEnvironment: (n) => { environment = n; }, startBackground, finishRun, scheduleCleanup, trackCleanup, makeDetails: (mode) => (results) => ({ mode, results }) };
+		// The scheduler takes the slot limit of the settings this dispatch runs with.
+		return { setEnvironment: (n) => { environment = n; runtime.backgroundQueue.setConcurrency(n.config.maxConcurrent); }, startBackground, finishRun, scheduleCleanup, trackCleanup, makeDetails: (mode) => (results) => ({ mode, results }) };
 }

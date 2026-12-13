@@ -289,7 +289,7 @@ describe("duplicate dispatch", () => {
 		}
 	});
 
-	it("caps one batch at five tasks and queues runs beyond free slots instead of rejecting them", async () => {
+	it("caps one batch at the slot limit and queues runs beyond free slots instead of rejecting them", async () => {
 		let tool: any;
 		const pi = {
 			on: () => undefined,
@@ -299,7 +299,7 @@ describe("duplicate dispatch", () => {
 			sendMessage: () => undefined,
 		} as unknown as ExtensionAPI;
 		const runtime = createRuntime(pi, uniqueConfigPath());
-		// 3 live runs + non-active settling/completed/stopped threads => 2 free slots.
+		// 3 live runs + non-active settling/completed/stopped threads => 5 of the default 8 slots free.
 		runtime.threads.set(1, source({ id: 1, task: "Active 1", state: "running" }) as unknown as SubagentThread);
 		runtime.threads.set(2, source({ id: 2, task: "Active 2", state: "queued" }) as unknown as SubagentThread);
 		runtime.threads.set(3, source({ id: 3, task: "Active 3", state: "interrupting" }) as unknown as SubagentThread);
@@ -331,22 +331,18 @@ describe("duplicate dispatch", () => {
 		try {
 			await assert.rejects(
 				tool.execute("call-over-batch", {
-					tasks: Array.from({ length: 6 }, (_, index) => ({ agent: "researcher", task: `Batch task ${index}` })),
+					tasks: Array.from({ length: 9 }, (_, index) => ({ agent: "researcher", task: `Batch task ${index}` })),
 				}, new AbortController().signal, () => undefined, ctx),
-				/requested 6 tasks, exceeding the per-call limit of 5/u,
+				/requested 9 tasks, exceeding the per-call limit of 8/u,
 			);
 			assert.equal(startedCount, 0);
 
-			// Three active runs leave two free slots; the third task queues instead of forcing a rewrite.
+			// Three active runs leave five free slots and a full batch of eight is accepted; the mock starts all eight, so queueing itself is covered by dispatcher-lifecycle.
 			const queued = await tool.execute("call-over-active", {
-				tasks: [
-					{ agent: "researcher", task: "Disjoint A" },
-					{ agent: "researcher", task: "Disjoint B" },
-					{ agent: "researcher", task: "Disjoint C" },
-				],
+				tasks: Array.from({ length: 8 }, (_, index) => ({ agent: "researcher", task: `Disjoint ${index}` })),
 			}, new AbortController().signal, () => undefined, ctx);
-			assert.equal(startedCount, 3);
-			assert.equal(queued.details.results.length, 3);
+			assert.equal(startedCount, 8);
+			assert.equal(queued.details.results.length, 8);
 		} finally {
 			runtime.threads.clear();
 			await runtime.shutdown();

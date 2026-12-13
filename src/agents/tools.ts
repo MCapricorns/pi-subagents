@@ -7,9 +7,9 @@ import { Container, Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { comparablePath, errorMessage, findSessionFile, forkRetainedSession, sessionExists } from "../storage/fs.ts";
 import { isWorktreeAvailable, type IsolationMode } from "../storage/git.ts";
-import { BUILTIN_AGENT_NAMES, THINKING_LEVELS, loadConfig, optBool, optEnum, optStr, reqStr, stringEnum, toolReply, type ThinkingLevel } from "../core/config.ts";
+import { BUILTIN_AGENT_NAMES, DEFAULT_MAX_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_SUBAGENTS_LIMIT, THINKING_LEVELS, loadConfig, optBool, optEnum, optStr, reqStr, stringEnum, toolReply, type ThinkingLevel } from "../core/config.ts";
 import { cleanDisplayText, emptyUsage, formatDuration, formatExpandedBrief, formatTaskSummary, formatUsage, formatWorktreeStatus, getResultError, getResultOutput, isFailedResult, monitor, resolveRunLabels, statusIcon, type SingleResult, type SubagentDetails } from "../core/monitor.ts";
-import { BACKGROUND_RECEIPT_TAIL, dispatchCapacity, duplicateDispatchRemedy, duplicatePhaseConflict, findDuplicateDispatch, formatDispatchSlots, formatPhaseLeaseReceipt, isReadOnlyRole, loadBuiltinAgents, MAX_CONCURRENT_SUBAGENTS, statusDisplayState } from "./roles.ts";
+import { BACKGROUND_RECEIPT_TAIL, dispatchCapacity, duplicateDispatchRemedy, duplicatePhaseConflict, findDuplicateDispatch, formatDispatchSlots, formatPhaseLeaseReceipt, isReadOnlyRole, loadBuiltinAgents, statusDisplayState } from "./roles.ts";
 import { findBatchWriteOverlaps, formatMergedWorkerTask, releasePendingDispatch } from "./guard.ts";
 import { awaitRunResultsAndFinalize, formatRuntimeCompletionBlock, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
 import { createDispatchCore, type DispatchCore } from "./dispatcher.ts";
@@ -28,7 +28,7 @@ const agentSchema = (description: string) => stringEnum(BUILTIN_AGENT_NAMES, { d
 const TaskItem = Type.Object({ agent: agentSchema("Role for this task."), task: reqStr("Self-contained brief for this task; the child sees none of this conversation."), cwd: optStr("Working directory for this task, relative to batch cwd."), isolation: optEnum(["shared", "worktree"] as const, "Overrides batch isolation for this task.") });
 const SubagentParams = Type.Object({
 	agent: Type.Optional(agentSchema("Role for a single run (default mode).")), task: Type.Optional(reqStr("Self-contained brief for a single run; the child sees none of this conversation.")),
-	tasks: Type.Optional(Type.Array(TaskItem, { minItems: 1, maxItems: MAX_CONCURRENT_SUBAGENTS, description: `Up to ${MAX_CONCURRENT_SUBAGENTS} independent runs (separate research questions or disjoint files); omit top-level \`agent\` and \`task\`.` })),
+	tasks: Type.Optional(Type.Array(TaskItem, { minItems: 1, maxItems: MAX_CONCURRENT_SUBAGENTS_LIMIT, description: `Independent runs (separate research questions or disjoint files), at most maxConcurrent of them (default ${DEFAULT_MAX_CONCURRENT_SUBAGENTS}); omit top-level \`agent\` and \`task\`.` })),
 	cwd: optStr("Working directory (or batch base directory), relative to session cwd."),
 	isolation: optEnum(["shared", "worktree"] as const, "Usually omit. Workers default to a temporary Git worktree that snapshots your current checkout, including uncommitted edits and untracked (non-ignored) files (applied back to your checkout on finish; falls back to checkout if no commit yet); researchers always read the checkout. worktree = require isolation (worker only); shared = edit checkout directly. Not a sandbox. Default for tasks in a batch."),
 	wait: optBool("Wait in-turn for a result (default: false in interactive sessions, true in print/JSON). Omit for concurrent runs; use true only for one blocking run when no other work remains. In interactive mode, wait: true returns on the first finished run and leaves remaining runs in the background; cancelling the parent stops unfinished runs."),
@@ -37,8 +37,8 @@ const SubagentParams = Type.Object({
 });
 
 interface PreparedDispatchTask { index: number; agent: string; task: string; cwd: string; isolation?: IsolationMode }
-function parallelAdmissionConflict(tasks: readonly PreparedDispatchTask[], runtime: SubagentRuntime): string | undefined {
-	if (tasks.length > MAX_CONCURRENT_SUBAGENTS) return `requested ${tasks.length} tasks, exceeding the per-call limit of ${MAX_CONCURRENT_SUBAGENTS}. Batch at most ${MAX_CONCURRENT_SUBAGENTS} independent tasks per call.`;
+function parallelAdmissionConflict(tasks: readonly PreparedDispatchTask[], runtime: SubagentRuntime, maxConcurrent: number): string | undefined {
+	if (tasks.length > maxConcurrent) return `requested ${tasks.length} tasks, exceeding the per-call limit of ${maxConcurrent} (maxConcurrent in pi-subagents.json). Batch at most ${maxConcurrent} independent tasks per call.`;
 	for (let i = 0; i < tasks.length; i++) for (let j = i + 1; j < tasks.length; j++) if (findDuplicateDispatch([{ id: tasks[i]!.index, agentName: tasks[i]!.agent, task: tasks[i]!.task, cwd: tasks[i]!.cwd, state: "queued" }], tasks[j]!.task, tasks[j]!.cwd)) return `deterministic duplicate between tasks[${tasks[i]!.index}] and tasks[${tasks[j]!.index}]; merge them into one brief or make them disjoint.`;
 	const leases = [...runtime.threads.values()];
 	for (const t of tasks) { const dup = findDuplicateDispatch(leases, t.task, t.cwd); if (dup) return `tasks[${t.index}] duplicates ${dup.kind} run #${dup.source.id} (${dup.source.agentName}). ${duplicateDispatchRemedy(dup.source)}`; }
@@ -82,7 +82,7 @@ export function registerSubagentTool(pi: ExtensionAPI, runtime: SubagentRuntime,
 	const { startBackground, makeDetails } = core;
 	pi.registerTool({
 		name: "subagent", label: "Subagent", exposure: "model-only", executionMode: "parallel",
-		description: `Start background \`researcher\`, \`worker\`, or \`verifier\` runs on their own models. Pass \`{ agent, task }\` for one run (default) or \`{ tasks }\` for up to ${MAX_CONCURRENT_SUBAGENTS} independent runs. Returns a receipt immediately; each result is delivered when its run finishes.`,
+		description: `Start background \`researcher\`, \`worker\`, or \`verifier\` runs on their own models. Pass \`{ agent, task }\` for one run (default) or \`{ tasks }\` for a batch of independent runs (at most \`maxConcurrent\`, default ${DEFAULT_MAX_CONCURRENT_SUBAGENTS}). Returns a receipt immediately; each result is delivered when its run finishes.`,
 		promptSnippet: "Delegate research, bounded edits/checks, or a read-only review to background subagents",
 		promptGuidelines: [
 			"Prefer subagent over main-agent tools for multi-file exploration, bounded implementation, tests/docs, check fixes, or reviewing finished edits; default to a single { agent, task } run.",
@@ -104,7 +104,7 @@ export function registerSubagentTool(pi: ExtensionAPI, runtime: SubagentRuntime,
 				if (signal?.aborted) throw new Error("Subagent dispatch cancelled before any run started.");
 				let launch: { tasks: PreparedDispatchTask[]; notes: string[] } = { tasks: prepared, notes: [] };
 				if (mode === "parallel") {
-					const conflict = parallelAdmissionConflict(prepared, runtime); if (conflict) throw new Error(`Parallel admission rejected: ${conflict} No background tasks were started.`);
+					const conflict = parallelAdmissionConflict(prepared, runtime, config.maxConcurrent); if (conflict) throw new Error(`Parallel admission rejected: ${conflict} No background tasks were started.`);
 					launch = await mergeOverlappingWorkers(prepared);
 					if (signal?.aborted) throw new Error("Subagent dispatch cancelled before any run started.");
 				}
@@ -117,7 +117,7 @@ export function registerSubagentTool(pi: ExtensionAPI, runtime: SubagentRuntime,
 				const failures = results.flatMap((r, i) => (r.exitCode === -1 ? [] : [`- tasks[${launch.tasks[i]!.index}] (${r.agent}) failed to start: ${(getResultOutput(r).trim() || "Unknown startup failure.").replace(/\n/g, "\n  ")}`]));
 				if (!ids.length) throw new Error(mode === "single" ? getResultOutput(results[0]!) : `No subagents started.\n${failures.join("\n")}`);
 				const failNotes = failures.length ? `\n\nLaunch failures (retry only these):\n${failures.join("\n")}` : "", mergeNotes = launch.notes.length ? `${wait ? "\n\n" : "\n"}${launch.notes.join("\n")}` : "", details = makeDetails(mode)(results);
-				if (!wait) return toolReply(formatPhaseLeaseReceipt(ids, runtime.threads) + mergeNotes + failNotes, details);
+				if (!wait) return toolReply(formatPhaseLeaseReceipt(ids, runtime.threads, config.maxConcurrent) + mergeNotes + failNotes, details);
 				const awaited = await awaitRunResultsAndFinalize(runtime, ids, signal, ctx.cwd, ctx, { mode: ctx.hasUI === false ? "all" : "first", onProgress: onUpdate ? (text) => onUpdate({ content: [{ type: "text", text }], details }) : undefined });
 				const bgSet = new Set(awaited.backgroundIds), settled = results.map((r) => (r.runId === undefined ? r : runtime.settledRuns.get(r.runId) ?? r));
 				const hasFail = settled.some((r) => !(r.exitCode === -1 && r.runId !== undefined && bgSet.has(r.runId)) && isFailedResult(r));
@@ -126,7 +126,7 @@ export function registerSubagentTool(pi: ExtensionAPI, runtime: SubagentRuntime,
 		},
 		renderCall(args, theme, { expanded, cwd }) {
 			const title = theme.fg("toolTitle", theme.bold("subagent ")), batch = Array.isArray(args.tasks) ? args.tasks : undefined, lines = batch ? [title + theme.fg("accent", `parallel (${batch.length})`)] : [];
-			const baseCwd = resolve(cwd, typeof args.cwd === "string" ? args.cwd : "."), items = (batch ?? [args]).slice(0, MAX_CONCURRENT_SUBAGENTS);
+			const baseCwd = resolve(cwd, typeof args.cwd === "string" ? args.cwd : "."), items = (batch ?? [args]).slice(0, MAX_CONCURRENT_SUBAGENTS_LIMIT);
 			const itemCwd = (i: { cwd?: unknown } | undefined) => (batch && typeof i?.cwd === "string" ? resolve(baseCwd, i.cwd) : baseCwd);
 			const previews = resolveRunLabels(items.map((i) => ({ task: typeof i?.task === "string" ? i.task : "", cwd: itemCwd(i) })), { maxWidth: batch ? 48 : 60, preview: true });
 			items.forEach((item, idx) => {
@@ -137,7 +137,7 @@ export function registerSubagentTool(pi: ExtensionAPI, runtime: SubagentRuntime,
 				if (expanded) { lines.push(head + theme.fg("dim", ` · ${cleanDisplayText(itemCwd(item))}`)); if (task) lines.push(formatExpandedBrief(task)); }
 				else lines.push(head + (previews[idx] ? " " + theme.fg("dim", previews[idx]!) : ""));
 			});
-			if (batch && batch.length > MAX_CONCURRENT_SUBAGENTS) lines.push(theme.fg("dim", `  … +${batch.length - MAX_CONCURRENT_SUBAGENTS} more`));
+			if (batch && batch.length > MAX_CONCURRENT_SUBAGENTS_LIMIT) lines.push(theme.fg("dim", `  … +${batch.length - MAX_CONCURRENT_SUBAGENTS_LIMIT} more`));
 			if (expanded) return new Text(lines.join("\n"), 0, 0);
 			const card = new Container(); lines.forEach((l) => card.addChild(new TruncatedText(l))); return card;
 		},
@@ -211,7 +211,7 @@ export async function sendSubagentMessage(
 		copyDir = undefined;
 		const receipt = `Follow-up #${result.runId} from #${thread.id} with ${selectedContext === "session" ? "its retained session" : "a summary only"}${fallbackReason ? ` (${fallbackReason})` : ""}`;
 		const details = { id: result.runId, sourceId: thread.id, context: selectedContext, ...(fallbackReason ? { fallbackReason } : {}) };
-		if (!wait) return { ok: true, text: `${receipt} ${runtime.threads.get(result.runId)?.waitingFor ? `queued after ${runtime.threads.get(result.runId)!.waitingFor}` : "started"}.\n${formatDispatchSlots(dispatchCapacity(runtime.threads.values()).available)} ${BACKGROUND_RECEIPT_TAIL}`, details };
+		if (!wait) return { ok: true, text: `${receipt} ${runtime.threads.get(result.runId)?.waitingFor ? `queued after ${runtime.threads.get(result.runId)!.waitingFor}` : "started"}.\n${formatDispatchSlots(dispatchCapacity(runtime.threads.values(), config.maxConcurrent).available, config.maxConcurrent)} ${BACKGROUND_RECEIPT_TAIL}`, details };
 		const awaited = await awaitRunResultsAndFinalize(runtime, [result.runId], opts.signal, thread.cwd, ctx, { mode: ctx.hasUI === false ? "all" : "first", onProgress: opts.onProgress });
 		const settled = runtime.settledRuns.get(result.runId);
 		const isError = Boolean(opts.signal?.aborted) || (!awaited.backgroundIds.includes(result.runId) && (!settled || isFailedResult(settled)));

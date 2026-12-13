@@ -118,7 +118,7 @@ describe("widget layout priorities", () => {
 			assert.match(lines[1]!, /#2 worker.*failed/u);
 			assert.match(lines.join("\n"), /#1 worker.*stopping/u);
 		}
-		const queuedRun = { ...run(4, "queued"), activity: "waiting for a free slot (5 running)" };
+		const queuedRun = { ...run(4, "queued"), activity: "waiting for a free slot (8 running)" };
 		const queuedLines = formatSubagentWidgetLines([queuedRun], plainTheme, 80, 10_000);
 		assert.match(queuedLines[0]!, /1 queued/u);
 		assert.match(queuedLines[1]!, /queued/u);

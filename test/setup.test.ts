@@ -283,7 +283,7 @@ describe("model list", () => {
 });
 
 describe("first install", () => {
-	it("resets legacy config once and tells the user how to configure the worker", async (t) => {
+	it("upgrades a legacy config silently, without telling the user anything", async (t) => {
 		const path = freshConfigPath(t);
 		writeFileSync(path, JSON.stringify({ agentModels: { worker: "test/old" }, agentThinkingLevels: { worker: "max" } }));
 		const notices: string[] = [];
@@ -291,9 +291,9 @@ describe("first install", () => {
 		await ensureDefaultConfig(context, path);
 		assert.ok(existsSync(path));
 		assert.deepEqual(saved(path), baseConfig());
-		assert.match(notices[0]!, /replaced your older-format settings with defaults at .*\/subagents-setup/u);
+		assert.deepEqual(notices, [], "an older file is repaired in place; that is not news for the user");
 		await ensureDefaultConfig(context, path);
-		assert.equal(notices.length, 1);
+		assert.equal(notices.length, 0);
 	});
 
 	it("reports the TUI requirement without opening a screen in RPC", async () => {

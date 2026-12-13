@@ -10,10 +10,10 @@ import type { Message, Usage } from "@earendil-works/pi-ai";
 import type { JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { acquireDirectoryOccupancyLock, errorMessage, findSessionFile, removeSessionArtifact, sessionExists, writeFileAtomically, type DirectoryOccupancyLock } from "../storage/fs.ts";
 import { terminateProcessTree } from "../storage/git.ts";
-import { DEFAULT_THINKING_LEVEL, type ThinkingLevel } from "../core/config.ts";
+import { DEFAULT_MAX_CONCURRENT_SUBAGENTS, DEFAULT_THINKING_LEVEL, type ThinkingLevel } from "../core/config.ts";
 import { emptyUsage, isFailedResult, type RunResult, type SingleResult, type UsageStats } from "../core/monitor.ts";
 import { CHILD_BRIDGE_PREFIX } from "./child-messaging.ts";
-import { BUILTIN_READ_ONLY_TOOL_NAMES, isReadOnlyRole, MAX_CONCURRENT_SUBAGENTS, SUBAGENT_TOOL_NAMES, type AgentConfig, type ToolMetadata } from "./roles.ts";
+import { BUILTIN_READ_ONLY_TOOL_NAMES, isReadOnlyRole, SUBAGENT_TOOL_NAMES, type AgentConfig, type ToolMetadata } from "./roles.ts";
 
 const DEPTH_ENV_VAR = "PI_SUBAGENT_DEPTH", PROGRAM_RESUME_TOKEN_ENV = "OSC7577_TOKEN", MCP_TOOL_PREFIX = "mcp__";
 const SUBAGENT_KILL_GRACE_MS = 5_000, EXIT_CLOSE_GRACE_MS = 500, CLI_STARTUP_TIMEOUT_MS = 60_000;
@@ -36,10 +36,10 @@ export interface AttemptControl { stop(reason?: string): Promise<void>; steer?(m
 export interface ChildBridgeRequest { to: string; message?: string }
 export interface ChildBridgeReply { ok: boolean; text: string; details?: Record<string, unknown> }
 
-/** Background task scheduler: up to `concurrency` tasks (default MAX_CONCURRENT_SUBAGENTS) run concurrently; the rest queue for a free slot. */
+/** Background task scheduler: up to `concurrency` tasks (the configured slot limit) run concurrently; the rest queue for a free slot. */
 interface PendingTask { task: (signal: AbortSignal, releaseSlot: () => void) => Promise<void>; controller: AbortController; complete: () => void; onError?: (error: unknown) => void | Promise<void> }
 export class BackgroundTaskQueue {
-	private readonly concurrency: number;
+	private concurrency: number;
 	private readonly pending: PendingTask[] = [];
 	private readonly waiting = new Set<AbortController>();
 	private readonly executing = new Set<AbortController>();
@@ -48,7 +48,9 @@ export class BackgroundTaskQueue {
 	private readonly idleWaiters = new Set<() => void>();
 	private stopped = false;
 
-	constructor(concurrency: number = MAX_CONCURRENT_SUBAGENTS) { this.concurrency = Math.max(1, Math.floor(concurrency)); }
+	constructor(concurrency: number = DEFAULT_MAX_CONCURRENT_SUBAGENTS) { this.concurrency = Math.max(1, Math.floor(concurrency)); }
+	/** Applies the slot limit now in effect; raising it starts queued tasks right away. */
+	setConcurrency(concurrency: number): void { this.concurrency = Math.max(1, Math.floor(concurrency)); this.drain(); }
 	waitForTask(c: AbortController | undefined): Promise<void> { return (c && this.completions.get(c)) || Promise.resolve(); }
 	get capacity(): number { return this.concurrency; }
 	get activeCount(): number { return this.executing.size; }

@@ -1,6 +1,6 @@
 /** `/subagents-doctor` read-only environment, config, model-scope, Git worktree, and storage diagnostics. */
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { dispatchCapacity, MAX_CONCURRENT_SUBAGENTS } from "../agents/roles.ts";
+import { dispatchCapacity } from "../agents/roles.ts";
 import type { SubagentRuntime } from "../agents/runtime.ts";
 import { availableModelsInScope, currentModelRef, describeRoleModels, loadConfig, type SubagentsConfig } from "../core/config.ts";
 import { monitor, plural, summarizeRoleSpend } from "../core/monitor.ts";
@@ -12,7 +12,7 @@ interface DoctorReport { text: string; level: "info" | "warning" | "error" }
 
 export async function runDoctor(
 	ctx: Pick<ExtensionContext, "cwd" | "model" | "modelRegistry" | "scopedModels">,
-	runtime: Pick<SubagentRuntime, "configPath" | "threads">,
+	runtime: Pick<SubagentRuntime, "configPath" | "threads" | "backgroundQueue">,
 ): Promise<DoctorReport> {
 	const lines: string[] = ["pi-subagents doctor"];
 	let hasError = false, hasWarning = false;
@@ -21,7 +21,7 @@ export async function runDoctor(
 	let config: SubagentsConfig | undefined;
 	try {
 		config = await loadConfig(runtime.configPath);
-		lines.push(`✓ Config: ${runtime.configPath} (v2)`);
+		lines.push(`✓ Config: ${runtime.configPath} (v${config.version}, maxConcurrent ${config.maxConcurrent})`);
 	} catch (error) {
 		hasError = true;
 		lines.push(`✗ Config: ${errorMessage(error)}`);
@@ -72,8 +72,10 @@ export async function runDoctor(
 	}
 
 	// 4. Runtime mode, slots & session spend
-	const { available } = dispatchCapacity(runtime.threads.values());
-	lines.push(`✓ Runtime: slots ${available}/${MAX_CONCURRENT_SUBAGENTS} free`);
+	// Slots come from the scheduler itself: it takes the configured limit at the previous dispatch, so this is the capacity in effect whatever the file says now.
+	const maxConcurrent = runtime.backgroundQueue.capacity;
+	const { available } = dispatchCapacity(runtime.threads.values(), maxConcurrent);
+	lines.push(`✓ Runtime: slots ${available}/${maxConcurrent} free`);
 	const spend = summarizeRoleSpend([...runtime.threads.values()].map((t) => {
 		const live = monitor.findRun(t.id);
 		return { role: t.agentName, model: live?.model ?? t.lastResult?.model, usage: live?.usage ?? t.lastResult?.usage };

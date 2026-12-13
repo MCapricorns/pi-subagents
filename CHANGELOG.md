@@ -1,5 +1,10 @@
 # Changelog
 
+## 7.0.33
+
+- **Eight dispatch slots, configurable.** `maxConcurrent` in `pi-subagents.json` (default `8`, at most `32`) replaces the fixed limit of five. It sets how many runs execute at once, how many tasks one `subagent({ tasks })` call accepts (a larger batch is rejected), and the slot counts in receipts, the prompt's lease header, and `/subagents-doctor`; runs beyond the free slots keep queueing for one to open. A larger value is clamped and an unusable one falls back to the default, and the file then stores the number in effect. The settings schema version is now 3.
+- **Older settings files upgrade silently.** Reading a file written by an older release (schema version 2 or earlier, or no version at all) brings it to the current version in place, keeping every role setting it still reads, instead of pausing dispatch with an unsupported-version error. Setup no longer announces the upgrade, and an omitted role section takes that role's default at any version. Invalid JSON, a newer version, and malformed model or thinking values still fail closed until `/subagents-setup` repairs them.
+
 ## 7.0.32
 
 - **Swarm mode removed.** The board, channels, `swarm*` tools, `/swarm` command, skill, auto-escalation at 3+ live runs, standing verifier, and sign-off gate are gone. Every run is a plain slotted run; `unslotted` dispatch, `beforeCancel` hooks, and Swarm-only storage protection went with them.

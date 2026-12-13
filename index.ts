@@ -185,9 +185,13 @@ export default function (pi: ExtensionAPI): void {
 			return true;
 		},
 	});
-	const loadOrchestration = (ctx: ExtensionContext) => loadConfig(configPath).then((config) => buildOrchestrationSection(config, ctx), (error) => "Subagent dispatch is paused because settings could not be loaded: " + errorMessage(error) + " Only the user can repair the settings or run /subagents-setup. Do not substitute main-model subagents.");
+	// The slot limit rides along with the orchestration text so the lease header reports the configured limit; when the settings cannot be read, the scheduler's own capacity is the truthful number.
+	const loadOrchestration = (ctx: ExtensionContext) => loadConfig(configPath).then(
+		(config) => ({ text: buildOrchestrationSection(config, ctx), maxConcurrent: config.maxConcurrent }),
+		(error) => ({ text: "Subagent dispatch is paused because settings could not be loaded: " + errorMessage(error) + " Only the user can repair the settings or run /subagents-setup. Do not substitute main-model subagents.", maxConcurrent: runtime.backgroundQueue.capacity }),
+	);
 	pi.on("before_agent_start", async (event, ctx) => {
-		if (!pi.getActiveTools().includes("subagent")) return installDelegationSections(event.systemPromptOptions.sections, [], [...runtime.threads.values()], "");
-		installDelegationSections(event.systemPromptOptions.sections, loadBuiltinAgents(), [...runtime.threads.values()], await loadOrchestration(ctx));
+		const active = pi.getActiveTools().includes("subagent"), { text, maxConcurrent } = await loadOrchestration(ctx);
+		installDelegationSections(event.systemPromptOptions.sections, active ? loadBuiltinAgents() : [], [...runtime.threads.values()], active ? text : "", maxConcurrent);
 	});
 }

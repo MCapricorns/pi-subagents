@@ -7,6 +7,7 @@ import { validateToolArguments, type Tool, type ToolCall } from "@earendil-works
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createDispatchCore } from "../src/agents/dispatcher.ts";
 import { createRuntime } from "../src/agents/runtime.ts";
+import { DEFAULT_MAX_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_SUBAGENTS_LIMIT } from "../src/core/config.ts";
 import { registerLookupTools, registerSubagentTool } from "../src/agents/tools.ts";
 import { getSubagentsRoot } from "../src/storage/fs.ts";
 
@@ -49,10 +50,12 @@ it("validates schemas and metadata for all 3 registered tools through the Pi SDK
 	for (const agent of ["researcher", "worker", "verifier"]) assert.deepEqual(validate("subagent", { ...task, agent }), { ...task, agent });
 	assert.throws(() => validate("subagent", { ...task, agent: "sentinel" }), /agent:/u);
 	assert.throws(() => validate("subagent", { tasks: [{ ...task, agent: "critic" }] }), /tasks\.0\.agent:/u);
-	const fiveTasks = Array.from({ length: 5 }, (_, index) => ({ agent: "worker", task: `Bounded task ${index}` }));
-	assert.deepEqual(validate("subagent", { tasks: fiveTasks }), { tasks: fiveTasks });
+	const fullBatch = Array.from({ length: DEFAULT_MAX_CONCURRENT_SUBAGENTS }, (_, index) => ({ agent: "worker", task: `Bounded task ${index}` }));
+	assert.deepEqual(validate("subagent", { tasks: fullBatch }), { tasks: fullBatch });
 	assert.throws(() => validate("subagent", { tasks: [] }), /tasks:/u);
-	assert.throws(() => validate("subagent", { tasks: Array.from({ length: 6 }, (_, i) => ({ agent: "worker", task: `T${i}` })) }), /tasks:/u);
+	// The schema admits every batch a higher `maxConcurrent` could allow; the limit in effect is enforced when the call runs.
+	const overCeiling = Array.from({ length: MAX_CONCURRENT_SUBAGENTS_LIMIT + 1 }, (_, i) => ({ agent: "worker", task: `T${i}` }));
+	assert.throws(() => validate("subagent", { tasks: overCeiling }), /tasks:/u);
 	assert.deepEqual(validate("subagent", { ...task, model: "fixture/strong", thinking: "high" }), { ...task, model: "fixture/strong", thinking: "high" });
 	assert.throws(() => validate("subagent", { ...task, thinking: "sideways" }), /thinking:/u);
 

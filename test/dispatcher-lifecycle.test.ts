@@ -59,7 +59,7 @@ describe("dispatcher completion delivery", () => {
 		}
 	});
 
-	it("runs five disjoint shared writers concurrently and queues a sixth until a slot frees", { timeout: 45_000 }, async (t) => {
+	it("honours a configured slot limit of five: five disjoint shared writers run concurrently and a sixth queues until a slot frees", { timeout: 45_000 }, async (t) => {
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-concurrent-shared-"));
 		const previousScript = process.argv[1];
 		const pi = { on: () => undefined, getActiveTools: () => ["write"], getAllTools: () => [], sendMessage: () => undefined } as unknown as ExtensionAPI;
@@ -92,7 +92,7 @@ process.stdin.on("data", (chunk) => {
 });`, "utf8");
 			process.argv[1] = child;
 			const core = createDispatchCore(runtime);
-			core.setEnvironment({ ctx: { cwd: root, scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: () => undefined } } as unknown as ExtensionContext, config: DEFAULT_CONFIG, agents: loadBuiltinAgents() });
+			core.setEnvironment({ ctx: { cwd: root, scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: () => undefined } } as unknown as ExtensionContext, config: { ...DEFAULT_CONFIG, maxConcurrent: 5 }, agents: loadBuiltinAgents() });
 			const starts = await Promise.all(Array.from({ length: 6 }, (_, id) => core.startBackground("worker", "Write independent file " + id, root, "shared")));
 			assert.ok(starts.every((result) => result.runId !== undefined && result.exitCode === -1), "a sixth run queues instead of being rejected");
 			assert.equal(runtime.threads.size, 6);
@@ -253,7 +253,7 @@ process.stdin.on("data", (chunk) => {
 			const waiters = await Promise.all([1, 2, 3, 4].map((step) =>
 				core.startBackground("worker", `Edit src/a.ts WAIT-A step ${step}`, root, "shared")));
 			assert.equal(runtime.backgroundQueue.activeCount, 1, "write-blocked runs must not occupy execution slots");
-			assert.match(formatPhaseLeaseReceipt([waiters[0]!.runId!], runtime.threads), new RegExp(`queued after #${owner.runId} \\(src/a\\.ts\\)`, "u"));
+			assert.match(formatPhaseLeaseReceipt([waiters[0]!.runId!], runtime.threads, DEFAULT_CONFIG.maxConcurrent), new RegExp(`queued after #${owner.runId} \\(src/a\\.ts\\)`, "u"));
 
 			// An unrelated run must execute and finish immediately while #1 is still blocked.
 			const disjoint = await core.startBackground("researcher", "Inspect src/other.ts DISJOINT", root, "shared");

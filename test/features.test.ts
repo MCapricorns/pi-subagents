@@ -14,6 +14,7 @@ import { DEFAULT_CONFIG, resolveDispatchModelRoute } from "../src/core/config.ts
 import { MonitorStore, monitor, summarizeRoleSpend } from "../src/core/monitor.ts";
 import { getRecoveryManifestPath } from "../src/storage/cleanup.ts";
 import { getSubagentsRoot } from "../src/storage/fs.ts";
+import { BackgroundTaskQueue } from "../src/agents/runner.ts";
 import { runDoctor } from "../src/ui/doctor.ts";
 import { buildMentionSuggestions, parseDirectMention } from "../src/ui/mentions.ts";
 import { SubagentsPanelComponent, type SubagentsPanelActions } from "../src/ui/panel.ts";
@@ -105,9 +106,12 @@ describe("/subagents-doctor diagnostics", () => {
 		const main = makeModel("anthropic", "claude-sonnet");
 				const ctx = { cwd: process.cwd(), model: main, scopedModels: [], modelRegistry: { getAvailable: () => [main] } } as unknown as ExtensionContext;
 
-		const healthy = await runDoctor(ctx, { configPath, threads: new Map() });
+		const backgroundQueue = new BackgroundTaskQueue();
+		t.after(() => backgroundQueue.cancelAll());
+		const healthy = await runDoctor(ctx, { configPath, threads: new Map(), backgroundQueue });
 		assert.equal(healthy.level, "info", healthy.text);
-		assert.match(healthy.text, /✓ Config:/u);
+		assert.match(healthy.text, /✓ Config: .*\(v3, maxConcurrent 8\)/u, "the config line reports the stored limit");
+		assert.match(healthy.text, /✓ Runtime: slots 8\/8 free/u, "the runtime line reports the scheduler's capacity");
 		assert.match(healthy.text, /✓ researcher: anthropic\/claude-sonnet/u);
 		assert.match(healthy.text, /✓ verifier: anthropic\/claude-sonnet \(follows worker\)/u);
 		assert.match(healthy.text, /✓ Git worktree: ready/u);
@@ -115,7 +119,7 @@ describe("/subagents-doctor diagnostics", () => {
 		assert.doesNotMatch(healthy.text, /swarm/iu);
 
 		// Non-Git cwd triggers warning about auto shared fallback.
-		const nonGit = await runDoctor({ ...ctx, cwd: root }, { configPath, threads: new Map() });
+		const nonGit = await runDoctor({ ...ctx, cwd: root }, { configPath, threads: new Map(), backgroundQueue });
 		assert.equal(nonGit.level, "warning");
 		assert.match(nonGit.text, /⚠ Git worktree: unavailable/u);
 
@@ -123,14 +127,14 @@ describe("/subagents-doctor diagnostics", () => {
 		const recPath = getRecoveryManifestPath(configPath);
 		await mkdir(getSubagentsRoot(configPath), { recursive: true });
 		await writeFile(recPath, JSON.stringify({ version: 1, records: [null] }), "utf8");
-		const corruptRec = await runDoctor(ctx, { configPath, threads: new Map() });
+		const corruptRec = await runDoctor(ctx, { configPath, threads: new Map(), backgroundQueue });
 		assert.equal(corruptRec.level, "error");
 		assert.match(corruptRec.text, /✗ Recovery:/u);
 		await rm(recPath, { force: true });
 
 		// Corrupt config surfaces error level.
 		await writeFile(configPath, "{broken", "utf8");
-		const badCfg = await runDoctor(ctx, { configPath, threads: new Map() });
+		const badCfg = await runDoctor(ctx, { configPath, threads: new Map(), backgroundQueue });
 		assert.equal(badCfg.level, "error");
 		assert.match(badCfg.text, /✗ Config:/u);
 	});

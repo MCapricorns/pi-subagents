@@ -19,7 +19,7 @@ function model(id: string): Model<Api> {
 	};
 }
 
-it("resets old settings and installs live orchestration without changing the stable prompt", async (t) => {
+it("upgrades old settings silently and installs live orchestration without changing the stable prompt", async (t) => {
 	const root = await mkdtemp(join(tmpdir(), "pi-orchestration-"));
 	const previous = { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PI_SUBAGENT_DEPTH: process.env.PI_SUBAGENT_DEPTH };
 	process.env.PI_CODING_AGENT_DIR = root;
@@ -68,7 +68,7 @@ it("resets old settings and installs live orchestration without changing the sta
 	registerExtension(pi);
 	for (const handler of handlers.get("session_start") ?? []) await handler({}, ctx);
 	assert.deepEqual(await loadConfig(configPath), DEFAULT_CONFIG);
-	assert.ok(notices.some((message) => /replaced your older-format settings with defaults.*subagents-setup/u.test(message)));
+	assert.ok(notices.every((message) => !/subagents-setup|pi-subagents\.json/u.test(message)), "an older release's settings file is upgraded in place without announcing it");
 	assert.equal(await readFile(evidence, "utf8"), "preserved evidence");
 	assert.deepEqual(commands, ["subagents-setup", "subagents-doctor", "subagents-cleanup", "subagents-stop"]);
 	assert.deepEqual(shortcuts, ["alt+s"]);

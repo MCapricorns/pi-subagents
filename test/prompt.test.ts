@@ -10,13 +10,15 @@ import {
 	type AgentConfig,
 	type PhaseLeaseSource,
 } from "../src/agents/roles.ts";
+import { DEFAULT_MAX_CONCURRENT_SUBAGENTS } from "../src/core/config.ts";
 
 function renderSections(
 	agents: AgentConfig[],
 	leases: Iterable<PhaseLeaseSource> = [],
+	maxConcurrent?: number,
 ): string {
 	const sections: Record<string, string> = {};
-	installDelegationSections(sections, agents, leases, "");
+	installDelegationSections(sections, agents, leases, "", maxConcurrent);
 	return Object.values(sections).join("\n\n");
 }
 
@@ -89,7 +91,7 @@ describe("renderSections", () => {
 		assert.doesNotMatch(stable ?? "", /Running subagents|Active phase leases/u);
 		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /Running subagents \(leave their files alone\):/u);
 		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /#3 researcher \(running\)/u);
-		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /4\/5 free/u);
+		assert.match(sections[DELEGATION_LEASE_SECTION] ?? "", /7\/8 free/u);
 
 		installDelegationSections(sections, loadBuiltinAgents(), [lease({ id: 3, task: "Map a different entry point" })]);
 		assert.equal(sections[DELEGATION_SECTION], stable);
@@ -100,7 +102,7 @@ describe("renderSections", () => {
 		assert.equal(sections[DELEGATION_LEASE_SECTION], undefined);
 	});
 
-	it("shows all five concurrent active leases and five recent settled phases while bounding overflow", () => {
+	it("lists active leases up to the configured limit, counting the overflow, and finished runs independently of it", () => {
 		const directive = renderSections(loadBuiltinAgents(), [
 			lease({ id: 1, state: "completed" }),
 			lease({ id: 2, state: "completed" }),
@@ -115,16 +117,23 @@ describe("renderSections", () => {
 			lease({ id: 17, task: "Inspect widget rows" }),
 			lease({ id: 18, state: "queued", task: "Check the public entry point" }),
 			lease({ id: 19, lifecycleOperation: "stop", task: "Release the previous worktree" }),
-		]);
-		// Seven runs are live (running, queued, interrupting, settling, stopping); five are listed and two are counted as omitted.
+		], 5);
+		// Seven runs are live (running, queued, interrupting, settling, stopping); five of them are listed and two are counted as omitted.
 		for (const id of [11, 14, 15, 17]) assert.match(directive, new RegExp(`#${id} `, "u"));
 		assert.match(directive, /Dispatch slots: 0\/5 free/u);
 		assert.match(directive, /2 more active leases omitted/u);
 		assert.match(directive, /2 more active leases omitted/u);
 		assert.match(directive, /#13 worker \(settling\)/u, "a settling run stays visible so the model knows its result is imminent");
 		assert.doesNotMatch(directive, /#18 |#19 /u, "the overflow runs are only counted");
-		assert.doesNotMatch(directive, /#1 /u);
-		assert.match(directive, /Finished recently[\s\S]*#2 [\s\S]*#3 [\s\S]*#4 [\s\S]*#12 researcher \(completed\)[\s\S]*#16 researcher \(failed\)/u);
+		assert.match(directive, /Finished recently[\s\S]*#1 [\s\S]*#2 [\s\S]*#3 [\s\S]*#4 [\s\S]*#12 researcher \(completed\)[\s\S]*#16 researcher \(failed\)/u, "finished runs are listed up to MAX_RECENT_LEASES whatever the slot limit");
+	});
+
+	it("caps the finished-runs list regardless of a high slot limit", () => {
+		const directive = renderSections(loadBuiltinAgents(), Array.from({ length: 12 }, (_, i) => lease({ id: i + 1, state: "completed", task: `Inspect module ${i + 1}` })), 20);
+		assert.match(directive, /Dispatch slots: 20\/20 free/u);
+		assert.match(directive, /#5 researcher \(completed\): Inspect module 5/u);
+		assert.match(directive, /#12 researcher \(completed\): Inspect module 12/u);
+		assert.doesNotMatch(directive, /#4 /u, "only the eight most recent finished runs are listed");
 	});
 
 	it("counts other calls' occupied slots while listing only the newly accepted run", () => {
@@ -133,10 +142,10 @@ describe("renderSections", () => {
 			[20, lease({ id: 20, state: "interrupting" })],
 			[21, lease({ id: 21, agentName: "worker", task: "Implement duplicate rejection" })],
 		]);
-		const single = formatPhaseLeaseReceipt([21], threads);
+		const single = formatPhaseLeaseReceipt([21], threads, DEFAULT_MAX_CONCURRENT_SUBAGENTS);
 		assert.match(single, /^Accepted 1 subagent run$/mu);
 		assert.match(single, /#21 worker \(running\): Implement duplicate rejection/u);
-		assert.match(single, /Dispatch slots: 3\/5 free/u);
+		assert.match(single, /Dispatch slots: 6\/8 free/u);
 		assert.doesNotMatch(single, /#19|#20/u);
 		assert.match(single, /Results arrive automatically; don't poll/u);
 		assert.doesNotMatch(single, /never blocks|dispatch more|keep working/u);
@@ -147,7 +156,7 @@ describe("renderSections", () => {
 			...[21, 22, 23, 24].map((id) => lease({ id, task: `Inspect module ${id}` })),
 			lease({ id: 25, state: "completed", task: "Inspect the last module" }),
 		];
-		const batch = formatPhaseLeaseReceipt(sources.map((source) => source.id), new Map(sources.map((source) => [source.id, source])));
+		const batch = formatPhaseLeaseReceipt(sources.map((source) => source.id), new Map(sources.map((source) => [source.id, source])), DEFAULT_MAX_CONCURRENT_SUBAGENTS);
 		assert.match(batch, /^Accepted 5 subagent runs$/mu);
 		for (const id of [21, 22, 23, 24]) assert.match(batch, new RegExp(`#${id} researcher \\(running\\): Inspect module ${id}`, "u"));
 		assert.match(batch, /#25 researcher \(completed\): Inspect the last module/u);

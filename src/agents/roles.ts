@@ -1,9 +1,8 @@
 /** Built-in agent catalog, live-tool resolution, thread state predicates, orchestration models, and delegation prompts. */
 import type { ToolInfo } from "@earendil-works/pi-coding-agent";
 import { comparablePath } from "../storage/fs.ts";
-import { READ_ONLY_AGENT_NAMES, currentModelRef, describeRoleModels, type ModelContext, type SubagentsConfig } from "../core/config.ts";
+import { DEFAULT_MAX_CONCURRENT_SUBAGENTS, READ_ONLY_AGENT_NAMES, currentModelRef, describeRoleModels, type ModelContext, type SubagentsConfig } from "../core/config.ts";
 
-export const MAX_CONCURRENT_SUBAGENTS = 5;
 export const BUILTIN_READ_ONLY_TOOL_NAMES = ["read", "grep", "find", "ls"] as const;
 export const SUBAGENT_TOOL_NAMES = ["subagent", "subagent_status", "subagent_message"] as const;
 export const ORCHESTRATION_SECTION = "subagent_orchestration", DELEGATION_SECTION = "subagents", DELEGATION_LEASE_SECTION = "subagent_leases";
@@ -17,6 +16,8 @@ export interface PhaseLeaseSource { id: number; agentName: string; task: string;
 
 const BUILTIN_RO_SET: ReadonlySet<string> = new Set(BUILTIN_READ_ONLY_TOOL_NAMES), SUBAGENT_TOOL_SET: ReadonlySet<string> = new Set(SUBAGENT_TOOL_NAMES);
 const READ_ONLY_SET: ReadonlySet<string> = new Set(READ_ONLY_AGENT_NAMES), INDIRECT_EXPOSURES: ReadonlySet<string> = new Set(["codemode", "deferred"]), MAX_LEASE_TASK_LENGTH = 56;
+/** Finished runs listed in the lease header. Capped independently of the slot limit so a high `maxConcurrent` cannot bloat the system prompt. */
+const MAX_RECENT_LEASES = DEFAULT_MAX_CONCURRENT_SUBAGENTS;
 const LEAF_RESPONSIBILITIES = "Leave delegation, version bumps, commits, pushes, publishing, tags, and releases to main.";
 const OUTPUT_RULES = "Use only the headings below with short bullets; do not narrate steps, paste code blocks, or dump whole files. Keep it concise (aim for under ~80 lines).";
 
@@ -64,11 +65,11 @@ export const isActiveThread = (t: { state: ThreadState; lifecycleOperation?: Thr
 export const isLiveThread = (t: { state: ThreadState; lifecycleOperation?: ThreadLifecycleOperation; retired?: boolean }): boolean => !t.retired && isActiveThread(t);
 export const statusDisplayState = (t: { state: ThreadState; lifecycleOperation?: ThreadLifecycleOperation; retired?: boolean }): string =>
 	t.lifecycleOperation === "stop" || t.state === "interrupting" ? "stopping" : t.retired ? "stopped" : t.lifecycleOperation === "settle" ? "settling" : t.state;
-/** Live run ids and free dispatch slots; every run occupies exactly one slot. */
-export function dispatchCapacity(threads: Iterable<{ id: number; state: ThreadState; retired?: boolean; lifecycleOperation?: ThreadLifecycleOperation }>): { activeIds: Set<number>; available: number } {
+/** Live run ids and free dispatch slots; every run occupies exactly one of the `maxConcurrent` slots in effect. */
+export function dispatchCapacity(threads: Iterable<{ id: number; state: ThreadState; retired?: boolean; lifecycleOperation?: ThreadLifecycleOperation }>, maxConcurrent: number): { activeIds: Set<number>; available: number } {
 	const activeIds = new Set<number>();
 	for (const t of threads) if (!t.retired && !t.lifecycleOperation && isLiveState(t.state)) activeIds.add(t.id);
-	return { activeIds, available: Math.max(0, MAX_CONCURRENT_SUBAGENTS - activeIds.size) };
+	return { activeIds, available: Math.max(0, maxConcurrent - activeIds.size) };
 }
 
 export const isReadOnlyRole = (name: string): boolean => READ_ONLY_SET.has(name);
@@ -129,12 +130,12 @@ export function duplicatePhaseConflict(sources: Iterable<PhaseLeaseSource>, task
 	const dup = findDuplicateDispatch(sources, task, cwd);
 	return dup ? `Run #${dup.source.id} (${dup.source.agentName}) already owns this logical phase (${displayLeaseState(dup.source)}). ${duplicateDispatchRemedy(dup.source)}` : undefined;
 }
-export const formatDispatchSlots = (available: number): string => available > 0
-	? `Dispatch slots: ${available}/${MAX_CONCURRENT_SUBAGENTS} free.`
-	: `Dispatch slots: 0/${MAX_CONCURRENT_SUBAGENTS} free; new runs queue until a slot frees.`;
-export function formatPhaseLeaseReceipt(runIds: readonly number[], threads: ReadonlyMap<number, PhaseLeaseSource>): string {
+export const formatDispatchSlots = (available: number, maxConcurrent: number): string => available > 0
+	? `Dispatch slots: ${available}/${maxConcurrent} free.`
+	: `Dispatch slots: 0/${maxConcurrent} free; new runs queue until a slot frees.`;
+export function formatPhaseLeaseReceipt(runIds: readonly number[], threads: ReadonlyMap<number, PhaseLeaseSource>, maxConcurrent: number): string {
 	const accepted = runIds.map((id) => threads.get(id)).filter((s): s is PhaseLeaseSource => s !== undefined);
-	return accepted.length ? [`Accepted ${accepted.length} subagent ${accepted.length === 1 ? "run" : "runs"}`, ...accepted.map(leaseLine), formatDispatchSlots(dispatchCapacity(threads.values()).available), BACKGROUND_RECEIPT_TAIL].join("\n") : "";
+	return accepted.length ? [`Accepted ${accepted.length} subagent ${accepted.length === 1 ? "run" : "runs"}`, ...accepted.map(leaseLine), formatDispatchSlots(dispatchCapacity(threads.values(), maxConcurrent).available, maxConcurrent), BACKGROUND_RECEIPT_TAIL].join("\n") : "";
 }
 
 /** The stable, prefix-cache friendly part of the delegation prompt. It never varies with Pi's codemode setting: Pi's own prompt already explains where workspace tools run. */
@@ -164,15 +165,16 @@ function delegationBody(agents: AgentConfig[]): string {
 
 export function installDelegationSections(
 	sections: Record<string, string>, agents: AgentConfig[], activeLeaseSources: Iterable<PhaseLeaseSource>,
-	orchestration = "",
+	orchestration = "", maxConcurrent: number = DEFAULT_MAX_CONCURRENT_SUBAGENTS,
 ): void {
-	const all = [...activeLeaseSources], { available } = dispatchCapacity(all);
+	// List every run that can hold a slot and up to MAX_RECENT_LEASES finished ones; active runs beyond the slots are counted, older finished ones are left out.
+	const all = [...activeLeaseSources], { available } = dispatchCapacity(all, maxConcurrent);
 	const active = all.filter(isActiveThread);
-	const activeLines = active.slice(0, MAX_CONCURRENT_SUBAGENTS).map(leaseLine);
-	if (active.length > MAX_CONCURRENT_SUBAGENTS) { const extra = active.length - MAX_CONCURRENT_SUBAGENTS; activeLines.push(`- … ${extra} more active lease${extra === 1 ? "" : "s"} omitted; inspect subagent_status before choosing disjoint work`); }
-	const activeLeases = activeLines.join("\n"), recent = all.filter(isSettledLease).slice(-MAX_CONCURRENT_SUBAGENTS).map(leaseLine).join("\n");
+	const activeLines = active.slice(0, maxConcurrent).map(leaseLine);
+	if (active.length > maxConcurrent) { const extra = active.length - maxConcurrent; activeLines.push(`- … ${extra} more active lease${extra === 1 ? "" : "s"} omitted; inspect subagent_status before choosing disjoint work`); }
+	const activeLeases = activeLines.join("\n"), recent = all.filter(isSettledLease).slice(-MAX_RECENT_LEASES).map(leaseLine).join("\n");
 	const leaseLines = [
-		formatDispatchSlots(available),
+		formatDispatchSlots(available, maxConcurrent),
 		...(activeLeases ? [`Running subagents (leave their files alone):\n${activeLeases}`] : []),
 		...(recent ? [`Finished recently (reuse via subagent_status; continue with subagent_message; don't redo):\n${recent}`] : []),
 	];

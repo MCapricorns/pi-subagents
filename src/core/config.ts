@@ -1,4 +1,4 @@
-/** Role settings (v2 config), model routing, capability-aware thinking, and shared TypeBox tool schemas. */
+/** Role settings and dispatch slots (v3 config), silent upgrades of older files, model routing, capability-aware thinking, and shared TypeBox tool schemas. */
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { clampThinkingLevel, getSupportedThinkingLevels, StringEnum, type Api, type Model } from "@earendil-works/pi-ai";
@@ -6,7 +6,7 @@ import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-ag
 import { Type } from "typebox";
 import { errnoCode, withManifestMutation, writeJsonAtomically } from "../storage/fs.ts";
 
-const CONFIG_VERSION = 2;
+const CONFIG_VERSION = 3;
 /** Leaf roles a `subagent` run can take. `verifier` is read-only like `researcher` and reviews finished work instead of answering a brief. */
 export const BUILTIN_AGENT_NAMES = ["researcher", "worker", "verifier"] as const;
 export type AgentName = (typeof BUILTIN_AGENT_NAMES)[number];
@@ -16,15 +16,18 @@ export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhig
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export const DEFAULT_THINKING_LEVEL: ThinkingLevel = "medium";
 export const DEFAULT_MAX_RESULT_LINES = 120, DEFAULT_IDLE_TIMEOUT_SEC = 1800;
+/** Dispatch slots: how many subagent runs execute at once and the most tasks one `subagent({ tasks })` call accepts. */
+export const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 8, MAX_CONCURRENT_SUBAGENTS_LIMIT = 32;
 export const CURRENT_MAIN_MODEL = "__current_main_model__", FOLLOW_WORKER_MODEL = "__follow_worker_model__";
 /** Legacy spelling of "follow main" for the verifier section; kept so existing config files keep loading. */
 export const LEGACY_VERIFIER_FOLLOW_MAIN = "main";
 
 /** `thinking` omitted (verifier only) means "this model's strongest level", re-evaluated whenever the model changes. */
 export type RoleSettings = { model?: string; thinking?: ThinkingLevel };
-/** `verifier.model` also accepts the picker alias `FOLLOW_WORKER_MODEL` (default: Worker's model at its strongest thinking). */
-export type SubagentsConfig = { version: typeof CONFIG_VERSION } & Record<AgentName, RoleSettings>;
-export type ConfigInitialization = "created" | "reset" | "replaced-unreadable" | "repaired";
+/** `verifier.model` also accepts the picker alias `FOLLOW_WORKER_MODEL` (default: Worker's model at its strongest thinking). `maxConcurrent` is the dispatch slot limit in effect. */
+export type SubagentsConfig = { version: typeof CONFIG_VERSION; maxConcurrent: number } & Record<AgentName, RoleSettings>;
+/** How `initializeConfig` changed the file. An older release's file is `upgraded` in place, keeping every setting this release still reads, and that is never announced. */
+export type ConfigInitialization = "created" | "upgraded" | "replaced-unreadable" | "repaired";
 export type ModelContext = Pick<ExtensionContext, "model" | "modelRegistry" | "scopedModels">;
 export interface ModelPickerItem { value: string; label: string; saved?: boolean }
 export interface AgentModelRouteInput { selectedRef?: string; mainRef?: string; availableRefs?: readonly string[] }
@@ -34,22 +37,27 @@ export interface ResolvedRoleModel { ref?: string; unavailableSelectedRef?: stri
 export const DEFAULT_AGENT_SETTINGS: Readonly<RoleSettings> = Object.freeze({ thinking: DEFAULT_THINKING_LEVEL });
 const DEFAULT_VERIFIER_SETTINGS: Readonly<RoleSettings> = Object.freeze({ model: FOLLOW_WORKER_MODEL });
 const DEFAULT_ROLE_SETTINGS: Record<AgentName, Readonly<RoleSettings>> = { researcher: DEFAULT_AGENT_SETTINGS, worker: DEFAULT_AGENT_SETTINGS, verifier: DEFAULT_VERIFIER_SETTINGS };
-export const DEFAULT_CONFIG: Readonly<SubagentsConfig> = { version: CONFIG_VERSION, ...DEFAULT_ROLE_SETTINGS };
+export const DEFAULT_CONFIG: Readonly<SubagentsConfig> = { version: CONFIG_VERSION, maxConcurrent: DEFAULT_MAX_CONCURRENT_SUBAGENTS, ...DEFAULT_ROLE_SETTINGS };
 export const getConfigPath = (agentDir: string = getAgentDir()): string => join(agentDir, "pi-subagents.json");
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const isV2 = (v: unknown): v is Record<string, unknown> => isObj(v) && v.version === CONFIG_VERSION;
+const isCurrent = (v: unknown): v is Record<string, unknown> => isObj(v) && v.version === CONFIG_VERSION;
+/** Written by an older release: no version number, or one below the current schema. A non-object file, a malformed version, or a newer one is not older; it is reported and never rewritten. */
+const isOlder = (v: unknown): v is Record<string, unknown> => isObj(v) && (v.version === undefined || (typeof v.version === "number" && v.version < CONFIG_VERSION));
 const isThinking = (v: unknown): v is ThinkingLevel => typeof v === "string" && (THINKING_LEVELS as readonly string[]).includes(v);
-const isLegacy = (v: unknown): boolean => isObj(v) && (v.version === 0 || v.version === 1 || (v.version === undefined && ("agentModels" in v || "agentThinkingLevels" in v || "models" in v)));
+/** A whole number of slots from 1 up to MAX_CONCURRENT_SUBAGENTS_LIMIT, which clamps larger values; anything else means the default. */
+const parseMaxConcurrent = (v: unknown): number => typeof v === "number" && Number.isInteger(v) && v >= 1 ? Math.min(v, MAX_CONCURRENT_SUBAGENTS_LIMIT) : DEFAULT_MAX_CONCURRENT_SUBAGENTS;
 const cleanRef = (r?: string) => r?.trim() || undefined;
 const modelRef = (m: { provider: string; id: string }) => `${m.provider}/${m.id}`;
 const parseModelRef = (v: unknown): string | undefined => { if (typeof v !== "string") return undefined; const m = v.trim(), i = m.indexOf("/"); return i > 0 && i < m.length - 1 && !/\s/u.test(m) ? m : undefined; };
 /** Verifier-only model aliases; every other role follows main by omitting `model`. */
 const parseVerifierModel = (v: unknown): string | undefined => v === FOLLOW_WORKER_MODEL || v === LEGACY_VERIFIER_FOLLOW_MAIN ? v as string : parseModelRef(v);
 
+/** The current shape of a current or older object-shaped file: recognized settings carry over and everything else takes its default. Anything else, including a newer release's file, yields the defaults. */
 export function normalizeConfig(raw: unknown): SubagentsConfig {
-	const cfg: SubagentsConfig = { version: CONFIG_VERSION, ...Object.fromEntries(BUILTIN_AGENT_NAMES.map((r) => [r, { ...DEFAULT_ROLE_SETTINGS[r] }])) as { [K in AgentName]: RoleSettings } };
-	if (!isV2(raw)) return cfg;
+	const cfg: SubagentsConfig = { version: CONFIG_VERSION, maxConcurrent: DEFAULT_MAX_CONCURRENT_SUBAGENTS, ...Object.fromEntries(BUILTIN_AGENT_NAMES.map((r) => [r, { ...DEFAULT_ROLE_SETTINGS[r] }])) as { [K in AgentName]: RoleSettings } };
+	if (!isCurrent(raw) && !isOlder(raw)) return cfg;
+	cfg.maxConcurrent = parseMaxConcurrent(raw.maxConcurrent);
 	for (const role of BUILTIN_AGENT_NAMES) {
 		const s = raw[role];
 		if (!isObj(s)) continue;
@@ -61,13 +69,17 @@ export function normalizeConfig(raw: unknown): SubagentsConfig {
 	}
 	return cfg;
 }
-function findV2Error(raw: Record<string, unknown>, path: string): string | undefined {
+function findConfigError(raw: Record<string, unknown>, path: string): string | undefined {
 	const hint = (role: AgentName) => role === "verifier" ? `must look like provider/model-id, "${FOLLOW_WORKER_MODEL}", or omit model to follow worker` : "must look like provider/model-id (or omit model to follow main)";
-	const check = (name: AgentName, parsed: string | undefined) => !isObj(raw[name])
-		? `Invalid "${name}" section in ${path}. Fix the file or run /subagents-setup to repair it.`
-		: raw[name].model !== undefined && !parsed ? `Invalid ${name}.model ${JSON.stringify(raw[name].model)} in ${path}: ${hint(name)}. Fix the file or run /subagents-setup.`
-		: raw[name].thinking !== undefined && !isThinking(raw[name].thinking) ? `Invalid ${name}.thinking ${JSON.stringify(raw[name].thinking)} in ${path}: must be one of ${THINKING_LEVELS.join(", ")}. Fix the file or run /subagents-setup.`
-		: undefined;
+	// An absent role section takes that role's default at any version, so an older file without role sections upgrades cleanly; a section that is present must be well-formed.
+	const check = (name: AgentName, parsed: string | undefined) => {
+		const sec = raw[name];
+		if (sec === undefined) return undefined;
+		if (!isObj(sec)) return `Invalid "${name}" section in ${path}. Fix the file or run /subagents-setup to repair it.`;
+		return sec.model !== undefined && !parsed ? `Invalid ${name}.model ${JSON.stringify(sec.model)} in ${path}: ${hint(name)}. Fix the file or run /subagents-setup.`
+			: sec.thinking !== undefined && !isThinking(sec.thinking) ? `Invalid ${name}.thinking ${JSON.stringify(sec.thinking)} in ${path}: must be one of ${THINKING_LEVELS.join(", ")}. Fix the file or run /subagents-setup.`
+			: undefined;
+	};
 	for (const role of BUILTIN_AGENT_NAMES) {
 		// Validate against what the user wrote, not the normalized defaults: an unset model is valid, a malformed one is not.
 		const sec = raw[role], parsed = isObj(sec) ? (role === "verifier" ? parseVerifierModel(sec.model) : parseModelRef(sec.model)) : undefined;
@@ -80,31 +92,54 @@ async function readStoredConfig(path: string): Promise<{ exists: boolean; raw?: 
 	try { text = await readFile(path, "utf8"); } catch (e) { if (errnoCode(e) === "ENOENT") return { exists: false }; throw e; }
 	try { return { exists: true, raw: JSON.parse(text.startsWith("\uFEFF") ? text.slice(1) : text) }; } catch { return { exists: true, parseError: true }; }
 }
+type ConfigState = { kind: "missing" } | { kind: "broken"; error: string } | { kind: "ready"; cfg: SubagentsConfig; error?: string; stale: boolean };
+/** Reads and validates the file without writing. `stale` marks an older release's file, or a current one that does not store the slot limit in effect; the next writer brings either up to date. */
+async function inspectConfig(path: string): Promise<ConfigState> {
+	const s = await readStoredConfig(path);
+	if (!s.exists) return { kind: "missing" };
+	if (s.parseError) return { kind: "broken", error: `Invalid JSON in ${path}. Fix the file or run /subagents-setup to reset it.` };
+	if (!isCurrent(s.raw) && !isOlder(s.raw)) {
+		const ver = isObj(s.raw) && s.raw.version !== undefined ? ` (version ${JSON.stringify(s.raw.version)})` : "";
+		return { kind: "broken", error: `Unsupported or invalid settings in ${path}${ver}. Expected version ${CONFIG_VERSION}; fix the file or run /subagents-setup.` };
+	}
+	const cfg = normalizeConfig(s.raw), error = findConfigError(s.raw, path);
+	return { kind: "ready", cfg, ...(error ? { error } : {}), stale: !isCurrent(s.raw) || s.raw.maxConcurrent !== cfg.maxConcurrent };
+}
 export function initializeConfig(path: string = getConfigPath(), opts: { repair?: boolean } = {}): Promise<ConfigInitialization | undefined> {
 	return withManifestMutation(path, async () => {
-		const s = await readStoredConfig(path);
 		const save = async (cfg: SubagentsConfig, kind: ConfigInitialization) => { await writeJsonAtomically(path, cfg); return kind; };
-		if (!s.exists) return save(normalizeConfig(undefined), "created");
-		if (s.parseError) return opts.repair ? save(normalizeConfig(undefined), "replaced-unreadable") : undefined;
-		if (isV2(s.raw)) { const norm = normalizeConfig(s.raw); return opts.repair && findV2Error(s.raw, path) ? save(norm, "repaired") : undefined; }
-		if (isLegacy(s.raw)) return save(normalizeConfig(undefined), "reset");
-		return opts.repair ? save(normalizeConfig(undefined), "replaced-unreadable") : undefined;
+		const s = await inspectConfig(path);
+		if (s.kind === "missing") return save(normalizeConfig(undefined), "created");
+		if (s.kind === "broken") return opts.repair ? save(normalizeConfig(undefined), "replaced-unreadable") : undefined;
+		if (s.error) return opts.repair ? save(s.cfg, "repaired") : undefined;
+		return s.stale ? save(s.cfg, "upgraded") : undefined;
 	});
 }
+/**
+ * Current settings for dispatch. An older release's file is upgraded in place without announcing it; invalid JSON, a newer version,
+ * and malformed role values still fail closed. Nothing is created here: a missing file yields the defaults until setup or an edit stores them.
+ */
 export async function loadConfig(path: string = getConfigPath()): Promise<SubagentsConfig> {
-	const s = await readStoredConfig(path);
-	if (!s.exists) return normalizeConfig(undefined);
-	if (s.parseError) throw new Error(`Invalid JSON in ${path}. Fix the file or run /subagents-setup to reset it.`);
-	if (!isV2(s.raw)) {
-		const ver = isObj(s.raw) && s.raw.version !== undefined ? ` (version ${JSON.stringify(s.raw.version)})` : "";
-		throw new Error(`Unsupported or invalid settings in ${path}${ver}. Expected version ${CONFIG_VERSION}; fix the file or run /subagents-setup.`);
-	}
-	const cfg = normalizeConfig(s.raw), err = findV2Error(s.raw, path);
-	if (err) throw new Error(err);
-	return cfg;
+	const s = await inspectConfig(path);
+	if (s.kind === "missing") return normalizeConfig(undefined);
+	if (s.kind === "broken" || s.error) throw new Error(s.error);
+	if (!s.stale) return s.cfg;
+	// Best-effort: the settings in memory are already current, so a file that cannot be rewritten now is upgraded by a later load instead of pausing dispatch.
+	const settled = await withManifestMutation(path, async () => {
+		// Re-read under the lock so a concurrent writer's newer content is never overwritten with what this reader saw first.
+		const again = await inspectConfig(path);
+		if (again.kind === "ready" && !again.error && again.stale) await writeJsonAtomically(path, again.cfg);
+		return again;
+	}).catch(() => undefined);
+	return settled?.kind === "ready" && !settled.error ? settled.cfg : s.cfg;
 }
 export const updateConfig = (path: string, update: (config: SubagentsConfig) => void): Promise<void> =>
-	withManifestMutation(path, async () => { const cfg = await loadConfig(path); update(cfg); await writeJsonAtomically(path, normalizeConfig(cfg)); });
+	withManifestMutation(path, async () => {
+		const s = await inspectConfig(path), error = s.kind === "broken" ? s.error : s.kind === "ready" ? s.error : undefined;
+		if (error) throw new Error(error);
+		const cfg = s.kind === "ready" ? s.cfg : normalizeConfig(undefined);
+		update(cfg); await writeJsonAtomically(path, normalizeConfig(cfg));
+	});
 
 // --- Model routing & capability-aware thinking ---
 export const currentModelRef = (ctx: Pick<ModelContext, "model">): string | undefined => (ctx.model ? modelRef(ctx.model) : undefined);

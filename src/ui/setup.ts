@@ -9,8 +9,8 @@ const PAGE_SIZE = 10, PASTE_START = "\x1b[200~", PASTE_END = "\x1b[201~";
 const ROLE_TITLES: Record<AgentName, string> = { researcher: "Researcher", worker: "Worker", verifier: "Verifier" };
 const ROLE_DEFAULTS: Record<AgentName, string> = { researcher: "Follow main · medium", worker: "Follow main · medium", verifier: "Follow worker · strongest" };
 const THINKING_HINTS: Record<ThinkingLevel, string> = { off: "no reasoning tokens", minimal: "minimal reasoning", low: "light reasoning", medium: "balanced reasoning", high: "deep reasoning", xhigh: "extra-deep reasoning", max: "strongest reasoning" };
-const INIT_ACTIONS: Record<ConfigInitialization, string> = {
-	reset: "replaced your older-format settings with defaults at ",
+/** Announced changes only: an older release's file is upgraded silently, so `upgraded` deliberately has no entry. */
+const INIT_ACTIONS: Record<Exclude<ConfigInitialization, "upgraded">, string> = {
 	"replaced-unreadable": "replaced the unreadable or unsupported config with default settings at ",
 	repaired: "repaired invalid role settings at ", created: "initialized role settings at ",
 };
@@ -117,7 +117,7 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 	if (ctx.mode !== "tui") { ctx.ui.notify("/subagents-setup requires Pi's interactive TUI.", "error"); return; }
 	try {
 		const init = await initializeConfig(configPath, { repair: true });
-		if (init) ctx.ui.notify("pi-subagents: " + INIT_ACTIONS[init] + configPath + ".", "info");
+		if (init && init !== "upgraded") ctx.ui.notify("pi-subagents: " + INIT_ACTIONS[init] + configPath + ".", "info");
 		while (true) {
 			const config = await loadConfig(configPath), models = availableModelsInScope(ctx);
 			const rows: Array<{ label: string; role?: AgentName; reset?: true }> = [
@@ -137,6 +137,6 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 export async function ensureDefaultConfig(ctx: ExtensionContext, configPath: string = getConfigPath()): Promise<void> {
 	try {
 		const result = await initializeConfig(configPath);
-		if (result) ctx.ui.notify(`pi-subagents: ${INIT_ACTIONS[result]}${configPath}. Run /subagents-setup to configure Researcher, Worker, and Verifier. Researcher/Worker default to Follow main · medium; Verifier defaults to Follow worker · strongest.`, "info");
+		if (result && result !== "upgraded") ctx.ui.notify(`pi-subagents: ${INIT_ACTIONS[result]}${configPath}. Run /subagents-setup to configure Researcher, Worker, and Verifier. Researcher/Worker default to Follow main · medium; Verifier defaults to Follow worker · strongest.`, "info");
 	} catch (error) { ctx.ui.notify(`pi-subagents could not initialize settings: ${errorMessage(error)}. Fix the config path and run /subagents-setup.`, "warning"); }
 }

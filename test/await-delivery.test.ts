@@ -304,7 +304,7 @@ it("applies a batch cwd and keeps accepted run IDs visible beside launch failure
 		const result = await h.invoke("subagent", { agent: undefined, task: undefined, cwd: "packages", tasks }, true);
 		assert.deepEqual(h.ids.map((id) => h.runtime.threads.get(id)?.cwd), [join(h.root, "packages"), join(h.root, "packages", "nested")]);
 		assert.match(result.content[0].text, /^Accepted 2 subagent runs/u);
-		assert.match(result.content[0].text, /Dispatch slots: 3\/5 free/u);
+		assert.match(result.content[0].text, /Dispatch slots: 6\/8 free/u);
 		for (const id of h.ids) assert.ok(result.content[0].text.includes(`#${id} researcher`));
 		assert.match(result.content[0].text, /tasks\[1\] \(worker\) failed to start/u);
 		assert.match(h.renderDispatchResult(result, { expanded: false, isPartial: false }), /worker · not started · Configured model is unavailable/u);
@@ -388,7 +388,7 @@ for (const name of ["subagent", "subagent_message"]) {
 			try {
 				const result = await h.invoke(name, { wait: false }, false);
 				assert.equal(result.isError, undefined);
-				assert.match(result.content[0].text, /Dispatch slots: 4\/5 free/u);
+				assert.match(result.content[0].text, /Dispatch slots: 7\/8 free/u);
 				assert.deepEqual(h.routes, ["background"]);
 				assert.equal(h.runtime.settledRuns.size, 0);
 				h.finish(h.ids[0]!);

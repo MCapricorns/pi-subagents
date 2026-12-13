@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getSubagentsRoot } from "../src/storage/fs.ts";
 import { emptyUsage, monitor } from "../src/core/monitor.ts";
-import { MAX_CONCURRENT_SUBAGENTS } from "../src/agents/roles.ts";
+import { DEFAULT_MAX_CONCURRENT_SUBAGENTS } from "../src/core/config.ts";
 import { BackgroundTaskQueue } from "../src/agents/runner.ts";
 import { createRuntime, type CompletionMessageItem } from "../src/agents/runtime.ts";
 
@@ -39,40 +39,40 @@ function completion(agent: string): CompletionMessageItem {
 }
 
 describe("bounded background execution", () => {
-	it("runs up to five tasks concurrently, queues overflow FIFO, and frees slots on releaseSlot or cancel", async () => {
+	it("runs up to eight tasks concurrently, queues overflow FIFO, and frees slots on releaseSlot or cancel", async () => {
 		const queue = new BackgroundTaskQueue();
-		assert.equal(MAX_CONCURRENT_SUBAGENTS, 5);
-		assert.equal(queue.capacity, 5);
+		assert.equal(DEFAULT_MAX_CONCURRENT_SUBAGENTS, 8);
+		assert.equal(queue.capacity, 8);
 		const gate = deferred();
 		const settlementGate = deferred();
 		const started: number[] = [];
 		const releaseSlots: Array<() => void> = [];
-		const controllers = Array.from({ length: 8 }, (_, id) => queue.enqueue(async (_signal, releaseSlot) => {
+		const controllers = Array.from({ length: 11 }, (_, id) => queue.enqueue(async (_signal, releaseSlot) => {
 			started.push(id);
 			releaseSlots[id] = releaseSlot;
 			await gate.promise;
 			if (id === 0) await settlementGate.promise;
 		}));
 		try {
-			assert.deepEqual(started, [0, 1, 2, 3, 4]);
-			assert.equal(queue.activeCount, 5);
+			assert.deepEqual(started, [0, 1, 2, 3, 4, 5, 6, 7]);
+			assert.equal(queue.activeCount, 8);
 			assert.equal(queue.pendingCount, 3);
 
 			// Releasing a slot during settlement starts the next queued child while keeping ownership.
 			releaseSlots[0]!();
-			assert.deepEqual(started, [0, 1, 2, 3, 4, 5]);
-			assert.equal(queue.activeCount, 5);
+			assert.deepEqual(started, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+			assert.equal(queue.activeCount, 8);
 			assert.equal(queue.pendingCount, 2);
 
 			// Cancelling a queued task removes it immediately without running its body.
-			queue.cancel(controllers[6]);
-			assert.equal(controllers[6]!.signal.aborted, true);
-			await queue.waitForTask(controllers[6]);
+			queue.cancel(controllers[9]);
+			assert.equal(controllers[9]!.signal.aborted, true);
+			await queue.waitForTask(controllers[9]);
 			assert.equal(queue.pendingCount, 1);
 
 			gate.resolve();
 			await queue.waitForTask(controllers[1]);
-			assert.deepEqual(started, [0, 1, 2, 3, 4, 5, 7]);
+			assert.deepEqual(started, [0, 1, 2, 3, 4, 5, 6, 7, 8, 10]);
 
 			let idle = false;
 			void queue.waitForIdle().then(() => { idle = true; });
@@ -91,6 +91,28 @@ describe("bounded background execution", () => {
 		}
 	});
 
+	it("applies a new slot limit: raising it starts queued tasks and lowering it holds the next one until a slot frees", async () => {
+		const queue = new BackgroundTaskQueue(1);
+		const gates = Array.from({ length: 4 }, () => deferred());
+		const started: number[] = [];
+		const controllers = Array.from({ length: 4 }, (_, id) => queue.enqueue(async () => { started.push(id); await gates[id]!.promise; }));
+		assert.deepEqual(started, [0]);
+		queue.setConcurrency(3);
+		assert.deepEqual(started, [0, 1, 2]);
+		assert.equal(queue.capacity, 3);
+		queue.setConcurrency(2);
+		assert.equal(queue.activeCount, 3, "running tasks keep their slots");
+		assert.equal(queue.pendingCount, 1);
+		gates[0]!.resolve();
+		await queue.waitForTask(controllers[0]);
+		assert.deepEqual(started, [0, 1, 2], "a freed slot stays free while more than the limit are still running");
+		gates[1]!.resolve();
+		await queue.waitForTask(controllers[1]);
+		assert.deepEqual(started, [0, 1, 2, 3], "the next queued task starts once the running count drops below the limit");
+		gates[2]!.resolve();
+		gates[3]!.resolve();
+		await queue.waitForIdle();
+	});
 
 	it("reports a synchronous task exception and still releases ownership", async () => {
 		const queue = new BackgroundTaskQueue();

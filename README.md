@@ -31,7 +31,8 @@ Opens a 3-role menu (`Researcher`, `Worker`, `Verifier`). Changes save immediate
 
 ```json
 {
-  "version": 2,
+  "version": 3,
+  "maxConcurrent": 8,
   "researcher": { "model": "openai/gpt-5.4", "thinking": "medium" },
   "worker":     { "thinking": "high" },
   "verifier":   { }
@@ -40,6 +41,8 @@ Opens a 3-role menu (`Researcher`, `Worker`, `Verifier`). Changes save immediate
 
 - **Defaults:** `Researcher` and `Worker` default to **Follow main** (`medium` thinking). `Verifier` defaults to **Follow worker** at that model's **strongest** supported thinking level, and can also be switched to **Follow main** or a pinned model. Omitting `"verifier"` means `Follow worker · strongest`.
 - **Fail-closed routing:** If a pinned model (or a worker that `verifier` follows) becomes unavailable, that role shows `[unavailable]` and pauses instead of silently falling back to the main model. Default `Follow main` roles remain usable even when `/scoped-models` hides the main model from the picker.
+- **Dispatch slots:** `maxConcurrent` (a whole number, default `8`, at most `32`) is how many runs execute at once and the most tasks one `subagent({ tasks })` call accepts (a larger batch is rejected); runs beyond the free slots queue for one to open. A larger number is clamped to `32` and any other value falls back to the default, and the file is rewritten with the number in effect.
+- **Older files upgrade silently:** a settings file written by an older release is brought to the current version in place the first time it is read, keeping every role setting it still understands. Invalid JSON, a newer version, and malformed model or thinking values still pause dispatch until `/subagents-setup` repairs them.
 - An explicit model picked in `Alt+S` (or passed as `subagent({ model, thinking })`) may use the main model even when `/scoped-models` excludes it from the picker.
 
 | Role | Tools | Returns |
@@ -54,7 +57,7 @@ Read-only roles re-filter their tools inside the child process, so a steered bri
 
 | Tool | What it does |
 | --- | --- |
-| `subagent({ agent, task })` / `subagent({ tasks })` | Launch one run or up to five independent runs in parallel. Optional `model` + `thinking` pin a single run to a specific model; `wait: true` returns on first completion in interactive sessions. |
+| `subagent({ agent, task })` / `subagent({ tasks })` | Launch one run or a batch of independent runs in parallel (at most `maxConcurrent`, default 8). Optional `model` + `thinking` pin a single run to a specific model; `wait: true` returns on first completion in interactive sessions. |
 | `subagent_message({ id, message, context?, model?, thinking? })` | **Steer** a running or queued run, or **continue** a completed one in the same role and workspace. `context: "auto"` (default) reuses a copy of the retained session, `"session"` requires it, `"summary"` starts from a bounded summary. `model`/`thinking` override the follow-up run's model. |
 | `subagent_status({ id? })` | List runs, or one run's progress, failure, and retained result. Don't poll — results arrive automatically. |
 
