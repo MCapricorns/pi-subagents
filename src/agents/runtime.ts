@@ -4,13 +4,13 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { comparablePath, ensureSafeSubagentsRoot, getProjectRoot, getSubagentsRoot, isFlatSessionsContainer, pruneEmptyProjectDirs, removeSessionArtifact, type DirectoryOccupancyLock } from "../storage/fs.ts";
+import { comparablePath, ensureSafeSubagentsRoot, errorMessage, getProjectRoot, getSubagentsRoot, isFlatSessionsContainer, pruneEmptyProjectDirs, removeSessionArtifact, truncateUtf8Bytes, type DirectoryOccupancyLock } from "../storage/fs.ts";
 import { releaseWorktreeLock, type IsolationMode, type WorktreeFinalization, type WorktreeIsolation } from "../storage/git.ts";
 import { persistRecoveryRecords, recoveryRecordFromFinalization, removeRecoveryRecord } from "../storage/cleanup.ts";
 import type { ThinkingLevel } from "../core/config.ts";
 import { emptyUsage, formatCompletionBlock, formatDuration, formatTaskSummary, formatUsage, formatUsageTokens, formatWorktreeStatus, isFailedResult, isRunActiveStatus, monitor, plural, runLabel, statusLabel, sumUsage, type SingleResult, type UsageStats } from "../core/monitor.ts";
 import { isActiveThread, isLiveState, isLiveThread, type ThreadLifecycleOperation, type ThreadState } from "./roles.ts";
-import { BackgroundTaskQueue, type RunControl, type SteeringReceipt } from "./runner.ts";
+import { BackgroundTaskQueue, canChangeRunMessageState, type RunControl, type RunMessageState, type SteeringReceipt } from "./runner.ts";
 import { clearThreadLease } from "./guard.ts";
 
 export const CANCELLATION_STATS_ENTRY = "subagent-cancellation-stats";
@@ -22,11 +22,18 @@ export interface CompletionMessageItem { runId?: number; agent: string; block: s
 export interface SubagentThread {
 	id: number; durableId: string; agentName: string; task: string; cwd: string; executionCwd: string;
 	thinkingLevel?: ThinkingLevel; isolation: IsolationMode; automaticIsolation?: boolean; worktree?: WorktreeIsolation; state: ThreadState;
-	control: RunControl; lastSteering?: SteeringReceipt & { message: string }; queueController?: AbortController;
+	control: RunControl; lastSteering?: SteeringReceipt & { message: string }; messages?: RunMessage[]; queueController?: AbortController;
 	generationCompletion: Promise<void>; lifecycleVersion: number; lifecycleOperation?: ThreadLifecycleOperation;
 	sessionId?: string; sessionDir?: string; elapsedMs: number; lastResult?: SingleResult; retired?: boolean; waitingFor?: string; messagingEnabled?: boolean;
 	finalizeIsolation: (result?: SingleResult) => Promise<WorktreeFinalization | undefined>;
 }
+type RunMessageKind = "steer" | "follow-up";
+export type RunMessageSource = "main" | "user" | "sibling" | "panel";
+/**
+ * One message sent to a run. `state` reports only what was observed, so it never says `delivered` without a child-side signal;
+ * `note` explains the states that need it, and `runId` names the follow-up run or the sending sibling.
+ */
+export interface RunMessage { id: string; kind: RunMessageKind; source: RunMessageSource; sentAt: number; text: string; state: RunMessageState; note?: string; runId?: number }
 export interface SubagentRuntime {
 	configPath: string; backgroundQueue: BackgroundTaskQueue; getActiveTools: () => string[]; getToolInfos: () => ToolInfo[];
 	sessionActive: boolean; suppressCompletions: boolean; readonly isCompacting: boolean;
@@ -188,6 +195,34 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 	});
 	runtime.completionBatcher = createCompletionBatcher<CompletionMessageItem>({ emit: runtime.sendCompletionGroup });
 	return runtime;
+}
+
+// --- Per-run message log ---
+const RUN_MESSAGE_TEXT_MAX_BYTES = 4 * 1024, RUN_MESSAGES_MAX = 50;
+let runMessageSeq = 0;
+/** Logs one outgoing message on its run: the text is capped at 4 KiB and the oldest entries are dropped beyond 50. */
+export function appendRunMessage(thread: SubagentThread, message: Omit<RunMessage, "id" | "sentAt">): RunMessage {
+	const clipped = truncateUtf8Bytes(message.text, RUN_MESSAGE_TEXT_MAX_BYTES);
+	const record: RunMessage = { ...message, id: `m${++runMessageSeq}`, sentAt: Date.now(), text: clipped.truncated ? `${clipped.text}\n…(truncated at 4 KiB)` : clipped.text };
+	(thread.messages ??= []).push(record);
+	if (thread.messages.length > RUN_MESSAGES_MAX) thread.messages.splice(0, thread.messages.length - RUN_MESSAGES_MAX);
+	monitor.touch(thread.id); return record;
+}
+/** Moves a logged message to `state` when the delivery rules allow it; a message that reached a final state never changes. */
+export function setRunMessageState(thread: SubagentThread, id: string, state: RunMessageState, note?: string): boolean {
+	const record = thread.messages?.find((m) => m.id === id);
+	if (!record || !canChangeRunMessageState(record.state, state)) return false;
+	record.state = state; record.note = note; monitor.touch(thread.id); return true;
+}
+/** Steers a live run and logs the message on its thread; a refusal is recorded as rejected before the error is rethrown. */
+export async function steerThread(thread: SubagentThread, text: string, source: RunMessageSource, runId?: number): Promise<SteeringReceipt> {
+	const record = appendRunMessage(thread, { kind: "steer", source, text, state: "buffered", ...(runId !== undefined ? { runId } : {}) });
+	try {
+		const receipt = await thread.control.steer(text, (status) => { setRunMessageState(thread, record.id, status.state, status.note); });
+		thread.lastSteering = { ...receipt, message: formatTaskSummary(text, 160, false) };
+		if (receipt.disposition !== "buffered") setRunMessageState(thread, record.id, receipt.disposition);
+		return receipt;
+	} catch (error) { setRunMessageState(thread, record.id, "rejected", errorMessage(error)); throw error; }
 }
 
 // --- Destructive stop ---

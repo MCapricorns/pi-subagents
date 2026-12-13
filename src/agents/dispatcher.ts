@@ -11,9 +11,9 @@ import { DEFAULT_IDLE_TIMEOUT_SEC, loadConfig, resolveDispatchModelRoute, type S
 import { dispatchFailedResult, failedStartResult, formatTaskSummary, formatToolActivity, getResultError, isFailedResult, isModelLevelFailure, monitor, queuedResult, type SingleResult, type SubagentDetails } from "../core/monitor.ts";
 import { duplicatePhaseConflict, isReadOnlyRole, resolveAgentTools, type AgentConfig, type ThreadState } from "./roles.ts";
 import { CHILD_MESSAGING_TOOL_NAME } from "./child-messaging.ts";
-import { RunControl, runWorker, type ChildBridgeReply, type ChildBridgeRequest, type SubagentLiveEvent } from "./runner.ts";
+import { RunControl, runWorker, steerDropNote, type ChildBridgeReply, type ChildBridgeRequest, type SubagentLiveEvent } from "./runner.ts";
 import { clearThreadLease, findUnresolvedWriteOwner, findWriteScopeOwners, recordChildToolStart, waitForWriteOwners, writeOwnersToWait, type WriteOwner } from "./guard.ts";
-import { formatRuntimeCompletionBlock, parseExactRunId, safeNotify, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
+import { formatRuntimeCompletionBlock, parseExactRunId, safeNotify, steerThread, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
 
 interface DispatchEnvironment { ctx: ExtensionContext; config: SubagentsConfig; agents: AgentConfig[] }
 interface StartBackgroundOptions {
@@ -126,6 +126,8 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 		const settleTerminalResult = async (result: SingleResult, crashed: boolean): Promise<void> => {
 			const v = ++thread.lifecycleVersion; thread.lifecycleOperation = "settle";
 			const owns = () => runtime.threads.get(runId) === thread && thread.lifecycleVersion === v && thread.lifecycleOperation === "settle" && !thread.retired;
+			// A run that never reached runWorker (failed worktree preparation, model route error) still ends here, so its undelivered steers are dropped now.
+			thread.control.markSettled(steerDropNote(result) ?? "The subagent finished before injecting the message.");
 			try {
 				await thread.finalizeIsolation(result);
 				if (!owns()) return;
@@ -228,8 +230,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 							const worktreeNote = thread.isolation === "worktree" ? "\nNote: Sender is running in an isolated Git worktree; its uncommitted edits are not in the shared checkout yet." : "";
 							const steerText = `Message from sibling subagent #${runId} (${agent.name}):\n${msg}${worktreeNote}\nReply directly with subagent_message({ to: "#${runId}", message: "..." }) if needed.`;
 							try {
-								const receipt = await peer.control.steer(steerText);
-								peer.lastSteering = { ...receipt, message: formatTaskSummary(steerText, 160, false) };
+								const receipt = await steerThread(peer, steerText, "sibling", runId);
 								return { ok: true, text: `Delivered to #${peer.id} (${peer.agentName}) · ${receipt.disposition}.`, details: { targetId: peer.id, disposition: receipt.disposition } };
 							} catch (error) { return { ok: false, text: `Could not deliver to #${peer.id}: ${errorMessage(error)}` }; }
 						}

@@ -6,15 +6,24 @@ import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import childMessagingExtension, { CHILD_BRIDGE_PREFIX, CHILD_MESSAGING_TOOL_NAME } from "../src/agents/child-messaging.ts";
 import { createDispatchCore } from "../src/agents/dispatcher.ts";
+import { sendSubagentMessage } from "../src/agents/tools.ts";
 import { loadBuiltinAgents } from "../src/agents/roles.ts";
-import { RunControl, runCliAgentAttempt, type AttemptControl, type ChildBridgeRequest } from "../src/agents/runner.ts";
-import { createRuntime, type SubagentThread } from "../src/agents/runtime.ts";
+import { RunControl, runCliAgentAttempt, type AttemptControl, type ChildBridgeRequest, type DeliveryStatus, type SteeringReceipt } from "../src/agents/runner.ts";
+import { createRuntime, steerThread, type SubagentThread } from "../src/agents/runtime.ts";
 import { DEFAULT_CONFIG } from "../src/core/config.ts";
 import { getResultOutput, monitor } from "../src/core/monitor.ts";
 import { getSubagentsRoot } from "../src/storage/fs.ts";
 
-/** Minimal Pi RPC child: runs onPrompt and forwards extension_ui_response records to onUiResponse. */
-const fakeBridgeChildScript = (onPrompt: string, onUiResponse: string): string => `
+const ACK_QUEUED = 'send({ type: "response", id: command.id, command: "steer", success: true, data: { disposition: "queued" } });';
+/** Emits one user message the way Pi's agent loop does: a message_start followed by the matching message_end. */
+const USER_ECHO = (text: string) => `
+	send({ type: "message_start", message: { role: "user", content: [{ type: "text", text: ${text} }], timestamp: Date.now() } });
+	send({ type: "message_end", message: { role: "user", content: [{ type: "text", text: ${text} }], timestamp: Date.now() } });`;
+const SETTLE = `
+	assistant("stop", "done");
+	send({ type: "agent_settled", aborted: false });`;
+/** Minimal Pi RPC child: runs onPrompt, answers steer commands with onSteer, and forwards extension_ui_response records to onUiResponse. */
+const fakeBridgeChildScript = (onPrompt: string, onUiResponse: string, onSteer = ACK_QUEUED): string => `
 const send = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
 const assistant = (stopReason, text = "") => send({
 	type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], stopReason }
@@ -28,6 +37,7 @@ process.stdin.on("data", chunk => {
 		const command = JSON.parse(buffer.slice(0, index));
 		buffer = buffer.slice(index + 1);
 		if (command.type === "extension_ui_response") { ${onUiResponse} continue; }
+		if (command.type === "steer") { ${onSteer} continue; }
 		if (command.type !== "prompt") continue;
 		send({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
 		send({ type: "agent_start" });
@@ -131,7 +141,9 @@ describe("runCliAgentAttempt nonce-authenticated bridge", () => {
 		process.argv[1] = child;
 
 		const seen: ChildBridgeRequest[] = [];
-		const callerEnv: NodeJS.ProcessEnv = { ...process.env };
+		// This suite may itself run inside a bridged child process, so the inherited token is the baseline rather than an empty environment.
+		const inheritedToken = process.env.PI_SUBAGENT_BRIDGE_TOKEN, callerEnv: NodeJS.ProcessEnv = { ...process.env };
+		delete callerEnv.PI_SUBAGENT_BRIDGE_TOKEN;
 		const result = await runCliAgentAttempt({
 			defaultCwd: root,
 			agent: { name: "worker", description: "test", systemPrompt: "" },
@@ -152,7 +164,7 @@ describe("runCliAgentAttempt nonce-authenticated bridge", () => {
 		});
 
 		assert.equal(callerEnv.PI_SUBAGENT_BRIDGE_TOKEN, undefined, "caller env must not be mutated");
-		assert.equal(process.env.PI_SUBAGENT_BRIDGE_TOKEN, undefined, "process.env must not be mutated");
+		assert.equal(process.env.PI_SUBAGENT_BRIDGE_TOKEN, inheritedToken, "process.env must not be mutated");
 		assert.equal(result.exitCode, 0);
 		assert.deepEqual(seen, [
 			{ to: "main", message: "Hello parent" },
@@ -227,13 +239,13 @@ describe("end-to-end dispatcher child messaging bridge", () => {
 		} as unknown as ExtensionContext;
 		core.setEnvironment({ ctx, config: DEFAULT_CONFIG, agents: loadBuiltinAgents() });
 
-		const steeredMessages: string[] = [];
+		const steeredMessages: string[] = [], peerReports: Array<(status: DeliveryStatus) => void> = [];
 		const peerControl = new RunControl("Sibling task");
 		const peerAttemptToken = peerControl.beginAttempt();
 		const peerAttempt: AttemptControl = {
 			stop: async () => undefined,
-			steer: async (message) => {
-				steeredMessages.push(message);
+			steer: async (message, onStatus) => {
+				steeredMessages.push(message); if (onStatus) peerReports.push(onStatus);
 				return { requestId: "steer-peer-1", disposition: "queued", acknowledgedAt: Date.now() };
 			},
 		};
@@ -323,6 +335,10 @@ describe("end-to-end dispatcher child messaging bridge", () => {
 		assert.match(steeredMessages[0]!, new RegExp(`to: "#${started.runId}"`, "u"));
 		assert.doesNotMatch(steeredMessages[0]!, /isolated Git worktree/u);
 		assert.ok(runtime.threads.get(901)!.lastSteering, "lastSteering recorded on peer");
+		const peerLog = runtime.threads.get(901)!.messages!;
+		assert.deepEqual(peerLog.map((m) => [m.kind, m.source, m.runId, m.state]), [["steer", "sibling", started.runId, "queued"]], "a sibling forward is logged on the receiving run under the sender's id");
+		peerReports[0]!({ state: "delivered" });
+		assert.equal(peerLog[0]!.state, "delivered", "the receiving run follows the sender-side delivery report");
 
 		// 4-7: rejections
 		assert.equal(replies.r4.ok, false, "Swarm member rejected");
@@ -393,5 +409,178 @@ describe("end-to-end dispatcher child messaging bridge", () => {
 		runtime.sendChildMessage("Suppressed during cancel", { fromRunId: 52, fromAgent: "worker" });
 		assert.equal(sentMessages.filter((m) => m.msg.customType === "subagent-message").length, beforeCount + 2);
 		runtime.suppressCompletions = false;
+	});
+});
+
+/** Polls until `check` holds: the parent only learns about a child through its records, so tests wait on thread state. */
+async function until(check: () => boolean, label: string): Promise<void> {
+	for (const end = Date.now() + 10_000; !check(); ) {
+		if (Date.now() > end) throw new Error(`Timed out waiting for ${label}.`);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
+/** Runtime and dispatch core that launch the caller's fake child; teardown restores argv, clears the monitor, and removes every temp directory. */
+async function steeringHarness(t: { after: (fn: () => Promise<void>) => void }) {
+	const root = await mkdtemp(join(tmpdir(), "pi-subagents-steer-log-")), configPath = join(root, "pi-subagents.json"), childScript = join(root, "child.mjs"), previousScript = process.argv[1];
+	await writeFile(configPath, JSON.stringify({ ...DEFAULT_CONFIG, worker: { model: "fixture/main", thinking: "low" } }), "utf8");
+	const model = { provider: "fixture", id: "main", reasoning: true };
+	const ctx = { cwd: root, hasUI: true, ui: { notify: () => undefined }, scopedModels: [], model, modelRegistry: { getAll: () => [model], getAvailable: () => [model] } } as unknown as ExtensionContext;
+	const pi = { getActiveTools: () => ["read"], getAllTools: () => [], on: () => undefined, sendMessage: () => undefined } as unknown as ExtensionAPI;
+	const runtime = createRuntime(pi, configPath), core = createDispatchCore(runtime);
+	core.setEnvironment({ ctx, config: DEFAULT_CONFIG, agents: loadBuiltinAgents() });
+	t.after(async () => { process.argv[1] = previousScript; await runtime.shutdown(); monitor.clear(); await rm(getSubagentsRoot(configPath), { recursive: true, force: true }); await rm(root, { recursive: true, force: true }); });
+	const send = (id: number, message: string, source: "main" | "user" | "sibling" | "panel") => sendSubagentMessage(runtime, core, ctx, { id, message }, { source });
+	return { root, runtime, core, ctx, childScript, send };
+}
+
+describe("steering delivery log through a real child process", () => {
+	const scenarios: Array<{ name: string; onSteer: string; state: "delivered" | "dropped" | "handled"; receipt: "queued" | "handled"; note?: RegExp }> = [
+		{ name: "marks a steer delivered only after the child echoes it as a user message", onSteer: `
+			${ACK_QUEUED}
+			send({ type: "queue_update", steering: [command.message], followUp: [] });
+			${USER_ECHO("command.message")}
+			${SETTLE}`, state: "delivered", receipt: "queued" },
+		{ name: "marks an acknowledged steer dropped with a reason when the child settles without injecting it", onSteer: `
+			${ACK_QUEUED}
+			${SETTLE}`, state: "dropped", receipt: "queued", note: /The subagent finished before injecting the message\./u },
+		{ name: "records handled instead of delivered when an input hook consumed the steer", onSteer: `
+			send({ type: "response", id: command.id, command: "steer", success: true, data: { disposition: "handled" } });
+			${SETTLE}`, state: "handled", receipt: "handled" },
+	];
+	for (const scenario of scenarios) {
+		it(scenario.name, async (t) => {
+			const h = await steeringHarness(t);
+			await writeFile(h.childScript, fakeBridgeChildScript("", "", scenario.onSteer), "utf8");
+			process.argv[1] = h.childScript;
+			const started = await h.core.startBackground("worker", "Implement feature", h.root, "shared", { deliveryRoute: "await" });
+			const thread = h.runtime.threads.get(started.runId!)!;
+			await until(() => thread.state === "running", "the child to start");
+			const res = await h.send(thread.id, "Check src/api.ts line 42", "user");
+			assert.equal(res.ok, true, res.text);
+			assert.equal(thread.lastSteering?.disposition, scenario.receipt, "the receipt still reports only what the child acknowledged");
+			assert.equal(thread.messages?.length, 1);
+			await thread.generationCompletion;
+			assert.equal(h.runtime.settledRuns.get(thread.id)!.exitCode, 0, h.runtime.settledRuns.get(thread.id)!.errorMessage ?? "");
+			const [record] = thread.messages!;
+			assert.deepEqual([record.kind, record.source, record.text, record.state], ["steer", "user", "Check src/api.ts line 42", scenario.state]);
+			if (scenario.note) assert.match(record.note ?? "", scenario.note); else assert.equal(record.note, undefined);
+		});
+	}
+
+	it("delivers a steer buffered before launch together with the first prompt that carries it", async (t) => {
+		const h = await steeringHarness(t);
+		await writeFile(h.childScript, fakeBridgeChildScript(SETTLE, ""), "utf8");
+		process.argv[1] = h.childScript;
+		const started = await h.core.startBackground("worker", "Implement feature", h.root, "shared", { deliveryRoute: "await" });
+		const thread = h.runtime.threads.get(started.runId!)!;
+		// Sent while the run is still queued, so the parent folds it into the first prompt instead of writing a steer command.
+		assert.equal((await steerThread(thread, "Start with the failing test", "main")).disposition, "buffered");
+		assert.deepEqual([thread.messages![0]!.state, thread.lastSteering?.disposition], ["buffered", "buffered"]);
+		await thread.generationCompletion;
+		assert.equal(h.runtime.settledRuns.get(thread.id)!.exitCode, 0, h.runtime.settledRuns.get(thread.id)!.errorMessage ?? "");
+		assert.deepEqual(thread.messages!.map((m) => [m.text, m.state, m.note]), [["Start with the failing test", "delivered", undefined]], "the child accepting that prompt proves the folded steer reached the conversation");
+	});
+
+	it("reports a queued steer as unconfirmed, not dropped, when the run is stopped before its echo arrives", async (t) => {
+		const root = await mkdtemp(join(tmpdir(), "pi-subagents-steer-stop-")), child = join(root, "child.mjs"), previousScript = process.argv[1];
+		t.after(async () => { process.argv[1] = previousScript; await rm(root, { recursive: true, force: true }); });
+		// The child acknowledges but never echoes: at a stop nobody can tell whether it had already injected the message.
+		await writeFile(child, fakeBridgeChildScript("", "", ACK_QUEUED), "utf8");
+		process.argv[1] = child;
+		const control = new RunControl("Stopped steer"), reports: DeliveryStatus[] = [];
+		let flow: Promise<void> | undefined, began!: () => void;
+		const beganSteering = new Promise<void>((resolve) => { began = resolve; });
+		const attempt = runCliAgentAttempt({
+			defaultCwd: root, agent: { name: "worker", description: "test", systemPrompt: "" }, agentName: "worker", task: "Stopped steer", thinkingLevel: "off", idleTimeoutMs: 0,
+			scratchRoot: join(root, "tmp"), prompt: "Stopped steer", control, signal: AbortSignal.timeout(15_000), startupTimeoutMs: 5_000,
+			onLive: (event) => {
+				if (event.kind !== "status" || event.status !== "running" || flow) return;
+				flow = control.steer("Queued then stopped", (status) => { reports.push(status); }).then(() => undefined, () => undefined);
+				began();
+			},
+		});
+		await beganSteering; await flow; await control.stop("Test finished");
+		const result = await attempt;
+		assert.deepEqual(reports.map((status) => status.state), ["queued", "unconfirmed"], "a stop cannot know whether the child had already injected the message");
+		assert.match(reports.at(-1)!.note ?? "", /stopped before the child confirmed delivery/u);
+		assert.equal(result.stopReason, "aborted");
+	});
+	it("leaves steers unconfirmed on an acknowledgement timeout or a rewritten echo, and still accepts a later exact echo", async (t) => {
+		const root = await mkdtemp(join(tmpdir(), "pi-subagents-steer-unconfirmed-")), child = join(root, "child.mjs"), previousScript = process.argv[1];
+		t.after(async () => { process.argv[1] = previousScript; await rm(root, { recursive: true, force: true }); });
+		// "ignored" is never acknowledged, "rewritten" is echoed with other text, and "then exact" is rewritten first and echoed verbatim afterwards.
+		await writeFile(child, fakeBridgeChildScript("", "", `
+			if (command.message.includes("ignored")) continue;
+			${ACK_QUEUED}
+			${USER_ECHO('"Rewritten: " + command.message')}
+			if (command.message.includes("then exact")) { ${USER_ECHO("command.message")} ${USER_ECHO('"ignored steer"')} }
+		`), "utf8");
+		process.argv[1] = child;
+		const control = new RunControl("Unconfirmed steers"), reports: Array<[string, DeliveryStatus]> = [], outcomes: Array<[string, SteeringReceipt | Error]> = [];
+		let flow: Promise<void> | undefined, began!: () => void;
+		const beganSteering = new Promise<void>((resolve) => { began = resolve; });
+		const attempt = runCliAgentAttempt({
+			defaultCwd: root, agent: { name: "worker", description: "test", systemPrompt: "" }, agentName: "worker", task: "Unconfirmed steers", thinkingLevel: "off", idleTimeoutMs: 0,
+			scratchRoot: join(root, "tmp"), prompt: "Unconfirmed steers", control, steerAckTimeoutMs: 2_000, signal: AbortSignal.timeout(20_000), startupTimeoutMs: 5_000,
+			onLive: (event) => {
+				if (event.kind !== "status" || event.status !== "running" || flow) return;
+				const track = (text: string) => control.steer(text, (status) => { reports.push([text, status]); }).then<void, void>((r) => { outcomes.push([text, r]); }, (e: Error) => { outcomes.push([text, e]); });
+				flow = (async () => { await track("ignored steer"); await track("rewritten check"); await track("then exact"); })();
+				began();
+			},
+		});
+		// The attempt only returns once the child is gone, so the steers run first and the stop follows them.
+		await beganSteering; await flow;
+		// Let the child's echoes reach the parent before the stop: this test is about timeouts and rewrites, while the stop itself is covered above.
+		for (const deadline = Date.now() + 5_000; !reports.some(([s, status]) => s === "ignored steer" && status.state === "delivered"); ) {
+			if (Date.now() > deadline) throw new Error("The child's echoes never reached the parent: " + JSON.stringify(reports));
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		await control.stop("Test finished");
+		const result = await attempt;
+		const last = (text: string) => reports.filter(([s]) => s === text).at(-1)![1];
+		assert.match(String(outcomes.find(([s]) => s === "ignored steer")![1]), /No acknowledgement; message delivery is unconfirmed/u);
+		assert.deepEqual(reports.find(([s]) => s === "ignored steer")![1], { state: "unconfirmed", note: "No acknowledgement within 2 s; delivery is unconfirmed." }, "a timed-out acknowledgement never reads as delivered by itself");
+		assert.deepEqual(reports.filter(([s]) => s === "ignored steer").map(([, status]) => status.state), ["unconfirmed", "delivered"], "and a later echo of its exact text still proves injection");
+		assert.equal(last("ignored steer").note, undefined);
+		assert.equal((outcomes[1]![1] as SteeringReceipt).disposition, "queued");
+		assert.deepEqual(last("rewritten check"), { state: "unconfirmed", note: "A user message with different text arrived instead; the child may have rewritten this message." });
+		assert.deepEqual(reports.filter(([s]) => s === "then exact").map(([, status]) => status.state), ["queued", "unconfirmed", "delivered"], "a rewritten echo leaves the steer unconfirmed until its exact text turns up");
+		assert.equal(last("then exact").note, undefined, "the explanation of the earlier state goes away once the text is confirmed");
+		assert.equal(reports.some(([, status]) => status.state === "dropped"), false, "ending the run does not relabel unconfirmed steers as dropped");
+		assert.equal(result.stopReason, "aborted");
+	});
+
+	it("rejects a logged follow-up with the failure reason when the new run's first prompt is refused", async (t) => {
+		const h = await steeringHarness(t);
+		await writeFile(h.childScript, `
+const send = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+process.stdin.setEncoding("utf8");
+let buffer = "";
+process.stdin.on("data", (chunk) => {
+	buffer += chunk;
+	let index;
+	while ((index = buffer.indexOf("\\n")) >= 0) {
+		const command = JSON.parse(buffer.slice(0, index));
+		buffer = buffer.slice(index + 1);
+		if (command.type !== "prompt") continue;
+		send({ type: "response", id: command.id, command: "prompt", success: false, error: "Fixture model unavailable" });
+	}
+});
+`, "utf8");
+		process.argv[1] = h.childScript;
+		const source: SubagentThread = {
+			id: 910, durableId: "durable-910", agentName: "worker", task: "Audit API callers", cwd: h.root, executionCwd: h.root, isolation: "shared", state: "completed",
+			control: new RunControl("Audit API callers"), generationCompletion: Promise.resolve(), lifecycleVersion: 0, elapsedMs: 0, finalizeIsolation: async () => undefined,
+		};
+		h.runtime.threads.set(910, source);
+		const res = await sendSubagentMessage(h.runtime, h.core, h.ctx, { id: 910, message: "Continue the audit", context: "summary" }, { source: "panel" });
+		assert.equal(res.ok, true, res.text);
+		const followUp = h.runtime.threads.get(Number(res.details.id))!;
+		await followUp.generationCompletion;
+		const [record] = source.messages!;
+		assert.deepEqual([record.kind, record.source, record.runId, record.state, record.note], ["follow-up", "panel", followUp.id, "rejected", "Run failed: Fixture model unavailable"], "a prompt the child refused never carried the message");
+		assert.equal(h.runtime.settledRuns.get(followUp.id)!.dispatchFailed, true);
 	});
 });

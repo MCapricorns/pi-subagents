@@ -78,13 +78,14 @@ export default async (pi) => {
 				const cwd = followup ? join(workspaceRoot, "first-worktree") : workspaceRoot;
 				await mkdir(cwd, { recursive: true });
 				let steering: Promise<SteeringReceipt> | undefined;
+				const delivery: string[] = [];
 				const result = await runWorker({
 					defaultCwd: cwd, cwd, agent: { name: "worker", description: "fixture", systemPrompt: "Return the fixture answer.", model: "fixture/" + (failure ? "selected" : "main"), tools: [] },
 					agentName: "worker", task: "Test native session preservation", thinkingLevel: "off", idleTimeoutMs: 0,
 					sessionRoot: join(root, "sessions"), scratchRoot: join(root, "scratch"),
 					env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" }, signal: AbortSignal.timeout(25_000), control,
 					onLive: (event) => {
-						if ((mode === "steering" || mode === "handled") && !steering && event.kind === "status" && event.status === "running") steering = control.steer("Additional instruction");
+						if ((mode === "steering" || mode === "handled") && !steering && event.kind === "status" && event.status === "running") steering = control.steer("Additional instruction", (status) => { delivery.push(status.state); });
 					},
 				});
 				if (steering) {
@@ -93,6 +94,9 @@ export default async (pi) => {
 					assert.equal(receipt.disposition, mode === "handled" ? "handled" : "queued");
 					assert.ok(receipt.acknowledgedAt <= Date.now());
 				}
+				// Against the real Pi RPC process: a steer counts as delivered only once Pi echoes it as a user message, and a hook-handled one never does.
+				if (mode === "steering") assert.deepEqual(delivery, ["queued", "delivered"], "acknowledged as queued first, delivered only once echoed");
+				if (mode === "handled") assert.deepEqual(delivery, ["handled"]);
 				assert.equal(isFailedResult(result), failure, getResultOutput(result) + "\n" + result.stderr);
 				if (mode === "steering") assert.match(getResultOutput(result), /2 user messages/);
 				if (mode === "handled") assert.match(getResultOutput(result), /1 user messages/);

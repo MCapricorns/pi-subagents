@@ -80,7 +80,7 @@ export default function (pi: ExtensionAPI): void {
 			// Steers carry text only; let input with attached images reach main instead of dropping them.
 			if (mention && event.images?.length) ctx.ui.notify("Attached images cannot be routed to subagents; sending this message to main instead.", "info");
 			else if (mention?.kind === "run") {
-				const res = await sendSubagentMessage(runtime, dispatchCore, ctx, { id: mention.runId, message: mention.message, wait: false });
+				const res = await sendSubagentMessage(runtime, dispatchCore, ctx, { id: mention.runId, message: mention.message, wait: false }, { source: "user" });
 				ctx.ui.notify(res.text.split("\n")[0]!, res.ok ? "info" : "warning");
 				return { action: "handled" };
 			}
@@ -105,14 +105,14 @@ export default function (pi: ExtensionAPI): void {
 		dispatch: async ({ runId, agent, task, model, thinking }) => {
 			const live = runId !== undefined ? runtime.threads.get(runId) : undefined;
 			if (live && isLiveThread(live)) {
-				const res = await sendSubagentMessage(runtime, dispatchCore, ctx, { id: runId!, message: task, wait: false });
+				const res = await sendSubagentMessage(runtime, dispatchCore, ctx, { id: runId!, message: task, wait: false }, { source: "panel" });
 				if (!res.ok) throw new Error(res.text);
 				return res.text.split("\n")[0]!;
 			}
 			const level = (THINKING_LEVELS as readonly string[]).includes(thinking ?? "") ? thinking as ThinkingLevel : undefined;
 			if (runId !== undefined) {
 				// A completed run continues with its retained session; the picked model only applies to the follow-up run.
-				const res = await sendSubagentMessage(runtime, dispatchCore, ctx, { id: runId, message: task, wait: false, ...(model ? { model, thinking: level } : {}) });
+				const res = await sendSubagentMessage(runtime, dispatchCore, ctx, { id: runId, message: task, wait: false, ...(model ? { model, thinking: level } : {}) }, { source: "panel" });
 				if (!res.ok) throw new Error(res.text);
 				return res.text.split("\n")[0]!;
 			}

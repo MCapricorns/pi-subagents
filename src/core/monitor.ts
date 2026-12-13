@@ -350,6 +350,8 @@ export class MonitorStore {
 	getRuns(): RunView[] { return this.runs; }
 	clear(): void { if (this.runs.length) { this.runs = []; this.notify(); } }
 	removeRun(id: number): RunView | undefined { const i = this.runs.findIndex((r) => r.id === id); if (i === -1) return undefined; const [run] = this.runs.splice(i, 1); this.notify(); return run; }
+	/** Wakes subscribers after thread-only data changes (a run's message log); it notifies even when the run already left the store, because panels merge store rows with live threads. */
+	touch(_id: number): void { this.notify(); }
 	subscribe(cb: () => void): () => void { this.subs.add(cb); return () => { this.subs.delete(cb); }; }
 	summarize(r: RunView): string { return [r.agent, r.label, r.model, r.thinking && `thinking ${r.thinking}`, r.isolation === "worktree" && formatWorktreeStatus(r.integrationStatus, r.integrationApplied), formatUsageCompact(r.usage), formatElapsed(r)].filter(Boolean).join(" · "); }
 	private mutate(id: number, fn: (r: RunView) => boolean | void): void { const r = this.findRun(id); if (r && fn(r) !== false) this.notify(); }

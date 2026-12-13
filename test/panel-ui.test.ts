@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, visibleWidth, type KeybindingsManager, type TUI } from "@earendil-works/pi-tui";
 import { RunControl } from "../src/agents/runner.ts";
-import type { SubagentThread } from "../src/agents/runtime.ts";
+import type { RunMessage, SubagentThread } from "../src/agents/runtime.ts";
 import { emptyUsage, MonitorStore } from "../src/core/monitor.ts";
 import { openSubagentsPanel, SubagentsPanelComponent, type SubagentsPanelActions, type SubagentsPanelRuntime } from "../src/ui/panel.ts";
 
@@ -276,5 +276,89 @@ describe("SubagentsPanelComponent — run titles", () => {
 		} finally {
 			panel.dispose();
 		}
+	});
+});
+
+describe("SubagentsPanelComponent — message log", () => {
+	/** Reads the whole detail card: it shows 16 body rows at a time, so scroll with `j` and keep the newest row of every step. */
+	function detailText(panel: SubagentsPanelComponent, width: number): string {
+		const body = (lines: string[]) => lines.slice(1, -1).map((line) => line.replace(/│/gu, "").slice(1).trimEnd());
+		let lines = panel.render(width); const out = body(lines);
+		for (let step = 0; step < 200; step++) {
+			panel.handleInput("j");
+			const next = panel.render(width);
+			if (next.join("\n") === lines.join("\n")) break;
+			lines = next; out.push(body(next).at(-1)!);
+		}
+		return out.join("\n");
+	}
+	const at = (minute: number) => new Date(2026, 0, 2, 3, 4, minute).getTime(), stamp = (minute: number) => new Date(at(minute)).toTimeString().slice(0, 8);
+
+	it("shows each message under the task with time, state, and source, spells handled out, and counts messages on the run row", async (t) => {
+		const dir = await mkdtemp(join(tmpdir(), "pi-panel-ui-messages-"));
+		t.after(() => rm(dir, { recursive: true, force: true }));
+		const store = new MonitorStore();
+		const id = store.addRun("worker", "Fix token cache", "fixture/main", "medium", "shared");
+		store.setStatus(id, "running"); store.recordToolStart(id, "read", "read src/cache.ts");
+		const plain = store.addRun("researcher", "Map auth routing", "fixture/main", "medium", "shared");
+		store.setStatus(plain, "done");
+		const messages: RunMessage[] = [
+			{ id: "m1", kind: "steer", source: "main", sentAt: at(1), text: "Check the caller too", state: "delivered" },
+			{ id: "m2", kind: "steer", source: "user", sentAt: at(2), text: "Include edge cases", state: "dropped", note: "The subagent finished before injecting the message." },
+			{ id: "m3", kind: "steer", source: "panel", sentAt: at(3), text: "Pause after the next test run", state: "handled" },
+			{ id: "m4", kind: "follow-up", source: "panel", sentAt: at(4), text: "Recheck the callers", state: "buffered", runId: 42 },
+		];
+		const threads = new Map<number, SubagentThread>([
+			[id, makeThread({ id, agentName: "worker", task: "Fix token cache", state: "running", messages })],
+			[plain, makeThread({ id: plain, agentName: "researcher", task: "Map auth routing", state: "completed" })],
+		]);
+		const panel = new SubagentsPanelComponent({ threads }, { requestRender: () => undefined } as unknown as TUI, plainTheme, mockKeys, () => undefined, store);
+		t.after(() => panel.dispose());
+
+		// Run row: the count follows the activity and says how many messages never reached the model.
+		const list = panel.render(110).join("\n").split("\n");
+		assert.match(list[list.findIndex((line) => line.includes(`#${id} worker`)) + 1]!, /↳ read src\/cache\.ts · ✉4 · 3 not delivered/u);
+		assert.doesNotMatch(list[list.findIndex((line) => line.includes(`#${plain} researcher`)) + 1] ?? "", /✉/u, "a run without messages shows no count");
+
+		panel.handleInput("\r");
+		const detail = detailText(panel, 110);
+		const task = detail.indexOf("Task ─"), section = detail.indexOf("Messages ─"), activity = detail.indexOf("Activity ─");
+		assert.ok(task < section && section < activity, "Messages sits between Task and Activity");
+		assert.ok(detail.includes(`  ${stamp(1)} · delivered · main\n    Check the caller too`), detail);
+		assert.ok(detail.includes(`  ${stamp(2)} · dropped · user\n    ↳ The subagent finished before injecting the message.\n    Include edge cases`), detail);
+		assert.ok(detail.includes(`  ${stamp(3)} · handled · panel\n    ↳ Handled by an input hook in the child; it never reached the model.\n    Pause after the next test run`), "handled must say that it never reached the model");
+		assert.ok(detail.includes(`  ${stamp(4)} · buffered · panel · → #42\n    Recheck the callers`), detail);
+
+		// A run without messages has no Messages section at all.
+		panel.handleInput("\x1b"); panel.handleInput("\x1b[B"); panel.handleInput("\r");
+		assert.doesNotMatch(detailText(panel, 110), /Messages/u);
+	});
+
+	it("colours delivered as success, queued and buffered as warning, handled and unconfirmed as dim, rejected and dropped as error", async (t) => {
+		const dir = await mkdtemp(join(tmpdir(), "pi-panel-ui-message-colors-"));
+		t.after(() => rm(dir, { recursive: true, force: true }));
+		const store = new MonitorStore();
+		const id = store.addRun("worker", "Fix token cache", "fixture/main", "medium", "shared");
+		store.setStatus(id, "running");
+		const states: Array<RunMessage["state"]> = ["delivered", "queued", "buffered", "handled", "unconfirmed", "rejected", "dropped"];
+		const threads = new Map<number, SubagentThread>([[id, makeThread({ id, agentName: "worker", task: "Fix token cache", state: "running", messages: states.map((state, i) => ({ id: `m${i}`, kind: "steer" as const, source: "main" as const, sentAt: at(i), text: state, state })) })]]);
+		const tagged = { fg: (color: string, text: string) => `<${color}>${text}</>`, bold: (text: string) => text, bg: (_color: string, text: string) => text } as unknown as Theme;
+		const panel = new SubagentsPanelComponent({ threads }, { requestRender: () => undefined } as unknown as TUI, tagged, mockKeys, () => undefined, store);
+		t.after(() => panel.dispose());
+		panel.handleInput("\r");
+		const detail = detailText(panel, 100);
+		for (const [state, color] of [["delivered", "success"], ["queued", "warning"], ["buffered", "warning"], ["handled", "dim"], ["unconfirmed", "dim"], ["rejected", "error"], ["dropped", "error"]] as const) {
+			assert.match(detail, new RegExp(`<${color}>\\s*\\d\\d:\\d\\d:\\d\\d · ${state} · `, "u"), `${state} is ${color}`);
+		}
+	});
+
+	it("redraws when a run's message log changes after the run left the store", () => {
+		const store = new MonitorStore(); let renders = 0;
+		const panel = new SubagentsPanelComponent({ threads: new Map() }, { requestRender: () => { renders++; } } as unknown as TUI, plainTheme, mockKeys, () => undefined, store);
+		try {
+			const before = renders;
+			store.touch(99);
+			assert.ok(renders > before, "touch notifies panel subscribers even for a run the store no longer lists");
+		} finally { panel.dispose(); }
 	});
 });

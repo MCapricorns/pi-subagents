@@ -12,7 +12,7 @@ import { DEFAULT_CONFIG } from "../src/core/config.ts";
 import { emptyUsage, getResultOutput, monitor, statusLabel } from "../src/core/monitor.ts";
 import { formatPhaseLeaseReceipt, loadBuiltinAgents } from "../src/agents/roles.ts";
 import { RunControl } from "../src/agents/runner.ts";
-import { createRuntime } from "../src/agents/runtime.ts";
+import { createRuntime, steerThread } from "../src/agents/runtime.ts";
 import { createDispatchCore } from "../src/agents/dispatcher.ts";
 
 describe("dispatcher completion delivery", () => {
@@ -301,6 +301,32 @@ process.stdin.on("data", (chunk) => {
 		} finally {
 			process.argv[1] = previousScript;
 			await writeFile(join(root, "release-a"), "").catch(() => undefined);
+			await runtime.shutdown();
+			monitor.clear();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("drops steers buffered on a run that fails before its child starts, and keeps the failure reason", { timeout: 20_000 }, async () => {
+		const root = await mkdtemp(join(tmpdir(), "pi-subagents-steer-crash-"));
+		const pi = { on: () => undefined, getActiveTools: () => [], getAllTools: () => [], sendMessage: () => undefined } as unknown as ExtensionAPI;
+		const runtime = createRuntime(pi, join(root, "pi-subagents.json"));
+		try {
+			// The settings on disk name a model this session cannot provide. Dispatch checks the in-memory settings, the run re-reads the file and fails.
+			await writeFile(join(root, "pi-subagents.json"), JSON.stringify({ ...DEFAULT_CONFIG, worker: { model: "fixture/missing", thinking: "low" } }));
+			const model = { provider: "fixture", id: "main", reasoning: true };
+			const core = createDispatchCore(runtime);
+			core.setEnvironment({ ctx: { cwd: root, scopedModels: [], model, modelRegistry: { getAll: () => [model], getAvailable: () => [model] }, ui: { notify: () => undefined } } as unknown as ExtensionContext, config: DEFAULT_CONFIG, agents: loadBuiltinAgents() });
+			const started = await core.startBackground("worker", "Edit src/a.ts", root, "shared");
+			const thread = runtime.threads.get(started.runId!)!;
+			assert.equal((await steerThread(thread, "First check the callers", "main")).disposition, "buffered");
+			await thread.generationCompletion;
+			assert.equal(thread.state, "failed");
+			assert.equal(runtime.settledRuns.get(thread.id)!.dispatchFailed, true, "the run failed before any child process existed");
+			assert.deepEqual(thread.messages!.map((m) => [m.kind, m.source, m.text, m.state]), [["steer", "main", "First check the callers", "dropped"]], "the buffered steer is dropped once the run is over");
+			assert.match(thread.messages![0]!.note ?? "", /^Run failed: worker model fixture\/missing is unavailable in this session\./u);
+		} finally {
 			await runtime.shutdown();
 			monitor.clear();
 			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });

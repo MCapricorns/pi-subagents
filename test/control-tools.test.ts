@@ -7,13 +7,13 @@ import { getProjectRoot, getSubagentsRoot } from "../src/storage/fs.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { emptyUsage, formatCompletionBlock, monitor, type RunView } from "../src/core/monitor.ts";
 import type { ThreadState } from "../src/agents/roles.ts";
-import { RunControl, type AttemptControl } from "../src/agents/runner.ts";
+import { RunControl, type AttemptControl, type DeliveryStatus } from "../src/agents/runner.ts";
 import { createRuntime, formatRuntimeCompletionBlock, parseExactRunId, stopThreads, type SubagentRuntime, type SubagentThread } from "../src/agents/runtime.ts";
 import { createDispatchCore, type DispatchCore } from "../src/agents/dispatcher.ts";
-import { registerLookupTools } from "../src/agents/tools.ts";
+import { registerLookupTools, sendSubagentMessage } from "../src/agents/tools.ts";
 
 type RegisteredTool = {
 	exposure?: string;
@@ -79,6 +79,10 @@ async function execute(tool: RegisteredTool, params: Record<string, unknown> = {
 	});
 }
 
+/** ``sendSubagentMessage`` with an explicit message source, as the `@#id` mention and the Alt+S panel call it. */
+async function send(runtime: SubagentRuntime, core: DispatchCore | undefined, params: { id: number; message: string; context?: "summary" }, source: "main" | "user" | "sibling" | "panel") {
+	return sendSubagentMessage(runtime, core, { cwd: process.cwd(), hasUI: true, ui: { notify: () => undefined } } as unknown as ExtensionContext, params, { source });
+}
 async function shutdown(runtime: SubagentRuntime): Promise<void> {
 	runtime.threads.clear();
 	await runtime.shutdown();
@@ -326,7 +330,8 @@ describe("subagent_message", () => {
 			assert.equal(queued.lastSteering?.disposition, "buffered");
 			assert.equal(queued.lastSteering?.message, "Include edge cases");
 			assert.equal(monitor.findRun(610)?.activity, "waiting for #1 (src/a.ts)");
-			assert.deepEqual(queued.control.drainBufferedSteers(), ["Include edge cases"]);
+			assert.deepEqual(queued.messages?.map((m) => ({ kind: m.kind, source: m.source, state: m.state, text: m.text })), [{ kind: "steer", source: "main", state: "buffered", text: "Include edge cases" }], "a buffered steer is logged as still unknown to the child");
+			assert.deepEqual(queued.control.drainBufferedSteers().map((s) => s.text), ["Include edge cases"]);
 		} finally { await shutdown(runtime); }
 	});
 
@@ -343,7 +348,72 @@ describe("subagent_message", () => {
 			assert.equal(rejected.isError, true);
 			assert.match(resultText(rejected), /child rejected message/u);
 			assert.equal(thread.lastSteering?.message, "Check");
+			assert.deepEqual(thread.messages?.map((m) => [m.text, m.state, m.note]), [["Check", "queued", undefined], ["Another check", "rejected", "child rejected message"]], "a refused steer is kept and explains why");
 		} finally { await shutdown(runtime); }
+	});
+
+	it("logs every steer with its source and follows child-side delivery reports; handled never becomes delivered", async () => {
+		const { runtime, tools, sent } = harness();
+		const thread = makeThread(60);
+		const reports: Array<(status: DeliveryStatus) => void> = [], acks: Array<"queued" | "handled"> = ["queued", "queued", "handled"];
+		attachRunning(thread.control, { stop: async () => {}, steer: async (_message, onStatus) => { if (onStatus) reports.push(onStatus); return { disposition: acks[reports.length - 1] ?? "queued", acknowledgedAt: Date.now(), requestId: `steer-${reports.length}` }; } });
+		runtime.threads.set(60, thread);
+		seedRun({ id: 60, agent: "worker", task: thread.task, status: "running" });
+		try {
+			const fromMain = await execute(tools.get("subagent_message")!, { id: 60, message: "Check the caller" });
+			assert.equal(fromMain.isError, undefined);
+			assert.equal((await send(runtime, undefined, { id: 60, message: "Include edge cases" }, "panel")).ok, true);
+			assert.equal((await send(runtime, undefined, { id: 60, message: "Pause after the next test run" }, "user")).ok, true);
+			const log = thread.messages!;
+			assert.deepEqual(log.map((m) => [m.kind, m.source, m.text, m.state, m.note]), [
+				["steer", "main", "Check the caller", "queued", undefined], ["steer", "panel", "Include edge cases", "queued", undefined], ["steer", "user", "Pause after the next test run", "handled", undefined],
+			], "each message is logged separately with the state its acknowledgement proves");
+			assert.equal(new Set(log.map((m) => m.id)).size, 3); assert.ok(log.every((m) => m.sentAt <= Date.now()));
+			assert.equal(thread.lastSteering?.message, "Pause after the next test run", "lastSteering still mirrors the newest acknowledgement");
+
+			// Later child-side reports refine the log without touching the receipt-based lastSteering.
+			reports[0]!({ state: "delivered" }); reports[1]!({ state: "dropped", note: "The subagent finished before injecting the message." }); reports[2]!({ state: "delivered" });
+			assert.deepEqual(log.map((m) => [m.text, m.state, m.note]), [
+				["Check the caller", "delivered", undefined], ["Include edge cases", "dropped", "The subagent finished before injecting the message."], ["Pause after the next test run", "handled", undefined],
+			], "an input hook consumed the handled message, so no later report may call it delivered");
+			const status = resultText(await execute(tools.get("subagent_status")!, { id: 60 }));
+			assert.match(status, /last steering: handled/u);
+			assert.equal(sent.length, 0);
+		} finally { await shutdown(runtime); }
+	});
+
+	it("records a follow-up on the source run: delivered once the new run accepts its prompt, rejected with the reason otherwise", async () => {
+		const root = await mkdtemp(join(tmpdir(), "pi-subagents-followup-log-"));
+		let launches = 0;
+		const core = { setEnvironment() {}, async startBackground() {
+			launches++;
+			if (launches > 2) return { agent: "worker", task: "", exitCode: 1, messages: [], stderr: "no free slot", usage: emptyUsage(), errorMessage: "no free slot", dispatchFailed: true };
+			const next = makeThread(60 + launches, "queued"); runtime.threads.set(next.id, next); return { runId: next.id };
+		} } as unknown as DispatchCore;
+		const { runtime, tools } = harness(join(root, "config.json"), core);
+		const source = makeThread(72, "completed");
+		runtime.threads.set(72, source);
+		try {
+			const tool = tools.get("subagent_message")!;
+			const accepted = await send(runtime, core, { id: 72, message: "Verify the callers", context: "summary" }, "panel");
+			assert.equal(accepted.ok, true, accepted.text);
+			assert.deepEqual({ kind: source.messages![0]!.kind, source: source.messages![0]!.source, text: source.messages![0]!.text, runId: source.messages![0]!.runId, state: source.messages![0]!.state },
+				{ kind: "follow-up", source: "panel", text: "Verify the callers", runId: 61, state: "buffered" }, "a queued follow-up counts as unknown to its child until the prompt is accepted");
+			runtime.threads.get(61)!.control.acceptPrompt();
+			assert.equal(source.messages![0]!.state, "delivered");
+
+			const failed = await execute(tool, { id: 72, message: "Add the regression test", context: "summary" });
+			assert.equal(failed.isError, undefined, resultText(failed));
+			assert.equal(source.messages![1]!.state, "buffered");
+			runtime.threads.get(62)!.control.markSettled("Run failed: Fixture selected model unavailable");
+			assert.deepEqual([source.messages![1]!.state, source.messages![1]!.note], ["rejected", "Run failed: Fixture selected model unavailable"], "a run that ends before accepting the prompt rejects the follow-up");
+
+			const notStarted = await execute(tool, { id: 72, message: "Run the checks", context: "summary" });
+			assert.equal(notStarted.isError, true);
+			assert.deepEqual([source.messages![2]!.state, source.messages![2]!.note, source.messages![2]!.runId], ["rejected", "Could not continue #72: no free slot", undefined], "a follow-up that never starts is rejected with the dispatch error");
+			assert.equal(launches, 3);
+			assert.equal(source.lastSteering, undefined, "follow-ups never masquerade as steering receipts");
+		} finally { await shutdown(runtime); await rm(root, { recursive: true, force: true }); }
 	});
 
 	it("copies the completed session and preserves role and workspace for the new run", async () => {

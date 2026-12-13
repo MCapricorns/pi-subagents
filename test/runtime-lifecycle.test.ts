@@ -8,7 +8,7 @@ import { getSubagentsRoot } from "../src/storage/fs.ts";
 import { emptyUsage, monitor } from "../src/core/monitor.ts";
 import { DEFAULT_MAX_CONCURRENT_SUBAGENTS } from "../src/core/config.ts";
 import { BackgroundTaskQueue } from "../src/agents/runner.ts";
-import { createRuntime, type CompletionMessageItem } from "../src/agents/runtime.ts";
+import { appendRunMessage, createRuntime, setRunMessageState, type CompletionMessageItem, type SubagentThread } from "../src/agents/runtime.ts";
 
 // Unique config dir per runtime: getSubagentsRoot hashes dirname(configPath), and shared dirs make concurrent
 // test files' teardowns delete each other's storage.
@@ -323,5 +323,50 @@ describe("completion delivery ownership", () => {
 			monitor.clear();
 			await rm(getSubagentsRoot(configPath), { recursive: true, force: true });
 		}
+	});
+});
+
+describe("per-run message log", () => {
+	it("caps a run at 50 messages and 4 KiB per message, dropping the oldest first", () => {
+		const thread = { id: 1 } as unknown as SubagentThread;
+		const logged = Array.from({ length: 52 }, (_, i) => appendRunMessage(thread, { kind: "steer", source: "main", text: `note ${i}`, state: "buffered" }));
+		assert.deepEqual([thread.messages!.length, thread.messages![0]!.text, thread.messages!.at(-1)!.text], [50, "note 2", "note 51"], "the oldest two make room");
+		assert.equal(new Set(thread.messages!.map((m) => m.id)).size, 50, "ids stay unique within a run");
+		assert.deepEqual([logged[0]!.kind, logged[0]!.source, logged[0]!.state, typeof logged[0]!.sentAt], ["steer", "main", "buffered", "number"]);
+
+		// "é" takes two bytes in UTF-8, so the cap has to land on a character boundary.
+		const long = appendRunMessage(thread, { kind: "follow-up", source: "panel", text: "é".repeat(3_000), state: "buffered", runId: 9 });
+		assert.match(long.text, /\n…\(truncated at 4 KiB\)$/u);
+		assert.ok(Buffer.byteLength(long.text, "utf8") <= 4 * 1024 + 32, `capped text is ${Buffer.byteLength(long.text, "utf8")} bytes`);
+		assert.equal(thread.messages![0]!.text, "note 3", "one more oldest entry is evicted for the new message");
+		assert.deepEqual([long.kind, long.source, long.runId], ["follow-up", "panel", 9]);
+	});
+
+	it("moves a message only along the delivery rules and wakes monitor subscribers on every change", () => {
+		const thread = { id: 7 } as unknown as SubagentThread;
+		let notified = 0;
+		const unsubscribe = monitor.subscribe(() => { notified++; });
+		try {
+			const acked = appendRunMessage(thread, { kind: "steer", source: "sibling", text: "Check", state: "buffered", runId: 3 });
+			assert.equal(notified, 1, "logging a message is a change");
+			assert.equal(setRunMessageState(thread, acked.id, "queued"), true);
+			assert.equal(setRunMessageState(thread, acked.id, "handled"), false, "a queued acknowledgement cannot turn into handled");
+			assert.equal(setRunMessageState(thread, acked.id, "delivered"), true);
+			assert.equal(setRunMessageState(thread, acked.id, "dropped"), false, "delivered is final");
+			assert.equal(setRunMessageState(thread, acked.id, "delivered"), false, "repeating a state is not a change");
+			assert.equal(acked.note, undefined);
+			assert.deepEqual([acked.state, acked.runId, acked.source], ["delivered", 3, "sibling"]);
+
+			const late = appendRunMessage(thread, { kind: "steer", source: "main", text: "Late", state: "buffered" });
+			assert.equal(setRunMessageState(thread, late.id, "unconfirmed", "No acknowledgement within 10 s; delivery is unconfirmed."), true);
+			assert.equal(setRunMessageState(thread, late.id, "dropped", "The run ended"), false, "ending the run cannot relabel an unconfirmed message");
+			assert.equal(setRunMessageState(thread, late.id, "delivered"), true, "a later exact-text echo still confirms it");
+			assert.equal(late.note, undefined, "the explanation of the earlier state leaves with it");
+			assert.equal(setRunMessageState(thread, "missing", "delivered"), false);
+			assert.equal(notified, 6);
+
+			monitor.touch(99);
+			assert.equal(notified, 7, "touch wakes subscribers even for a run the store no longer lists");
+		} finally { unsubscribe(); }
 	});
 });

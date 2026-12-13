@@ -11,7 +11,7 @@ import { BUILTIN_AGENT_NAMES, DEFAULT_MAX_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_S
 import { cleanDisplayText, emptyUsage, formatDuration, formatExpandedBrief, formatTaskSummary, formatUsage, formatWorktreeStatus, getResultError, getResultOutput, isFailedResult, monitor, resolveRunLabels, statusIcon, type SingleResult, type SubagentDetails } from "../core/monitor.ts";
 import { BACKGROUND_RECEIPT_TAIL, dispatchCapacity, duplicateDispatchRemedy, duplicatePhaseConflict, findDuplicateDispatch, formatDispatchSlots, formatPhaseLeaseReceipt, isReadOnlyRole, loadBuiltinAgents, statusDisplayState } from "./roles.ts";
 import { findBatchWriteOverlaps, formatMergedWorkerTask, releasePendingDispatch } from "./guard.ts";
-import { awaitRunResultsAndFinalize, formatRuntimeCompletionBlock, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
+import { appendRunMessage, awaitRunResultsAndFinalize, formatRuntimeCompletionBlock, setRunMessageState, steerThread, type RunMessageSource, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
 import { createDispatchCore, type DispatchCore } from "./dispatcher.ts";
 
 
@@ -163,15 +163,14 @@ interface SubagentMessageResult {
 export async function sendSubagentMessage(
 	runtime: SubagentRuntime, dispatchCore: DispatchCore | undefined, ctx: ExtensionContext,
 	params: { id: number; message: string; context?: "auto" | "session" | "summary"; wait?: boolean; model?: string; thinking?: ThinkingLevel },
-	opts: { signal?: AbortSignal; onProgress?: (text: string) => void } = {},
+	opts: { signal?: AbortSignal; onProgress?: (text: string) => void; source?: RunMessageSource } = {},
 ): Promise<SubagentMessageResult> {
-	const thread = runtime.threads.get(params.id), fail = (text: string): SubagentMessageResult => ({ ok: false, text, details: {} });
+	const thread = runtime.threads.get(params.id), source = opts.source ?? "main", fail = (text: string): SubagentMessageResult => ({ ok: false, text, details: {} });
 	if (opts.signal?.aborted) return fail("Subagent message cancelled before delivery.");
 	if (!thread || thread.retired) return fail(`No available run matches #${params.id} in this session.`);
 	if ((thread.state === "running" || thread.state === "queued") && !thread.lifecycleOperation) {
 		try {
-			const receipt = await thread.control.steer(params.message), buffered = receipt.disposition === "buffered", queued = receipt.disposition === "queued";
-			thread.lastSteering = { ...receipt, message: formatTaskSummary(params.message, 160, false) };
+			const receipt = await steerThread(thread, params.message, source), buffered = receipt.disposition === "buffered", queued = receipt.disposition === "queued";
 			if (!buffered || !monitor.findRun(thread.id)?.activity?.startsWith("waiting for ")) {
 				monitor.setActivity(thread.id, buffered ? "message buffered" : queued ? "message queued" : "message handled");
 			}
@@ -189,10 +188,11 @@ export async function sendSubagentMessage(
 		return fail(`Run #${thread.id} is ${statusDisplayState(thread)}; ${terminal ? "this run cannot be continued with subagent_message. Inspect retained results with subagent_status, then dispatch a corrected brief with subagent or finish the unfinished work in main." : "messages require a running or successfully completed run. Results arrive automatically."}`);
 	}
 	if (!dispatchCore) return fail("Follow-up dispatch is unavailable in this process.");
+	const record = appendRunMessage(thread, { kind: "follow-up", source, text: params.message, state: "buffered" }), reject = (text: string): SubagentMessageResult => { setRunMessageState(thread, record.id, "rejected", text); return fail(text); };
 	const task = `Follow-up to run #${thread.id}:\n${params.message}`, dup = duplicatePhaseConflict(runtime.threads.values(), task, thread.cwd);
-	if (dup) return fail(dup);
+	if (dup) return reject(dup);
 	const context = params.context ?? "auto", srcFile = context !== "summary" && thread.sessionDir && thread.sessionId ? findSessionFile(thread.sessionDir, thread.sessionId) : undefined;
-	if (context === "session" && !srcFile) return fail(`Run #${thread.id} has no available session to continue; use context: "auto" or "summary" for a bounded summary without the earlier history.`);
+	if (context === "session" && !srcFile) return reject(`Run #${thread.id} has no available session to continue; use context: "auto" or "summary" for a bounded summary without the earlier history.`);
 	let fallbackReason = context === "auto" && !srcFile ? "Retained session is unavailable." : undefined, copyDir: string | undefined;
 	try {
 		const config = await loadConfig(runtime.configPath);
@@ -208,7 +208,11 @@ export async function sendSubagentMessage(
 		const selectedContext = copyDir ? "session" : "summary", wait = params.wait ?? (ctx.hasUI === false);
 		const result = await dispatchCore.startBackground(thread.agentName, task, thread.cwd, thread.isolation, { deliveryRoute: wait ? "await" : "background", automaticIsolation: thread.automaticIsolation, ...(params.model ? { modelOverride: params.model, thinkingOverride: params.thinking } : {}), ...(copyDir ? { resumeSession: { sessionId: thread.sessionId!, sessionDir: copyDir } } : { stdinText: buildSummaryFollowUp(thread, params.message) }) });
 		if (result.runId === undefined) throw new Error(result.errorMessage || "Follow-up dispatch failed.");
-		copyDir = undefined;
+		copyDir = undefined; record.runId = result.runId;
+		// The new run's first prompt carries the message: accepted means delivered, anything that ends the run first means it never got there.
+		const next = runtime.threads.get(result.runId);
+		if (next) next.control.watchPrompt((outcome) => { setRunMessageState(thread, record.id, outcome.state, outcome.note); });
+		else setRunMessageState(thread, record.id, "unconfirmed", "The follow-up run is not tracked in this session; delivery is unconfirmed.");
 		const receipt = `Follow-up #${result.runId} from #${thread.id} with ${selectedContext === "session" ? "its retained session" : "a summary only"}${fallbackReason ? ` (${fallbackReason})` : ""}`;
 		const details = { id: result.runId, sourceId: thread.id, context: selectedContext, ...(fallbackReason ? { fallbackReason } : {}) };
 		if (!wait) return { ok: true, text: `${receipt} ${runtime.threads.get(result.runId)?.waitingFor ? `queued after ${runtime.threads.get(result.runId)!.waitingFor}` : "started"}.\n${formatDispatchSlots(dispatchCapacity(runtime.threads.values(), config.maxConcurrent).available, config.maxConcurrent)} ${BACKGROUND_RECEIPT_TAIL}`, details };
@@ -216,7 +220,7 @@ export async function sendSubagentMessage(
 		const settled = runtime.settledRuns.get(result.runId);
 		const isError = Boolean(opts.signal?.aborted) || (!awaited.backgroundIds.includes(result.runId) && (!settled || isFailedResult(settled)));
 		return { ok: !isError, text: `${receipt}\n\n${awaited.text}`, details };
-	} catch (error) { if (copyDir) await rm(copyDir, { recursive: true, force: true }).catch(() => undefined); return fail(`Could not continue #${thread.id}: ${errorMessage(error)}`); }
+	} catch (error) { if (copyDir) await rm(copyDir, { recursive: true, force: true }).catch(() => undefined); return reject(`Could not continue #${thread.id}: ${errorMessage(error)}`); }
 }
 
 export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, dispatchCore?: DispatchCore): void {

@@ -3,7 +3,8 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { fuzzyFilter, Input, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable, type KeybindingsManager, type TUI } from "@earendil-works/pi-tui";
 import { isLiveThread, statusDisplayState } from "../agents/roles.ts";
-import type { SubagentThread } from "../agents/runtime.ts";
+import type { RunMessage, SubagentThread } from "../agents/runtime.ts";
+import type { RunMessageState } from "../agents/runner.ts";
 import { type AgentName } from "../core/config.ts";
 import { cleanDisplayText, createTickTimer, formatDuration, formatElapsed, formatTaskSummary, formatUsage, formatWorktreeStatus, getResultError, getResultOutput, isRunActiveStatus, monitor, oneLine, resolveRunLabels, retainedBadge, RUN_STATE_ORDER, runIconStatus, runPriority, splitRow, statusIcon, statusLabel, summarizeRoleSpend, type MonitorStore, type RunIconStatus, type RunView, type SingleResult, type UsageStats } from "../core/monitor.ts";
 import { errorMessage, truncateUtf8Bytes } from "../storage/fs.ts";
@@ -19,6 +20,10 @@ const HINTS = {
 	composer: ["Enter send · Esc cancel", "Enter · Esc"],
 } as const;
 const STATUS_COLORS: Record<RunIconStatus, "error" | "warning" | "accent" | "success" | "dim"> = { failed: "error", interrupting: "warning", queued: "warning", running: "accent", done: "success", inactive: "dim" };
+const MESSAGE_COLORS: Record<RunMessageState, "success" | "warning" | "dim" | "error"> = { delivered: "success", queued: "warning", buffered: "warning", handled: "dim", unconfirmed: "dim", rejected: "error", dropped: "error" };
+/** `handled` means an input hook in the child consumed the message, so it must never read like a delivery. */
+const HANDLED_NOTE = "Handled by an input hook in the child; it never reached the model.";
+const clock = (ms: number) => new Date(ms).toTimeString().slice(0, 8);
 const DISPLAY_META: Record<string, { iconStatus: RunIconStatus; priority: number }> = { failed: { iconStatus: "failed", priority: 0 }, stopping: { iconStatus: "interrupting", priority: 1 }, running: { iconStatus: "running", priority: 2 }, settling: { iconStatus: "running", priority: 2 }, queued: { iconStatus: "queued", priority: 3 }, completed: { iconStatus: "done", priority: 4 } };
 
 export interface SubagentsPanelRuntime { threads: ReadonlyMap<number, SubagentThread> }
@@ -36,7 +41,7 @@ type PanelDetail = { kind: "run"; runId: number };
 type Block = { startLine: number; endLine: number };
 type ListModel = { title: string; summary: string; lines: string[]; blocks: Block[]; selection: number; count: number; hints: readonly string[] };
 type DetailModel = { title: string; summary: string; body: string[]; hints: readonly string[] };
-interface PanelRunEntry { id: number; agent: string; task: string; label: string; stateLabel: string; iconStatus: RunIconStatus; priority: number; order: number; model?: string; thinking?: string; isolation?: IsolationMode; integrationStatus?: RunView["integrationStatus"]; integrationApplied?: boolean; cwd?: string; executionCwd?: string; elapsed: string; usage?: UsageStats; activity?: string; recentActivity: string[]; errorMessage?: string; result?: SingleResult }
+interface PanelRunEntry { id: number; agent: string; task: string; label: string; stateLabel: string; iconStatus: RunIconStatus; priority: number; order: number; model?: string; thinking?: string; isolation?: IsolationMode; integrationStatus?: RunView["integrationStatus"]; integrationApplied?: boolean; cwd?: string; executionCwd?: string; elapsed: string; usage?: UsageStats; activity?: string; recentActivity: string[]; errorMessage?: string; result?: SingleResult; messages: RunMessage[] }
 
 /** A file preview: up to 64 KiB of text, an optional truncation note, and the full file's line count. */
 interface FilePreview { text: string; note?: string; totalLines: number }
@@ -122,6 +127,7 @@ function collectPanelRuns(runtime: SubagentsPanelRuntime, store: MonitorStore, n
 			usage: rv?.usage ?? lr?.usage,
 			activity: rv?.activity ?? (t?.waitingFor ? "waiting for " + t.waitingFor : undefined), recentActivity: rv?.recentActivity ? [...rv.recentActivity] : [],
 			errorMessage: lr ? (getResultError(lr) || (lr.stopReason === "aborted" ? (lr.errorMessage?.trim() || "Subagent was aborted.") : undefined)) : (pres.iconStatus === "failed" ? rv?.activity : undefined), result: lr,
+			messages: t?.messages ?? [],
 		});
 	}
 	const labels = resolveRunLabels(entries.map((e) => ({ task: e.task, ...(e.cwd ? { cwd: e.cwd } : {}) })));
@@ -181,6 +187,17 @@ export class SubagentsPanelComponent implements Component, Focusable {
 		if (hidden > 0) body.push(theme.fg("dim", `  … (${hidden} more patch lines; open ${patchPath})`));
 		else if (preview.note) body.push(...wrapFg(theme, "dim", preview.note, width));
 	}
+	/** The run's outgoing messages, newest last: a state-coloured header line, the explanation when the state needs one, then the full text. */
+	private pushMessages(body: string[], messages: readonly RunMessage[], width: number): void {
+		const theme = this.theme; pushSection(body, theme, "Messages", width);
+		for (const m of messages) {
+			const color = MESSAGE_COLORS[m.state], link = m.runId === undefined ? undefined : m.kind === "follow-up" ? `→ #${m.runId}` : `from #${m.runId}`;
+			body.push(theme.fg(color, ["  " + clock(m.sentAt), m.state, m.source, link].filter(Boolean).join(SEP)));
+			const note = m.state === "handled" ? HANDLED_NOTE : m.note;
+			if (note) body.push(...wrapPlain(note, Math.max(1, width - 6)).map((p, i) => theme.fg(color, (i === 0 ? "    ↳ " : "      ") + p)));
+			body.push(...wrapPlain(m.text, width, "    "));
+		}
+	}
 	private pushActivityAndOutput(body: string[], recent: readonly string[] | undefined, live: string | undefined, entry: PanelRunEntry | undefined, width: number): void {
 		const trail = recent ? [...recent] : []; if (live && trail.at(-1) !== live) trail.push(live);
 		if (trail.length) { pushSection(body, this.theme, "Activity", width); for (const it of trail) for (const [i, p] of wrapPlain(it, Math.max(1, width - 4)).entries()) body.push(this.theme.fg("dim", (i === 0 ? "  ↳ " : "    ") + p)); }
@@ -213,7 +230,10 @@ export class SubagentsPanelComponent implements Component, Focusable {
 			const right = formatRightTelemetry({ model: e.model, thinking: e.thinking, state: e.stateLabel, elapsed: e.elapsed }, { width, minWideWidth: 52, maxRight: Math.max(20, Math.floor(width * 0.48)), narrowFallback: "tail", theme, stateColor: STATUS_COLORS[e.iconStatus] });
 			const row = splitRow(`${this.marker(sel)}${statusIcon(e.iconStatus, theme)} ${theme.fg("dim", "#" + e.id)} ${sel ? theme.fg("accent", theme.bold(e.agent)) : e.agent}${SEP}${e.label || formatTaskSummary(e.task, Math.max(1, width - 22))}`, right, width);
 			const badge = retainedBadge(e), detail = e.errorMessage && e.iconStatus === "failed" ? "✗ " + formatTaskSummary(e.errorMessage, Math.max(1, width - 8), false) : e.activity ? "↳ " + formatTaskSummary(e.activity, Math.max(1, width - 8), false) : badge;
-			return detail ? [row, theme.fg(e.iconStatus === "failed" && detail.startsWith("✗") ? "error" : "dim", "  " + detail + (badge && detail !== badge ? SEP + badge : ""))] : [row];
+			// The message count rides last so a narrow row clips it before the activity, error, or badge it follows.
+			const notDelivered = e.messages.filter((m) => m.state !== "delivered").length, count = e.messages.length ? `✉${e.messages.length}${notDelivered ? `${SEP}${notDelivered} not delivered` : ""}` : "";
+			const trail = [detail, badge && detail !== badge ? badge : undefined, count || undefined].filter(Boolean).join(SEP);
+			return trail ? [row, theme.fg(e.iconStatus === "failed" && detail?.startsWith("✗") ? "error" : "dim", "  " + trail)] : [row];
 		});
 	}
 	private renderRunDetail(entries: readonly PanelRunEntry[], runId: number, width: number): DetailModel {
@@ -230,6 +250,7 @@ export class SubagentsPanelComponent implements Component, Focusable {
 		pushRecoveryLines(body, theme, width, res, e.cwd, e.executionCwd, true);
 		if (res?.resultFile) pushMetaLines(body, theme, width, [["Result file", res.resultFile, "dim"]]);
 		pushSection(body, theme, "Task", width); body.push(...wrapPlain(e.task || "(no task brief)", width, "  "));
+		if (e.messages.length) this.pushMessages(body, e.messages, width);
 		if (e.errorMessage) { pushSection(body, theme, "Error", width, "error"); body.push(...wrapFg(theme, "error", e.errorMessage, width)); }
 		this.pushPatchPreview(body, res?.integrationPatchPath, width);
 		this.pushActivityAndOutput(body, e.recentActivity, e.activity, e, width);
