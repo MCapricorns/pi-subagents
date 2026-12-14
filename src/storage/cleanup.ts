@@ -184,13 +184,12 @@ function directoryBytes(path: string): number {
 
 // --- Unified fail-closed cleanup sweeps ---
 const sweepManagedRoot = (root: string, now: number, keep?: (p: string) => boolean, keepRes?: (p: string) => boolean, bestEffortOnly = false) => {
-	if (bestEffortOnly) {
-		bestEffort(() => sweepProjectTempDirs(root, { now }));
-		bestEffort(() => sweepProjectDurableDirs(root, { keep, now }));
-		let freed = 0; bestEffort(() => { freed = sweepProjectResultArtifacts(root, { now, keep: keepRes }); });
-		return freed;
-	}
-	sweepProjectTempDirs(root, { now }); sweepProjectDurableDirs(root, { keep, now }); return sweepProjectResultArtifacts(root, { now, keep: keepRes });
+	const run = bestEffortOnly ? bestEffort : (fn: () => void) => fn();
+	let freed = 0;
+	run(() => sweepProjectTempDirs(root, { now }));
+	run(() => sweepProjectDurableDirs(root, { keep, now }));
+	run(() => { freed = sweepProjectResultArtifacts(root, { now, keep: keepRes }); });
+	return freed;
 };
 export function cleanupLegacySubagentsRoot(cfg: string, now = Date.now()): number {
 	const legacy = getLegacySubagentsRoot(cfg);

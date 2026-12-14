@@ -1,7 +1,7 @@
 /** Managed storage roots, path guards, cross-process locks, temp hygiene, and session/result artifact helpers. */
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, type Dirent, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir, uptime } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -126,38 +126,6 @@ export const withManifestMutation = <T>(path: string, mutate: () => Promise<T>):
 	withKeyedQueue(`manifest:${comparablePath(path)}`, () => runWithDirLock(path, mutate));
 export const withExistingManifestMutation = <T>(path: string, whenMissing: T, mutate: () => Promise<T>): Promise<T> =>
 	withKeyedQueue(`manifest:${comparablePath(path)}`, async () => (!existsSync(path) && !existsSync(`${path}.lock`) ? whenMissing : runWithDirLock(path, mutate)));
-
-/** Exclusive file lock with dead-PID + stale-age reaping. */
-export function withFileLock<T>(lockPath: string, fn: () => Promise<T>, opts: { timeoutMs?: number; staleMs?: number; pidGraceMs?: number } = {}): Promise<T> {
-	const [timeoutMs, staleMs, pidGraceMs] = [opts.timeoutMs ?? 4_000, opts.staleMs ?? 15_000, opts.pidGraceMs ?? 250];
-	return withKeyedQueue(`filelock:${comparablePath(lockPath)}`, async () => {
-		const deadline = Date.now() + timeoutMs;
-		for (let i = 0; ; i++) {
-			try {
-				const h = await open(lockPath, "wx", 0o600);
-				let closed = false;
-				try { await h.writeFile(`${process.pid}\n${Date.now()}\n`, "utf8"); await h.close(); closed = true; }
-				// A content-less or unclosed lock file must not outlive a failed init, or later acquirers wait out the stale timeout.
-				catch (e) { if (!closed) await h.close().catch(ignore); await releaseFileLock(lockPath); throw e; }
-				break;
-			} catch (e) {
-				const c = errnoCode(e);
-				if (c !== "EEXIST" && !(process.platform === "win32" && WIN_RETRY.has(c))) throw e;
-				if (c === "EEXIST") try {
-					const st = await stat(lockPath), age = Date.now() - st.mtimeMs;
-					const pid = age >= pidGraceMs ? Number.parseInt((await readFile(lockPath, "utf8").catch(() => "")).split(/\s+/u)[0] ?? "", 10) : 0;
-					if (age >= pidGraceMs && (age > staleMs || (Number.isInteger(pid) && pid > 0 && (pid === process.pid || !isProcessAlive(pid))))) {
-						const cur = await stat(lockPath).catch(ignore);
-						if (cur && cur.ino === st.ino && cur.size === st.size && cur.mtimeMs === st.mtimeMs) await unlink(lockPath).catch(ignore);
-					}
-				} catch {}
-				if (Date.now() >= deadline) throw new Error(`Timed out waiting for lock: ${lockPath}`);
-				await delay(Math.min(40, 8 + i * 2) + Math.floor(Math.random() * 18));
-			}
-		}
-		try { return await fn(); } finally { await releaseFileLock(lockPath); }
-	});
-}
 
 export async function readVersionedManifest<T>(path: string, version: number, normalize: (v: unknown) => T | undefined, label: string): Promise<{ sourceCount: number; records: T[] }> {
 	try {

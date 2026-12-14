@@ -82,8 +82,11 @@ describe("direct @mention routing and autocomplete", () => {
 		assert.equal(parseDirectMention("plain text with @#5 inside", threads), undefined, "only a leading mention routes");
 
 		const suggestions = buildMentionSuggestions("@", threads);
-		assert.deepEqual(suggestions.map((s) => s.value), ["@5", "@6", "@main"]);
-		assert.deepEqual(buildMentionSuggestions("@6", threads).map((s) => s.value), ["@6"]);
+		assert.deepEqual(suggestions.map((s) => s.value), ["@#5", "@#6", "@main"]);
+		assert.deepEqual(buildMentionSuggestions("@#6", threads).map((s) => s.value), ["@#6"]);
+		assert.deepEqual(buildMentionSuggestions("@6", threads).map((s) => s.value), ["@#6"]);
+		assert.deepEqual(buildMentionSuggestions("@m", threads).map((s) => s.value), ["@main"]);
+		assert.deepEqual(parseDirectMention(`${suggestions[0]!.value} pause and check tests`, threads), { kind: "run", runId: 5, message: "pause and check tests" }, "every suggested mention routes through parseDirectMention");
 		assert.match(suggestions[1]!.description ?? "", /follow-up · researcher · completed/u);
 		assert.deepEqual(buildMentionSuggestions("@z", threads), []);
 	});

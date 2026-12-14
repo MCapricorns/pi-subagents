@@ -64,6 +64,8 @@ it("validates schemas and metadata for all 3 registered tools through the Pi SDK
 	assert.deepEqual(validate("subagent_status", { id: 3 }), { id: 3 });
 	assert.throws(() => validate("subagent_status", { id: 0 }), /id:/u);
 	assert.deepEqual(validate("subagent_message", { id: 1, message: "Add a regression test." }), { id: 1, message: "Add a regression test." });
+	assert.deepEqual(validate("subagent_message", { id: 1, message: "Re-check with a stronger model.", model: "fixture/strong", thinking: "high" }), { id: 1, message: "Re-check with a stronger model.", model: "fixture/strong", thinking: "high" });
+	assert.throws(() => validate("subagent_message", { id: 1, message: "Re-check", thinking: "sideways" }), /thinking:/u);
 	assert.throws(() => validate("subagent_message", { id: 1, message: "   " }), /message:/u);
 
 });

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { getSubagentsRoot } from "../src/storage/fs.ts";
-import { emptyUsage, failedStartResult, monitor, type RunResult } from "../src/core/monitor.ts";
+import { emptyUsage, failedStartResult, monitor, type SingleResult } from "../src/core/monitor.ts";
 import { RunControl } from "../src/agents/runner.ts";
 import { createRuntime, type SubagentThread } from "../src/agents/runtime.ts";
 import type { DispatchCore } from "../src/agents/dispatcher.ts";
@@ -53,7 +53,7 @@ async function harness(unavailableTask?: string) {
 	runtime.threads.set(900, thread(900, "Earlier source research", "completed"));
 	const core = {
 		setEnvironment() {},
-		makeDetails: (mode: string) => (results: RunResult[]) => ({ mode, results }),
+		makeDetails: (mode: string) => (results: SingleResult[]) => ({ mode, results }),
 		async startBackground(agent: string, task: string, cwd: string, _isolation: string, options: any) {
 			if (task === unavailableTask) return failedStartResult(agent, task, "Configured model is unavailable");
 			const id = monitor.addRun(agent, task);
@@ -75,7 +75,7 @@ async function harness(unavailableTask?: string) {
 	registerLookupTools(pi, runtime, core);
 	const finish = (id: number, failed = false, immediate = true) => {
 		const current = runtime.threads.get(id)!;
-		const result: RunResult = {
+		const result: SingleResult = {
 			agent: current.agentName, task: current.task, runId: id, exitCode: failed ? 1 : 0,
 			messages: [{ role: "assistant", content: [{ type: "text", text: "Verified caller evidence" }], stopReason: failed ? "error" : "stop" } as never],
 			stderr: "", usage: emptyUsage(), ...(failed ? { errorMessage: "Caller verification failed" } : {}),
@@ -133,7 +133,7 @@ it("returns final states and failure evidence for an awaited parallel batch in p
 		h.finish(h.ids[1]!, true);
 		const result = await pending;
 		assert.equal(result.isError, true);
-		assert.deepEqual(result.details.results.map((entry: RunResult) => entry.exitCode), [0, 1]);
+		assert.deepEqual(result.details.results.map((entry: SingleResult) => entry.exitCode), [0, 1]);
 		assert.match(result.content[0].text, /Caller verification failed/u);
 		assert.match(h.renderDispatchResult(result, { expanded: false, isPartial: false }), /failed · Caller verification failed/u);
 		assert.match(h.renderDispatchResult(result, { expanded: true, isPartial: false }), /result: /u);
@@ -192,7 +192,7 @@ it("returns all runs settled in the same tick without duplicate background messa
 		const result = await pending;
 		assert.equal(result.isError, true);
 		assert.equal(result.details.backgroundIds, undefined);
-		assert.deepEqual(result.details.results.map((entry: RunResult) => entry.exitCode), [0, 1]);
+		assert.deepEqual(result.details.results.map((entry: SingleResult) => entry.exitCode), [0, 1]);
 		assert.match(result.content[0].text, /Caller verification failed/u);
 		assert.equal(h.messages.length, 0);
 	} finally { await h.cleanup(); }

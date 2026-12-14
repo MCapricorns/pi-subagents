@@ -3,12 +3,11 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { Text } from "@earendil-works/pi-tui";
 import { createDispatchCore } from "./src/agents/dispatcher.ts";
 import { registerLeaseGuardHooks } from "./src/agents/guard.ts";
-import { buildOrchestrationSection, installDelegationSections, isLiveThread } from "./src/agents/roles.ts";
+import { buildOrchestrationSection, installDelegationSections, isLiveThread, loadBuiltinAgents } from "./src/agents/roles.ts";
 import { currentSubagentDepth } from "./src/agents/runner.ts";
 import { createRuntime, formatRuntimeCompletionBlock, isSettlingThread, registerCancellationHooks, stopThreads, type SubagentThread } from "./src/agents/runtime.ts";
 import { defaultIsolationMode, registerLookupTools, registerSubagentTool, sendSubagentMessage } from "./src/agents/tools.ts";
-import { loadBuiltinAgents } from "./src/agents/roles.ts";
-import { availableModelsInScope, buildModelPickerItems, CURRENT_MAIN_MODEL, currentModelRef, FOLLOW_WORKER_MODEL, getConfigPath, loadConfig, resolveRoleModel, supportedThinkingLevels, THINKING_LEVELS, type ModelPickerItem, type ThinkingLevel } from "./src/core/config.ts";
+import { availableModelsInScope, buildModelPickerItems, CURRENT_MAIN_MODEL, currentModelRef, FOLLOW_WORKER_MODEL, getConfigPath, isThinkingLevel, loadConfig, resolveRoleModel, supportedThinkingLevels, type ModelPickerItem } from "./src/core/config.ts";
 import { cleanDisplayText, formatRetainedWorktreeNote, getResultOutput, monitor, plural } from "./src/core/monitor.ts";
 import { runStartupCleanup } from "./src/storage/cleanup.ts";
 import { errorMessage } from "./src/storage/fs.ts";
@@ -50,13 +49,14 @@ export default function (pi: ExtensionAPI): void {
 	let resolveSweep!: (sweep: Promise<void>) => void;
 	const startupSweep = new Promise<void>((r) => { resolveSweep = r; });
 
-	const renderPlain = (type: string, label: string, color: "toolTitle" | "warning") =>
-		pi.registerMessageRenderer(type, (msg, _o, theme) => { const body = cleanDisplayText(String(msg.content ?? "")).trimEnd(); return new Text([theme.fg(color, theme.bold(label)), ...(body ? [body] : [])].join("\n"), 0, 0); });
 	pi.registerMessageRenderer("subagent-result", (msg, opts, theme) => {
 		const details = msg.details as { totals?: string; resultFiles?: string[] } | undefined, body = cleanDisplayText(String(msg.content ?? "")).trimEnd(), files = details?.resultFiles ?? [];
 		return new Text([theme.fg("toolTitle", theme.bold("subagent result")), ...(body ? [body] : []), ...(details?.totals ? [theme.fg("dim", `Totals: ${details.totals}`)] : []), ...(opts.expanded ? files.flatMap((p) => ["", theme.fg("dim", `--- ${p} ---`), readResultPreview(p)]) : files.length ? [theme.fg("dim", "(Ctrl+O for full output)")] : [])].join("\n"), 0, 0);
 	});
-	renderPlain("subagent-message", "subagent message", "toolTitle");
+	pi.registerMessageRenderer("subagent-message", (msg, _o, theme) => {
+		const body = cleanDisplayText(String(msg.content ?? "")).trimEnd();
+		return new Text([theme.fg("toolTitle", theme.bold("subagent message")), ...(body ? [body] : [])].join("\n"), 0, 0);
+	});
 
 	const dispatchCore = createDispatchCore(runtime);
 	registerSubagentTool(pi, runtime, dispatchCore);
@@ -102,15 +102,9 @@ export default function (pi: ExtensionAPI): void {
 			});
 		},
 		dispatch: async ({ runId, agent, task, model, thinking }) => {
-			const live = runId !== undefined ? runtime.threads.get(runId) : undefined;
-			if (live && isLiveThread(live)) {
-				const res = await sendSubagentMessage(runtime, dispatchCore, ctx, { id: runId!, message: task, wait: false }, { source: "panel" });
-				if (!res.ok) throw new Error(res.text);
-				return res.text.split("\n")[0]!;
-			}
-			const level = (THINKING_LEVELS as readonly string[]).includes(thinking ?? "") ? thinking as ThinkingLevel : undefined;
+			const level = isThinkingLevel(thinking) ? thinking : undefined;
 			if (runId !== undefined) {
-				// A completed run continues with its retained session; the picked model only applies to the follow-up run.
+				// Live runs steer immediately (ignoring model/thinking); completed runs continue with their retained session and any picked model.
 				const res = await sendSubagentMessage(runtime, dispatchCore, ctx, { id: runId, message: task, wait: false, ...(model ? { model, thinking: level } : {}) }, { source: "panel" });
 				if (!res.ok) throw new Error(res.text);
 				return res.text.split("\n")[0]!;

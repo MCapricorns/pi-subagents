@@ -37,7 +37,6 @@ export interface SubagentsPanelActions {
 	dispatch(input: { runId?: number; agent: AgentName; task: string } & PanelModelPick): Promise<string | void>;
 	stopRun(runId: number): Promise<string | void>;
 }
-type PanelDetail = { kind: "run"; runId: number };
 type Block = { startLine: number; endLine: number };
 type ListModel = { title: string; summary: string; lines: string[]; blocks: Block[]; selection: number; count: number; hints: readonly string[] };
 type DetailModel = { title: string; summary: string; body: string[]; hints: readonly string[] };
@@ -76,22 +75,18 @@ function wrapPlain(text: string, width: number, indent = ""): string[] {
 const wrapFg = (theme: Theme, color: "dim" | "error" | "warning", text: string, width: number, indent = "  ") => wrapPlain(text, width, indent).map((l) => theme.fg(color, l));
 const headingRule = (theme: Theme, label: string, width: number, color: "accent" | "error" = "accent") => theme.fg(color, theme.bold(label + " ")) + theme.fg("borderMuted", "─".repeat(Math.max(0, width - visibleWidth(label + " "))));
 const pushSection = (body: string[], theme: Theme, label: string, width: number, color: "accent" | "error" = "accent") => { if (body.length) body.push(""); body.push(headingRule(theme, label, width, color)); };
-function pushMetaLines(body: string[], theme: Theme, width: number, rows: ReadonlyArray<[string, string, ("error" | "warning" | "dim")?]>, styled = false): void {
+function pushMetaLines(body: string[], theme: Theme, width: number, rows: ReadonlyArray<[string, string, ("error" | "warning" | "dim")?]>): void {
 	for (const [label, value, color] of rows) {
-		if (styled) { body.push(`  ${theme.bold(label + ": ")}${value}`); continue; }
 		for (const [i, line] of wrapPlain(value, Math.max(1, width - 2)).entries()) body.push("  " + (i === 0 ? theme.bold(label + ": ") : "  ") + (color ? theme.fg(color, line) : line));
 	}
 }
-function pushRecoveryLines(body: string[], theme: Theme, width: number, res: SingleResult | undefined, cwd?: string, execCwd?: string, asMeta = false): void {
-	const rows: Array<[string, string, "error" | "warning" | "dim"]> = [
-		...(execCwd && execCwd !== cwd ? [["Worktree cwd", execCwd, "dim"] as [string, string, "dim"]] : []),
+function pushRecoveryLines(body: string[], theme: Theme, width: number, res: SingleResult | undefined, cwd?: string, execCwd?: string): void {
+	pushMetaLines(body, theme, width, [
+		...(execCwd && execCwd !== cwd ? [["Worktree cwd", execCwd] as [string, string]] : []),
 		...(res?.integrationError ? [["Integration error", res.integrationError, "error"] as [string, string, "error"]] : []),
 		...(res?.integrationWorktreePath ? [["Recovery worktree", res.integrationWorktreePath, "warning"] as [string, string, "warning"]] : []),
 		...(res?.integrationPatchPath ? [["Recovery patch", res.integrationPatchPath, "warning"] as [string, string, "warning"]] : []),
-	];
-	if (asMeta) return pushMetaLines(body, theme, width, rows.map(([k, v, c]) => [k, v, k === "Worktree cwd" ? undefined : c]));
-	if (rows[0]?.[0] === "Worktree cwd") body.push("");
-	for (const [k, v, c] of rows) body.push(...wrapFg(theme, c, `${k}: ${v}`, width));
+	]);
 }
 function borderRow(theme: Theme, width: number, top: boolean, left = "", right = ""): string {
 	const [open, close] = top ? ["╭", "╮"] : ["╰", "╯"], inner = Math.max(0, width - 2), rule = (t: string) => theme.fg("borderAccent", t);
@@ -141,8 +136,8 @@ type ComposerState = { kind: "follow-up" | "steer" | "new"; runId?: number; agen
 
 export class SubagentsPanelComponent implements Component, Focusable {
 	private lastWidth = 80;
-	private s = { sel: 0, scroll: 0, key: undefined as number | undefined, detail: undefined as PanelDetail | undefined, detailScroll: 0, pinBottom: false, maxScroll: 0, disposed: false, focused: false, confirmStop: undefined as { runId: number } | undefined, composer: undefined as ComposerState | undefined, notice: undefined as { text: string; isError?: boolean } | undefined,
-		picker: undefined as { rows: PickerRow[]; filtered: PickerRow[]; sel: number; search: Input; target: { runId?: number; agent: AgentName } } | undefined };
+	private s = { sel: 0, scroll: 0, key: undefined as number | undefined, detailRunId: undefined as number | undefined, detailScroll: 0, pinBottom: false, maxScroll: 0, disposed: false, focused: false, confirmStop: undefined as { runId: number } | undefined, composer: undefined as ComposerState | undefined, notice: undefined as { text: string; isError?: boolean } | undefined,
+		picker: undefined as { rows: PickerRow[]; filtered: PickerRow[]; sel: number; search: Input; target: { runId?: number; agent: AgentName }; inPaste?: boolean } | undefined };
 	private readonly ticker: ReturnType<typeof createTickTimer>;
 	private readonly resultCache = new Map<string, { mtimeMs: number; size: number; preview: FilePreview }>();
 	private readonly unsubMonitor: () => void;
@@ -198,10 +193,9 @@ export class SubagentsPanelComponent implements Component, Focusable {
 			body.push(...wrapPlain(m.text, width, "    "));
 		}
 	}
-	private pushActivityAndOutput(body: string[], recent: readonly string[] | undefined, live: string | undefined, entry: PanelRunEntry | undefined, width: number): void {
-		const trail = recent ? [...recent] : []; if (live && trail.at(-1) !== live) trail.push(live);
+	private pushActivityAndOutput(body: string[], entry: PanelRunEntry, width: number): void {
+		const trail = [...entry.recentActivity]; if (entry.activity && trail.at(-1) !== entry.activity) trail.push(entry.activity);
 		if (trail.length) { pushSection(body, this.theme, "Activity", width); for (const it of trail) for (const [i, p] of wrapPlain(it, Math.max(1, width - 4)).entries()) body.push(this.theme.fg("dim", (i === 0 ? "  ↳ " : "    ") + p)); }
-		if (!entry) return;
 		const theme = this.theme, heading = headingRule(theme, "Result", width), file = entry.result?.resultFile, inline = entry.result ? getResultOutput(entry.result) : undefined, hasInline = Boolean(inline && inline !== "(no output)");
 		let out: string[] = [];
 		if (file && existsSync(file)) {
@@ -211,30 +205,30 @@ export class SubagentsPanelComponent implements Component, Focusable {
 		else if (hasInline) out = [heading, ...wrapPlain(inline!, width, "  ")];
 		if (out.length) { if (body.length) body.push(""); body.push(...out); }
 	}
-	private buildList<T>(items: readonly T[], keyOf: (i: T) => number, head: { title: string; summary: string; hints: readonly string[]; emptyLines: string[]; preLines?: string[]; resetScroll?: boolean }, renderItem: (item: T, sel: boolean) => string[]): ListModel {
-		const lines = [...(head.preLines ?? [])];
-		if (!items.length) { this.s.sel = 0; if (head.resetScroll) this.s.scroll = 0; this.s.key = undefined; return { title: head.title, summary: head.summary, lines: [...lines, ...head.emptyLines], blocks: [], selection: 0, count: 0, hints: head.hints }; }
-		const sel = syncSel(items, this.s.sel, this.s.key, keyOf); this.s.sel = sel.index; this.s.key = sel.key;
-		const blocks = items.map((item, i) => { const startLine = lines.length; lines.push(...renderItem(item, i === sel.index)); return { startLine, endLine: lines.length - 1 }; });
-		return { title: head.title, summary: head.summary, lines, blocks, selection: sel.index, count: items.length, hints: head.hints };
-	}
 	private renderRunList(entries: readonly PanelRunEntry[], width: number): ListModel {
-		const theme = this.theme, parts = RUN_STATE_ORDER.map((s) => [s, entries.filter((e) => e.stateLabel === s).length] as const).filter(([, n]) => n > 0).map(([s, n]) => `${n} ${s}`);
+		const theme = this.theme, title = theme.fg("accent", theme.bold("Subagents"));
+		const parts = RUN_STATE_ORDER.map((s) => [s, entries.filter((e) => e.stateLabel === s).length] as const).filter(([, n]) => n > 0).map(([s, n]) => `${n} ${s}`);
+		const summary = !entries.length ? "0 runs" : parts.join(SEP) + (parts.length > 1 ? `${SEP}${entries.length} total` : "");
 		const spend = summarizeRoleSpend(entries.map((e) => ({ role: e.agent, model: e.model, usage: e.usage })));
-		const preLines = spend.compact ? [theme.fg("dim", `Spend: ${formatTaskSummary(spend.compact, Math.max(12, width - 8), false)}`), ""] : undefined;
-		return this.buildList(entries, (e) => e.id, {
-			title: theme.fg("accent", theme.bold("Subagents")), summary: !entries.length ? "0 runs" : parts.join(SEP) + (parts.length > 1 ? `${SEP}${entries.length} total` : ""),
-			hints: HINTS.list, resetScroll: true, ...(preLines ? { preLines } : {}),
-			emptyLines: [theme.fg("dim", "No subagent runs in this session yet."), theme.fg("dim", "Press Enter to start one, or ask the agent to delegate.")],
-		}, (e, sel) => {
+		const lines = spend.compact ? [theme.fg("dim", `Spend: ${formatTaskSummary(spend.compact, Math.max(12, width - 8), false)}`), ""] : [];
+		if (!entries.length) {
+			this.s.sel = 0; this.s.scroll = 0; this.s.key = undefined;
+			return { title, summary, lines: [...lines, theme.fg("dim", "No subagent runs in this session yet."), theme.fg("dim", "Press Enter to start one, or ask the agent to delegate.")], blocks: [], selection: 0, count: 0, hints: HINTS.list };
+		}
+		const sel = syncSel(entries, this.s.sel, this.s.key, (e) => e.id); this.s.sel = sel.index; this.s.key = sel.key;
+		const blocks = entries.map((e, i) => {
+			const startLine = lines.length, isSel = i === sel.index;
 			const right = formatRightTelemetry({ model: e.model, thinking: e.thinking, state: e.stateLabel, elapsed: e.elapsed }, { width, minWideWidth: 52, maxRight: Math.max(20, Math.floor(width * 0.48)), narrowFallback: "tail", theme, stateColor: STATUS_COLORS[e.iconStatus] });
-			const row = splitRow(`${this.marker(sel)}${statusIcon(e.iconStatus, theme)} ${theme.fg("dim", "#" + e.id)} ${sel ? theme.fg("accent", theme.bold(e.agent)) : e.agent}${SEP}${e.label || formatTaskSummary(e.task, Math.max(1, width - 22))}`, right, width);
+			const row = splitRow(`${this.marker(isSel)}${statusIcon(e.iconStatus, theme)} ${theme.fg("dim", "#" + e.id)} ${isSel ? theme.fg("accent", theme.bold(e.agent)) : e.agent}${SEP}${e.label || formatTaskSummary(e.task, Math.max(1, width - 22))}`, right, width);
 			const badge = retainedBadge(e), detail = e.errorMessage && e.iconStatus === "failed" ? "✗ " + formatTaskSummary(e.errorMessage, Math.max(1, width - 8), false) : e.activity ? "↳ " + formatTaskSummary(e.activity, Math.max(1, width - 8), false) : badge;
 			// The message count rides last so a narrow row clips it before the activity, error, or badge it follows.
 			const notDelivered = e.messages.filter((m) => m.state !== "delivered").length, count = e.messages.length ? `✉${e.messages.length}${notDelivered ? `${SEP}${notDelivered} not delivered` : ""}` : "";
 			const trail = [detail, badge && detail !== badge ? badge : undefined, count || undefined].filter(Boolean).join(SEP);
-			return trail ? [row, theme.fg(e.iconStatus === "failed" && detail?.startsWith("✗") ? "error" : "dim", "  " + trail)] : [row];
+			lines.push(row);
+			if (trail) lines.push(theme.fg(e.iconStatus === "failed" && detail?.startsWith("✗") ? "error" : "dim", "  " + trail));
+			return { startLine, endLine: lines.length - 1 };
 		});
+		return { title, summary, lines, blocks, selection: sel.index, count: entries.length, hints: HINTS.list };
 	}
 	private renderRunDetail(entries: readonly PanelRunEntry[], runId: number, width: number): DetailModel {
 		const theme = this.theme, e = entries.find((i) => i.id === runId);
@@ -247,13 +241,13 @@ export class SubagentsPanelComponent implements Component, Focusable {
 			["Isolation", [e.isolation ?? "shared", isoNote, res?.isolationNote].filter(Boolean).join(SEP)],
 			...(e.cwd ? [["Directory", e.cwd] as [string, string]] : []),
 		]);
-		pushRecoveryLines(body, theme, width, res, e.cwd, e.executionCwd, true);
+		pushRecoveryLines(body, theme, width, res, e.cwd, e.executionCwd);
 		if (res?.resultFile) pushMetaLines(body, theme, width, [["Result file", res.resultFile, "dim"]]);
 		pushSection(body, theme, "Task", width); body.push(...wrapPlain(e.task || "(no task brief)", width, "  "));
 		if (e.messages.length) this.pushMessages(body, e.messages, width);
 		if (e.errorMessage) { pushSection(body, theme, "Error", width, "error"); body.push(...wrapFg(theme, "error", e.errorMessage, width)); }
 		this.pushPatchPreview(body, res?.integrationPatchPath, width);
-		this.pushActivityAndOutput(body, e.recentActivity, e.activity, e, width);
+		this.pushActivityAndOutput(body, e, width);
 		return { title: `${statusIcon(e.iconStatus, theme)} ${theme.fg("accent", theme.bold(`#${e.id} ${e.agent}`))}${e.label ? theme.fg("dim", SEP + e.label) : ""}`, summary: [e.stateLabel, e.elapsed].filter(Boolean).join(SEP), body, hints: HINTS.detail };
 	}
 	/** The model list: the focused run's role default first, then every in-scope model, with thinking levels for the chosen one. */
@@ -301,7 +295,7 @@ export class SubagentsPanelComponent implements Component, Focusable {
 		if (this.s.composer) return this.renderCard({ width, title: this.theme.fg("accent", this.theme.bold(`${this.s.composer.kind} · ${this.s.composer.runId !== undefined ? "#" + this.s.composer.runId : this.s.composer.agent}`)), body: [this.theme.fg("dim", "Message:"), ...wrapPlain(this.s.composer.input.getValue() || "(type below)", width - 4)], hints: HINTS.composer });
 		if (this.s.picker) return this.renderListCard(this.renderPicker(this.s.picker, cardGeo(width).content), width);
 		const cw = cardGeo(width).content, entries = collectPanelRuns(this.runtime, this.store);
-		if (this.s.detail?.kind === "run") return this.renderDetailCard(this.renderRunDetail(entries, this.s.detail.runId, cw), width);
+		if (this.s.detailRunId !== undefined) return this.renderDetailCard(this.renderRunDetail(entries, this.s.detailRunId, cw), width);
 		const list = this.renderRunList(entries, cw); this.s.scroll = ensureVisible(this.s.scroll, list.blocks[list.selection], list.lines.length, this.rows);
 		return this.renderListCard(list, width);
 	}
@@ -316,7 +310,7 @@ export class SubagentsPanelComponent implements Component, Focusable {
 	private step(cur: number, d: string, page: number, max: number) { return this.isKey(d, "down") ? Math.min(max, cur + 1) : this.isKey(d, "up") ? Math.max(0, cur - 1) : this.isKey(d, "pgDn") ? Math.min(max, cur + page) : this.isKey(d, "pgUp") ? Math.max(0, cur - page) : d === "g" ? 0 : d === "G" ? max : undefined; }
 	private setNotice(text: string, isError = false): void { this.s.notice = { text, isError }; if (!this.s.disposed) this.tui.requestRender(); }
 	private selectedRunId(): number | undefined {
-		if (this.s.detail?.kind === "run") return this.s.detail.runId;
+		if (this.s.detailRunId !== undefined) return this.s.detailRunId;
 		const entries = collectPanelRuns(this.runtime, this.store);
 		return entries[syncSel(entries, this.s.sel, this.s.key, (e) => e.id).index]?.id;
 	}
@@ -374,8 +368,7 @@ export class SubagentsPanelComponent implements Component, Focusable {
 		}
 		if (this.s.picker) {
 			const p = this.s.picker, s = data.lastIndexOf(PASTE_START), e = data.lastIndexOf(PASTE_END);
-			const paste = (p as { inPaste?: boolean }).inPaste === true;
-			if (paste || s !== -1) { (p as { inPaste?: boolean }).inPaste = s > e; this.feedSearch(data); return; }
+			if (p.inPaste || s !== -1) { if (s > e) p.inPaste = true; else if (e !== -1) p.inPaste = false; this.feedSearch(data); return; }
 			if (this.isKey(data, "esc")) { this.s.picker = undefined; this.tui.requestRender(); return; }
 			if (this.isKey(data, "confirm")) { this.confirmPicker(); return; }
 			const n = p.filtered.length;
@@ -393,8 +386,8 @@ export class SubagentsPanelComponent implements Component, Focusable {
 		}
 		if (data === "x" && this.actions) { const id = this.selectedRunId(); if (id !== undefined) { const t = this.runtime.threads.get(id); if (!t || !isLiveThread(t) || t.lifecycleOperation === "settle") { this.setNotice(`Run #${id} cannot be stopped right now.`, true); return; } this.triggerStop(id); return; } }
 		if (this.s.notice) this.s.notice = undefined;
-		if (this.s.detail) {
-			if (this.isKey(data, "esc") || this.isKey(data, "back") || data === "q") { this.s.detail = undefined; this.s.detailScroll = 0; this.s.pinBottom = false; this.tui.requestRender(); return; }
+		if (this.s.detailRunId !== undefined) {
+			if (this.isKey(data, "esc") || this.isKey(data, "back") || data === "q") { this.s.detailRunId = undefined; this.s.detailScroll = 0; this.s.pinBottom = false; this.tui.requestRender(); return; }
 			if (this.isKey(data, "confirm")) return this.openPicker();
 			if (data === "G") { this.s.pinBottom = true; if (this.s.maxScroll === 0) this.render(this.lastWidth); }
 			else { const n = this.step(this.s.pinBottom ? this.s.maxScroll : this.s.detailScroll, data, this.rows, Number.MAX_SAFE_INTEGER); if (n !== undefined) { this.s.pinBottom = false; this.s.detailScroll = n; } }
@@ -405,7 +398,7 @@ export class SubagentsPanelComponent implements Component, Focusable {
 		const sel = syncSel(entries, this.s.sel, this.s.key, (e) => e.id); this.s.sel = sel.index; this.s.key = sel.key;
 		if (data === "m" && this.actions) { if (sel.key !== undefined) return this.openPicker(); this.setNotice("No run to message yet; press Enter to start one.", true); return; }
 		// Enter opens details when a run exists; with nothing to inspect it starts a new run instead.
-		if (this.isKey(data, "confirm")) { if (!entries.length) return this.openPicker(); this.s.detail = { kind: "run", runId: entries[sel.index]!.id }; this.s.detailScroll = 0; this.s.pinBottom = false; this.s.maxScroll = 0; this.tui.requestRender(); return; }
+		if (this.isKey(data, "confirm")) { if (!entries.length) return this.openPicker(); this.s.detailRunId = entries[sel.index]!.id; this.s.detailScroll = 0; this.s.pinBottom = false; this.s.maxScroll = 0; this.tui.requestRender(); return; }
 		const next = this.step(sel.index, data, 8, entries.length - 1) ?? sel.index;
 		this.s.sel = next; this.s.key = entries[next] ? entries[next]!.id : undefined;
 		this.tui.requestRender();

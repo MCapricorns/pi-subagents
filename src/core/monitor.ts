@@ -9,7 +9,7 @@ import type { IsolationMode, WorktreeFinalizationStatus } from "../storage/git.t
 import { DEFAULT_MAX_RESULT_LINES } from "./config.ts";
 
 export interface UsageStats { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number; contextTokens: number; turns: number }
-export interface RunResult {
+export interface SingleResult {
 	agent: string; task: string; exitCode: number; messages: Message[]; referencedFiles?: string[];
 	stderr: string; usage: UsageStats; model?: string; thinking?: string; stopReason?: string; errorMessage?: string;
 	dispatchFailed?: boolean; activityObserved?: boolean; idleTimedOut?: boolean; failedTools?: Array<{ toolName: string; error: string }>;
@@ -17,7 +17,6 @@ export interface RunResult {
 	isolation?: IsolationMode; isolationNote?: string; integrationStatus?: "pending" | WorktreeFinalizationStatus;
 	integrationApplied?: boolean; integrationError?: string; integrationWorktreePath?: string; integrationPatchPath?: string;
 }
-export type SingleResult = RunResult;
 export interface SubagentDetails { mode: "single" | "parallel"; results: SingleResult[]; awaited?: boolean; backgroundIds?: number[] }
 export type RunStatus = "queued" | "running" | "interrupting" | "done" | "failed";
 export type RunIconStatus = RunStatus | "inactive";

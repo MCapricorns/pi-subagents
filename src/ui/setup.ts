@@ -2,7 +2,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionCommandContext, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Input, fuzzyFilter, truncateToWidth, visibleWidth, type Component, type Focusable, type KeybindingsManager, type TUI } from "@earendil-works/pi-tui";
-import { BUILTIN_AGENT_NAMES, CURRENT_MAIN_MODEL, DEFAULT_AGENT_SETTINGS, DEFAULT_THINKING_LEVEL, FOLLOW_WORKER_MODEL, LEGACY_VERIFIER_FOLLOW_MAIN, availableModelsInScope, buildModelPickerItems, currentModelRef, getConfigPath, initializeConfig, loadConfig, resolveRoleModel, strongestThinkingLevel, supportedThinkingLevels, updateConfig, type AgentName, type ConfigInitialization, type ModelPickerItem, type SubagentsConfig, type ThinkingLevel } from "../core/config.ts";
+import { BUILTIN_AGENT_NAMES, CURRENT_MAIN_MODEL, DEFAULT_THINKING_LEVEL, FOLLOW_WORKER_MODEL, LEGACY_VERIFIER_FOLLOW_MAIN, availableModelsInScope, buildModelPickerItems, currentModelRef, defaultRoleSettings, getConfigPath, initializeConfig, loadConfig, resolveRoleModel, strongestThinkingLevel, supportedThinkingLevels, updateConfig, type AgentName, type ConfigInitialization, type ModelPickerItem, type SubagentsConfig, type ThinkingLevel } from "../core/config.ts";
 import { errorMessage } from "../storage/fs.ts";
 
 const PAGE_SIZE = 10, PASTE_START = "\x1b[200~", PASTE_END = "\x1b[201~";
@@ -61,7 +61,7 @@ export function promptSelectOne(ctx: Pick<ExtensionCommandContext, "ui">, title:
 	}, { blocked: { kind: "question", message: title } });
 }
 
-/** One-line summary of a role's effective model and thinking, shared by the role menu and Alt+S. */
+/** One-line summary of a role's effective model and thinking for the setup menu. */
 function describeRole(role: AgentName, config: SubagentsConfig, ctx: Pick<ExtensionContext, "model" | "modelRegistry" | "scopedModels">, models: readonly Model<Api>[]) {
 	const r = resolveRoleModel(config, role, ctx, models);
 	const saved = config[role].thinking;
@@ -82,7 +82,7 @@ async function editRole(role: AgentName, ctx: ExtensionContext, configPath: stri
 		const choice = await ctx.ui.select(`${title} · model & thinking`, entries.map(([, l]) => l));
 		const action = entries.find(([, l]) => l === choice)?.[0];
 		if (!action || action === "back") return;
-		if (action === "reset") { await updateConfig(configPath, (n) => { n[role] = { ...(role === "verifier" ? { model: FOLLOW_WORKER_MODEL } : { ...DEFAULT_AGENT_SETTINGS }) }; }); continue; }
+		if (action === "reset") { await updateConfig(configPath, (n) => { n[role] = defaultRoleSettings(role); }); continue; }
 		if (action === "model") {
 			const mainRef = currentModelRef(ctx);
 			const configuredRef = isV ? (config.verifier.model !== FOLLOW_WORKER_MODEL ? config.verifier.model : undefined) : config[role].model;
@@ -128,7 +128,7 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 			if (!hit || (!hit.role && !hit.reset)) return;
 			if (hit.reset) {
 				if (await ctx.ui.select("Reset Researcher, Worker (Follow main · medium), and Verifier (Follow worker · strongest) to defaults?", ["Reset all roles", "Cancel"]) === "Reset all roles")
-					await updateConfig(configPath, (n) => { for (const r of BUILTIN_AGENT_NAMES) n[r] = r === "verifier" ? { model: FOLLOW_WORKER_MODEL } : { ...DEFAULT_AGENT_SETTINGS }; });
+					await updateConfig(configPath, (n) => { for (const r of BUILTIN_AGENT_NAMES) n[r] = defaultRoleSettings(r); });
 			} else await editRole(hit.role!, ctx, configPath);
 		}
 	} catch (error) { ctx.ui.notify("pi-subagents setup failed: " + errorMessage(error), "error"); }

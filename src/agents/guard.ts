@@ -1,4 +1,4 @@
-/** Runtime write-lease protection, same-turn dedup, and Pi codemode adaptive detection/guard. */
+/** Runtime write-lease protection, brief write-scope parsing, and same-turn deduplication. */
 import { statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ToolCallEvent, ToolCallEventResult } from "@earendil-works/pi-coding-agent";

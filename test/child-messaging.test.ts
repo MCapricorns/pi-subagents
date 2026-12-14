@@ -268,9 +268,9 @@ describe("end-to-end dispatcher child messaging bridge", () => {
 			...overrides,
 		});
 
-		runtime.threads.set(901, makeThread({ id: 901, messagingEnabled: true, state: "running", task: "Audit API callers" }));
-		runtime.threads.set(902, makeThread({ id: 902, messagingEnabled: false, state: "running", task: "Swarm worker" }));
-		runtime.threads.set(903, makeThread({ id: 903, messagingEnabled: true, state: "completed", task: "Already done" }));
+		runtime.threads.set(901, makeThread({ id: 901, state: "running", task: "Audit API callers" }));
+		runtime.threads.set(902, makeThread({ id: 902, retired: true, state: "running", task: "Retired run" }));
+		runtime.threads.set(903, makeThread({ id: 903, state: "completed", task: "Already done" }));
 
 		const onPrompt = `
 			const token = process.env.PI_SUBAGENT_BRIDGE_TOKEN;
@@ -279,7 +279,7 @@ describe("end-to-end dispatcher child messaging bridge", () => {
 				{ id: "r1", payload: { to: "peers" } },
 				{ id: "r2", payload: { to: "main", message: "Found a schema mismatch; should I migrate?" } },
 				{ id: "r3", payload: { to: "#901", message: "Check src/api.ts line 42" } },
-				{ id: "r4", payload: { to: "#902", message: "Cannot reach swarm member" } },
+				{ id: "r4", payload: { to: "#902", message: "Cannot reach retired run" } },
 				{ id: "r5", payload: { to: "#903", message: "Cannot reach completed run" } },
 				{ id: "r6", payload: { to: "#999", message: "Missing peer" } },
 				{ id: "r7", payload: { to: "bogus", message: "Invalid" } },
@@ -302,7 +302,6 @@ describe("end-to-end dispatcher child messaging bridge", () => {
 		const started = await core.startBackground("worker", "Implement feature", root, "shared", { deliveryRoute: "await" });
 		assert.ok(started.runId !== undefined);
 		const thread = runtime.threads.get(started.runId)!;
-		assert.equal(thread.messagingEnabled, true, "plain run enables child messaging");
 
 		await thread.generationCompletion;
 		const settled = runtime.settledRuns.get(started.runId)!;
@@ -310,7 +309,7 @@ describe("end-to-end dispatcher child messaging bridge", () => {
 		const answerText = getResultOutput(settled) || "{}";
 		const replies = JSON.parse(answerText);
 
-		// 1. peers: only #901 is returned (excludes self, #902 swarm, #903 completed)
+		// 1. peers: only #901 is returned (excludes self, #902 retired, #903 completed)
 		assert.equal(replies.r1.ok, true);
 		assert.deepEqual(replies.r1.details.peers.map((p: any) => p.id), [901]);
 		assert.match(replies.r1.text, /#901 researcher \(running, shared\): Audit API callers/u);
@@ -341,7 +340,7 @@ describe("end-to-end dispatcher child messaging bridge", () => {
 		assert.equal(peerLog[0]!.state, "delivered", "the receiving run follows the sender-side delivery report");
 
 		// 4-7: rejections
-		assert.equal(replies.r4.ok, false, "Swarm member rejected");
+		assert.equal(replies.r4.ok, false, "retired sibling rejected");
 		assert.equal(replies.r5.ok, false, "completed sibling rejected");
 		assert.equal(replies.r6.ok, false, "non-existent sibling rejected");
 		assert.equal(replies.r7.ok, false, "invalid target rejected");

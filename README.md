@@ -1,47 +1,89 @@
-# pi-subagents
+<p align="center">
+  <img src="https://raw.githubusercontent.com/MCapricorns/pi-subagents/main/assets/hero.jpg" alt="pi-subagents — Lead thinks. Cheaper models do the legwork." width="100%" />
+</p>
 
-![pi-subagents — a lead model orchestrating parallel worktree workers and a read-only verifier](https://raw.githubusercontent.com/MCapricorns/pi-subagents/main/assets/hero.jpg)
+<h1 align="center">pi-subagents</h1>
 
-Your best model thinks, cheaper models do the legwork: lead/worker orchestration for [Pi](https://github.com/earendil-works/pi) with background subagents, retained sessions, and automatic Git worktree isolation.
+<p align="center">
+  <strong>Your best model thinks; cheaper models do the legwork.</strong><br/>
+  Lead/worker orchestration for <a href="https://github.com/earendil-works/pi">Pi</a> with background subagents, retained sessions, and automatic Git worktree isolation.
+</p>
 
-## How it works
+<p align="center">
+  <img src="https://img.shields.io/npm/v/@ferris1225/pi-subagents?style=flat-square&color=38bdf8&label=npm" alt="npm version" />
+  <img src="https://img.shields.io/badge/runtime%20deps-0-34d399?style=flat-square" alt="zero runtime dependencies" />
+  <img src="https://img.shields.io/badge/node-%3E%3D22.19-a78bfa?style=flat-square" alt="Node >= 22.19" />
+  <img src="https://img.shields.io/badge/license-MIT-94a3b8?style=flat-square" alt="MIT license" />
+</p>
 
-Main-model context is the scarcest resource in an agent session. pi-subagents keeps your strongest model on planning, judgment, and review, and hands the legwork to separate Pi processes that run on cheaper models, each with its own context window. Results arrive as they finish.
+---
 
-| Role | Tools | Returns |
-| --- | --- | --- |
-| `researcher` | Strictly read-only (`read`, `grep`, `find`, `ls`, plus read-only indirect tools) | Cited answer, evidence, gaps |
-| `worker` | Your active tools minus delegation tools, in a temporary Git worktree | Status, changes, checks, notes |
-| `verifier` | Strictly read-only, like `researcher` | Verdict (approved / changes requested), findings with `path:line`, what stayed unchecked |
+## Why pi-subagents?
 
-Read-only roles re-filter their tools inside the child process, so a steered brief cannot talk them into a shell.
+Main-model context is the scarcest resource in an agent session. **pi-subagents** keeps your strongest model on planning, judgment, review, and the final answer, while delegating exploration, bounded edits, and independent diff audits to separate Pi processes running on cheaper models—each with its own context window and automatic result delivery.
 
-The model starts and steers runs with three tools:
+- **Three focused leaf roles:** `researcher` (read-only), `worker` (isolated Git worktree), and `verifier` (independent read-only review).
+- **Parallel by default:** up to `maxConcurrent` runs at once (default `8`, max `32`), with write-lease guards that prevent overlapping edits.
+- **Full bidirectional messaging:** steer live runs, continue completed runs from retained sessions, or let children message `main` and live siblings over an authenticated RPC bridge.
+- **Interactive control, zero ceremony:** one command (`/subagents-setup`), one shortcut (`Alt+S`), zero-turn `@#id` prompt routing, and automatic fail-closed temp cleanup.
 
-| Tool | What it does |
-| --- | --- |
-| `subagent({ agent, task })` / `subagent({ tasks })` | Launch one run or a batch of independent runs in parallel (at most `maxConcurrent`, default 8). Optional `model` + `thinking` pin a single run to a specific model; `wait: true` returns on first completion in interactive sessions. |
-| `subagent_message({ id, message, context?, model?, thinking? })` | **Steer** a running or queued run, or **continue** a completed one in the same role and workspace. `context: "auto"` (default) reuses a copy of the retained session, `"session"` requires it, `"summary"` starts from a bounded summary. `model`/`thinking` override the follow-up run's model. |
-| `subagent_status({ id? })` | List runs, or one run's progress, failure, and retained result. Don't poll: results arrive automatically. |
-
-A stable prompt section names the roles, when to stay in main, how to write a brief, and the rule for choosing between continuing, steering, and starting a run. It does not vary with Pi's codemode setting.
-
-![How pi-subagents orchestrates researcher, parallel worktree workers, and the verifier](https://raw.githubusercontent.com/MCapricorns/pi-subagents/main/assets/architecture.png)
-
-## Install
+## Quick start
 
 ```bash
 pi install @ferris1225/pi-subagents
 ```
 
-One Pi extension with zero runtime dependencies.
+1. Run `/subagents-setup` to pick a model and thinking level for **Researcher**, **Worker**, and **Verifier**.
+2. Ask Pi to delegate work—or open `Alt+S` to inspect runs, pick models, steer, continue, or stop them.
 
-1. Run `/subagents-setup` to pick a model and thinking level for `Researcher`, `Worker`, and `Verifier`. It is the only command the extension adds.
-2. Ask the agent to delegate. It calls `subagent` itself; watch runs in the widget above the editor and inspect them with `Alt+S`.
+## Architecture
 
-## Settings
+<p align="center">
+  <img src="https://raw.githubusercontent.com/MCapricorns/pi-subagents/main/assets/architecture.png" alt="pi-subagents architecture: Main session orchestrating researcher, parallel Git worktree workers, and read-only verifier" width="100%" />
+</p>
 
-`/subagents-setup` saves immediately to `~/.pi/agent/pi-subagents.json`, which can also be edited by hand:
+### Roles
+
+| Role | Tools | Default model & thinking | Output |
+| --- | --- | --- | --- |
+| `researcher` | Strictly read-only (`read`, `grep`, `find`, `ls`, plus read-only indirect tools; no shell, no Git) | Follow main · `medium` | `Answer`, `Evidence` (`path:line`), `Gaps` |
+| `worker` | Parent's active tools minus delegation tools, in a temporary Git worktree | Follow main · `medium` | `Status`, `Changes`, `Checks`, `Notes` |
+| `verifier` | Strictly read-only, same boundary as `researcher` | Follow worker · **strongest** | `Verdict`, severity-ordered `Findings`, `Unchecked` |
+
+Read-only roles re-filter their active tools inside the child process, so a steered brief can never talk them into a shell or edit tool.
+
+### Tools exposed to main
+
+| Tool | Purpose |
+| --- | --- |
+| `subagent({ agent, task })`<br/>`subagent({ tasks })` | Start one run or a batch of independent runs (up to `maxConcurrent`, default `8`). Optional `model` + `thinking` pin a single run; `isolation` (`"worktree"` \| `"shared"`) overrides defaults; `wait: true` blocks until the first run finishes in interactive mode (or all runs in print/JSON). |
+| `subagent_message({ id, message, context?, wait?, model?, thinking? })` | **Steer** a running or queued/starting run (starting messages buffer automatically), or **continue** a completed run in the same role and workspace (`context: "auto"` \| `"session"` \| `"summary"`). Optional `model` + `thinking` override a follow-up run's model. |
+| `subagent_status({ id? })` | List session runs or inspect one run's progress, failure, and retained result artifact. Results arrive automatically—no polling needed. |
+
+Children also get a model-only `subagent_message({ to, message? })` over a nonce-authenticated RPC bridge (`"main"`, `"peers"`, or `"#<id>"`) for mid-run questions and sibling coordination.
+
+A stable, prefix-cache-friendly prompt section teaches main the roles, when to stay in main, how to write briefs, and when to continue vs. start a new run.
+
+## Interactive UI & controls
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/MCapricorns/pi-subagents/main/assets/preview.png" alt="Live widget, @#id autocomplete, and Alt+S interactive subagents panel" width="100%" />
+</p>
+
+- **Above-editor widget:** shows active and failed runs with role, disambiguated label, short model name, thinking level, state, elapsed clock, and live activity.
+- **`Alt+S` panel:** centered overlay over the editor.
+  - **Run list & spend ledger:** every session run with role/model token and cost totals, plus `✉` message counts (and any undelivered count). Model names show their final reference segment in full (or omit cleanly on narrow rows).
+  - **`Enter` (details):** full model reference, usage, isolation & recovery paths, task brief, **observed message delivery log**, error details, colorized recovery-patch preview, and saved result output.
+  - **`m` (or `Enter` in details):** searchable model picker (role default first, then in-scope models). Continues a completed run, steers a live run, or starts a new run when none is selected.
+  - **`x` twice:** stops the focused active run.
+  - **Navigation:** `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `g`/`G`; `Esc`/`Backspace`/`q` back, `Esc`/`q` close.
+- **Observed message delivery:** every post-brief message (via `subagent_message`, `@#id`, `Alt+S`, or a sibling) is logged (up to 4 KiB each, newest 50 kept) with its observed state: `delivered` (echoed by the child or accepted in the initial prompt), `queued` / `buffered`, `handled` (consumed by a child input hook before reaching the model), `unconfirmed`, `rejected`, or `dropped`.
+- **Direct `@#id` prompt routing:** type `@#12 <message>` at the prompt to steer or continue run `#12` without spending a main-model turn (`@main <message>` bypasses routing). Typing `@` at line start stacks addressable `@#id` targets above `@file` suggestions. Messages with attached images always go to main.
+- **Stopping:** `x` in `Alt+S` stops one run; `Esc` (streaming or idle) stops all active runs and clears the widget while keeping autocomplete, `!` bash input, and double-Esc `/tree` intact. `/tree` stops active runs and discards pending results; session shutdown stops active runs and discards unfinished worktrees. Runs idle for 30 minutes stop automatically, and children never self-approve interactive prompts.
+
+## Configuration
+
+`/subagents-setup` writes to `~/.pi/agent/pi-subagents.json` (which you can also edit directly):
 
 ```json
 {
@@ -49,44 +91,25 @@ One Pi extension with zero runtime dependencies.
   "maxConcurrent": 8,
   "researcher": { "model": "openai/gpt-5.4", "thinking": "medium" },
   "worker":     { "thinking": "high" },
-  "verifier":   { }
+  "verifier":   {}
 }
 ```
 
-- **Defaults:** `Researcher` and `Worker` follow the main model at `medium` thinking. `Verifier` follows the worker model at its **strongest** supported thinking level and can also be switched to follow main or to a pinned model. An omitted role takes its default.
-- **Fail-closed routing:** If a pinned model (or the worker that `verifier` follows) becomes unavailable, that role shows `[unavailable]` and pauses instead of silently falling back to the main model. Roles that follow main stay usable even when `/scoped-models` hides the main model from the picker. An explicit model picked in `Alt+S` or passed as `subagent({ model, thinking })` may use the main model for the same reason.
-- **Dispatch slots:** `maxConcurrent` (a whole number, default `8`, at most `32`) is how many runs execute at once and the most tasks one `subagent({ tasks })` call accepts; a larger batch is rejected, and runs beyond the free slots queue for one to open. A larger number is clamped to `32` and any other value falls back to the default; the file is then rewritten with the number in effect.
-- **Older files upgrade silently:** A settings file written by an older release is brought to the current version in place the first time it is read, keeping every role setting it still understands. Invalid JSON, a newer version, and malformed model or thinking values still pause dispatch until `/subagents-setup` repairs them.
+- **Defaults:** `researcher` and `worker` follow the main model at `medium` thinking; `verifier` follows `worker` at its **strongest** supported thinking level. Omitted roles use their defaults.
+- **Fail-closed routing:** if a pinned model (or the worker model that `verifier` follows) becomes unavailable, that role pauses and surfaces `[unavailable]` instead of silently falling back to main. Roles following main—and explicit pins targeting the main model—stay usable even when `/scoped-models` hides main from the picker.
+- **Dispatch slots (`maxConcurrent`):** integer `1..32` (default `8`; larger values clamp to `32`, invalid values fall back to `8`). Sets both concurrent execution slots and the maximum batch size for `subagent({ tasks })`.
+- **Silent upgrades:** older config versions upgrade in place on first read while preserving valid settings. Invalid JSON, newer schema versions, or malformed role values fail closed until repaired via `/subagents-setup`.
 
-## Widget, panel, and stopping
+## Git worktree isolation & fail-closed storage
 
-- **Widget:** The area above the editor lists active runs with their role, task, model name, thinking, state, and elapsed time.
-- **`Alt+S` panel:** A centered panel over the editor.
-  - **Run list:** every run in the session with its role, label, model name, thinking, state, and elapsed time; the header shows the session's role/model spend ledger. A row names a model by the last segment of its reference (`muse-ember-1.1`, not `magpie/zenmux-builder/meta/muse-ember-1.1`) and shows it in full or not at all, so a long reference never disappears from a running row.
-  - **Enter** opens the details of a run: its full model reference, usage, isolation, directory, recovery paths, the task, the messages sent to it, the error, a colorized recovery-patch preview when a worktree merge was retained, and the result file.
-  - **Messages:** every message sent to a run after its brief, whether by the main model through `subagent_message`, by you with `@#id`, from the panel, or by a sibling run, is listed with its time, source, text (up to 4 KiB; the newest 50 are kept), and with what was actually observed. `delivered` appears only once the child echoed the message into its own conversation, or accepted the first prompt that carries it: a steer buffered before the run started, or a follow-up. `queued` and `buffered` mean it is still waiting; `handled` means an input hook in the child consumed it, so it never reached the model; `unconfirmed` means no acknowledgement or a rewritten echo arrived, or the run was stopped before the child could confirm delivery; `rejected` and `dropped` come with the reason. The run row shows the count and how many are not delivered. A delivered message reached the context of the child; whether the model acted on it is a separate question.
-  - **m** on a run (or **Enter** inside its details) opens the model list for that run: the model configured for its role first, then every in-scope model, with typing to filter. A completed run continues with the picked model, a live run gets steered, and with no run selected a new one starts.
-  - **x** twice stops the focused run.
-  - With no runs yet, **Enter** starts a new worker run directly.
-  - Navigation: `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `g`/`G`; in a detail view `Esc`/`Backspace`/`q` go back, in a list `Esc`/`q` close.
-- **`@#id` at the prompt:** A leading `@#12 <message>` steers or continues run 12 without spending a main-model turn; `@main <message>` bypasses routing. Typing `@` at line start stacks live run targets above the `@file` suggestions. Input with attached images always goes to main.
-- **Stopping:** `x` in the panel stops one run; **Esc** (while streaming or idle) stops every unfinished run and clears the widget, preserving finished results and leaving autocomplete, `!` bash input, and the idle double-Esc `/tree` intact. `/tree` stops active runs and drops their pending results; quitting the session stops active runs and **discards** their worktrees without applying partial edits. A stop notifies the main model so it does not silently restart the run. A run with no activity for 30 minutes is stopped automatically, and subagents never self-approve confirmation dialogs.
+- **Automatic Git worktrees:** workers snapshot your checkout—including uncommitted edits and untracked files—into a detached temporary worktree (falling back to shared checkout when no Git repo or committed `HEAD` exists). On completion, patches apply per-repo via atomic `git apply --check` + `git apply`, falling back to `--3way` only on conflict; failed merges retain the patch and worktree and surface at startup and in `Alt+S`.
+- **Git config hardening:** parent Git calls neutralize `core.fsmonitor`, `core.hooksPath`, `diff.external`, and `merge.default=text` while skipping optional locks, preventing a child from planting repo-config hooks or drivers in the parent. (Defense in depth, not a sandbox; checkout filters like Git LFS remain honored.)
+- **Config-only `~/.pi/agent/`:** all ephemeral state (`sessions/`, `results/`, `tmp/`, `worktrees/`, recovery manifest) lives under `<tmpdir>/ferris-pi-subagents-<scope>/`.
+- **Automatic fail-closed cleanup:** runs at session start, after runs settle, and on prompts (at most once every 5 minutes), reclaiming settled sessions after 30 minutes (or earlier past 256 MB/project or 512 MB total), recovery records after 14 days, and idle project roots after 24 hours. Storage roots are verified via non-symlink + UID checks; an unreadable recovery manifest aborts all deletions in that pass.
 
-## Isolation and Git hardening
+## Events for companion extensions
 
-- **Worktree lifecycle:** Workers run in a detached temporary Git worktree by default (`isolation: "worktree" | "shared"` overrides per call; follow-ups keep the source run's isolation mode and automatic fallback). The worktree snapshots the checkout, including uncommitted edits. Patches apply one repo at a time using atomic `git apply --check` + `git apply`, falling back to `--3way` only on conflict; a failed merge retains the patch and worktree and surfaces at startup and in `Alt+S`.
-- **Git config hardening:** Every parent worktree Git command neutralizes `core.fsmonitor`, `core.hooksPath` (pointed at a regular file), `diff.external`, and `merge.default=text` while skipping optional locks, preventing a child from planting repo-config hooks or drivers that execute in the parent. This is defense in depth, not a sandbox: worktree filters such as LFS are still honored so that checkouts stay correct.
-
-## Storage
-
-- `~/.pi/agent/` stays **config-only** (`pi-subagents.json`).
-- All runtime artifacts (`sessions/`, `results/`, `tmp/`, `worktrees/`, manifests) live under `<tmpdir>/ferris-pi-subagents-<scope>/`, grouped per project.
-- Cleanup is automatic: it runs at session start and again after each run settles and with each prompt you send (at most once every 5 minutes), reclaiming the sessions of settled runs once they are 30 minutes old (earlier once a 256 MB per-project or 512 MB total budget is exceeded), recovery records after 14 days, and project roots idle for a day. Live runs and retained recovery files stay untouched.
-- It is **fail-closed**: storage roots are verified through non-symlink + UID trust checks, and an unreadable record in `pi-subagents-recovery.json` aborts every deletion in that round and is reported at startup rather than risking a retained worktree patch.
-
-## Events for other extensions
-
-Other Pi extensions can subscribe to run lifecycle events via `pi.events.on(...)`:
+Subscribe via `pi.events.on(...)`:
 
 | Event | Payload |
 | --- | --- |
@@ -100,6 +123,10 @@ npm ci
 npm run check   # tsc --noEmit, knip unused-code gate, and full test suite
 ```
 
-`npm ci` installs the pre-commit hook (`npm run check:staged`). Pushes to `main` run CI on Windows, macOS, and Linux, then publish to npm and create a GitHub Release whose notes are the version's section in [CHANGELOG.md](./CHANGELOG.md).
+`npm ci` installs the pre-commit hook (`npm run check:staged`). Pushes to `main` run CI on Windows, macOS, and Linux, publish to npm, and create a GitHub Release from the matching section in [CHANGELOG.md](./CHANGELOG.md).
 
-[Changelog](./CHANGELOG.md) · [MIT license](./LICENSE)
+---
+
+<p align="center">
+  <a href="./CHANGELOG.md">Changelog</a> · <a href="./LICENSE">MIT License</a>
+</p>

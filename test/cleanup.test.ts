@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import fs, { existsSync, rmSync, utimesSync } from "node:fs";
-import fsPromises, { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { acquireDirectoryOccupancyLock, createOwnedTempDir, currentBootId, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, isPathInside, listProjectDirs, managedRecoveryGroup, probeTrustedStorageRoot, sweepProjectDurableDirs, sweepProjectTempDirs, withFileLock, writeResultArtifact } from "../src/storage/fs.ts";
+import { acquireDirectoryOccupancyLock, createOwnedTempDir, currentBootId, getLegacySubagentsRoot, getProjectRoot, getSubagentsRoot, isPathInside, listProjectDirs, managedRecoveryGroup, probeTrustedStorageRoot, sweepProjectDurableDirs, sweepProjectTempDirs, writeResultArtifact } from "../src/storage/fs.ts";
 import { announceRecoveryRecords, cleanupLegacySubagentsRoot, getRecoveryManifestPath, noteAutomaticCleanupRun, persistRecoveryRecords, PROJECT_ROOT_MAX_AGE_MS, pruneRecoveryRecords, readRecoveryRecords, RECOVERY_RECORD_MAX_AGE_MS, runAutomaticCleanup, runStartupCleanup } from "../src/storage/cleanup.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { emptyUsage, type SingleResult } from "../src/core/monitor.ts";
@@ -610,28 +610,6 @@ describe("automatic cleanup", () => {
 			try { await assert.rejects(createOwnedTempDir(parent, "pi-subagent-session-"), /No space left on device/u); }
 			finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 			assert.deepEqual(fs.readdirSync(parent), [], "the unmarked directory is removed again");
-		});
-	});
-
-	it("removes its lock file when the first write into it fails, so later acquirers do not wait out the stale timeout", async (t) => {
-		await fixture(async (configPath, cwd) => {
-			const lockPath = join(getProjectRoot(configPath, cwd), "board.lock");
-			await mkdir(getProjectRoot(configPath, cwd), { recursive: true });
-			const originalOpen = fsPromises.open;
-			t.mock.method(fsPromises, "open", async (...args: any[]) => {
-				const handle = await (originalOpen as any)(...args);
-				// The file is created for real; only writing the owner line fails, as it would on a full disk.
-				if (String(args[0]) !== lockPath) return handle;
-				return { writeFile: async () => { throw Object.assign(new Error("No space left on device"), { code: "ENOSPC" }); }, close: () => handle.close() };
-			});
-			syncBuiltinESMExports();
-			let guarded = false;
-			try {
-				await assert.rejects(withFileLock(lockPath, async () => { guarded = true; }), /No space left on device/u);
-				assert.equal(guarded, false, "the guarded section never runs");
-				assert.equal(existsSync(lockPath), false, "the half-written lock file is removed again");
-			} finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
-			assert.equal(await withFileLock(lockPath, async () => "ran"), "ran", "the next acquirer takes the lock without waiting for a stale timeout");
 		});
 	});
 

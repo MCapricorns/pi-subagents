@@ -1,5 +1,16 @@
 # Changelog
 
+## 7.0.36
+
+- **Bug fixes from code audit:**
+  - **`@#id` mention autocomplete now emits `@#id`:** selecting a suggestion from leading `@` autocomplete now inserts `@#<id>` (matching `parseDirectMention`) instead of `@<id>`, still filters on both `@6` and `@#6`, and offers `@main` when typing `@m` while addressable runs exist.
+  - **`subagent_message` tool schema exposes `model` and `thinking`:** the tool parameters now match `sendSubagentMessage` and the README so follow-up runs can pin a model and thinking level directly; whitespace-only `model` values no longer forward `thinking` without a model.
+  - **Bracketed paste in `Alt+S` model search:** multi-chunk pastes (3+ chunks) stay in paste mode until the closing escape sequence arrives.
+- **Leaner tool schemas, prompts, and codebase:**
+  - Tightened `subagent` and `subagent_message` tool and parameter descriptions, removed the duplicate "prefer `subagent_message`" line already stated in `<subagents>`, fixed `isolation` wording to cover both read-only roles (`researcher` and `verifier`), and trimmed redundant signatures from the child communication prompt.
+  - Removed remaining Swarm-era dead code (`withFileLock`, `thread.messagingEnabled`, `slotted` queue flag, `PanelDetail` union, unused `styled`/`asMeta` branches and `buildList` wrapper in `panel.ts`, duplicate `RunResult` alias, stale `skills` entries in `package.json`), internalized Git-only constants, extracted `createChildBridgeHandler`, and deduplicated role defaults, output rules, and `index.ts` dispatch/renderer wiring.
+- **Redesigned README, hero banner, architecture diagram, and UI preview:** replaced stale Swarm-era visuals (`assets/hero.jpg`, `assets/architecture.png`, `assets/preview.png`) and refreshed `README.md` around the current three-role architecture, tools, `@#id` routing, observed message delivery log, and v3 settings.
+
 ## 7.0.35
 
 - **The panel shows what a run was really told.** Every message sent to a run after its brief (through `subagent_message`, `@#id` at the prompt, the `Alt+S` panel, or a sibling run) is logged with its time, source, and text (up to 4 KiB), and reported with what was observed rather than what was attempted: `delivered` only once the child echoed the message into its own conversation or accepted the first prompt that carries it (a steer buffered before the run started, or a follow-up), `queued` or `buffered` while it is still waiting, `handled` when an input hook in the child consumed it so that it never reached the model, `unconfirmed` when no acknowledgement or a rewritten echo arrived or the run was stopped before the child could confirm delivery, and `rejected` or `dropped` with the reason. `Alt+S` lists them under the task and counts them on the run row. A delivered message entered the context of the child; whether the model acted on it is not something the extension can see.

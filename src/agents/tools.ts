@@ -16,23 +16,23 @@ import { createDispatchCore, type DispatchCore } from "./dispatcher.ts";
 
 
 const renderToolResult = (label: string, maxWidth = 60) => (result: { content?: unknown }, options: { expanded?: boolean }, theme: Theme): Text => {
-	const parts = (result.content ?? []) as Array<{ type: string; text?: string }>;
-	if (options.expanded) return new Text(cleanDisplayText(parts.map((p) => (p.type === "text" && typeof p.text === "string" ? p.text : "")).join("\n")), 0, 0);
-	const first = parts.map((p) => (typeof p.text === "string" ? p.text : "")).join(" ").trim().split("\n").find((l) => l.trim()) ?? "(no output)";
+	const texts = ((result.content ?? []) as Array<{ type?: string; text?: string }>).flatMap((p) => (p.type === "text" && typeof p.text === "string" ? [p.text] : []));
+	if (options.expanded) return new Text(cleanDisplayText(texts.join("\n")), 0, 0);
+	const first = texts.join("\n").split("\n").find((l) => l.trim())?.trim() ?? "(no output)";
 	return new Text(`${theme.fg("toolTitle", theme.bold(label))}${theme.fg("dim", formatTaskSummary(first, maxWidth, false))}`, 0, 0);
 };
 const renderTitle = (theme: Theme, label: string, accent: string) => theme.fg("toolTitle", theme.bold(label)) + theme.fg("accent", accent);
 export const defaultIsolationMode = (agentName: string, requested?: IsolationMode): IsolationMode => requested ?? (isReadOnlyRole(agentName) ? "shared" : "worktree");
 
 const agentSchema = (description: string) => stringEnum(BUILTIN_AGENT_NAMES, { description });
-const TaskItem = Type.Object({ agent: agentSchema("Role for this task."), task: reqStr("Self-contained brief for this task; the child sees none of this conversation."), cwd: optStr("Working directory for this task, relative to batch cwd."), isolation: optEnum(["shared", "worktree"] as const, "Overrides batch isolation for this task.") });
+const TaskItem = Type.Object({ agent: agentSchema("Role for this task."), task: reqStr("Self-contained brief; the child sees none of this conversation."), cwd: optStr("Working directory, relative to batch cwd."), isolation: optEnum(["shared", "worktree"] as const, "Overrides batch isolation for this task.") });
 const SubagentParams = Type.Object({
-	agent: Type.Optional(agentSchema("Role for a single run (default mode).")), task: Type.Optional(reqStr("Self-contained brief for a single run; the child sees none of this conversation.")),
-	tasks: Type.Optional(Type.Array(TaskItem, { minItems: 1, maxItems: MAX_CONCURRENT_SUBAGENTS_LIMIT, description: `Independent runs (separate research questions or disjoint files), at most maxConcurrent of them (default ${DEFAULT_MAX_CONCURRENT_SUBAGENTS}); omit top-level \`agent\` and \`task\`.` })),
+	agent: Type.Optional(agentSchema("Role for a single run (default mode).")), task: Type.Optional(reqStr("Self-contained brief; the child sees none of this conversation.")),
+	tasks: Type.Optional(Type.Array(TaskItem, { minItems: 1, maxItems: MAX_CONCURRENT_SUBAGENTS_LIMIT, description: `Independent runs (separate questions or disjoint files), up to maxConcurrent (default ${DEFAULT_MAX_CONCURRENT_SUBAGENTS}); omit top-level \`agent\` and \`task\`.` })),
 	cwd: optStr("Working directory (or batch base directory), relative to session cwd."),
-	isolation: optEnum(["shared", "worktree"] as const, "Usually omit. Workers default to a temporary Git worktree that snapshots your current checkout, including uncommitted edits and untracked (non-ignored) files (applied back to your checkout on finish; falls back to checkout if no commit yet); researchers always read the checkout. worktree = require isolation (worker only); shared = edit checkout directly. Not a sandbox. Default for tasks in a batch."),
-	wait: optBool("Wait in-turn for a result (default: false in interactive sessions, true in print/JSON). Omit for concurrent runs; use true only for one blocking run when no other work remains. In interactive mode, wait: true returns on the first finished run and leaves remaining runs in the background; cancelling the parent stops unfinished runs."),
-	model: optStr("Pin this run to a specific provider/model-id instead of the role's configured model (a single run only)."),
+	isolation: optEnum(["shared", "worktree"] as const, "Usually omit. Workers default to a temporary Git worktree snapshotting your checkout (including uncommitted/untracked files) and applying back on finish; read-only roles read the checkout. worktree = require isolation (worker only); shared = edit checkout directly."),
+	wait: optBool("Wait in-turn for completion (default: false interactive, true print/JSON). Omit for concurrent runs; in interactive mode, returns on the first finished run and leaves others in the background."),
+	model: optStr("Pin a single run to a specific provider/model-id instead of the role default."),
 	thinking: optEnum(THINKING_LEVELS, "Thinking level for the pinned model (ignored without model)."),
 });
 
@@ -82,7 +82,7 @@ export function registerSubagentTool(pi: ExtensionAPI, runtime: SubagentRuntime,
 	const { startBackground, makeDetails } = core;
 	pi.registerTool({
 		name: "subagent", label: "Subagent", exposure: "model-only", executionMode: "parallel",
-		description: `Start background \`researcher\`, \`worker\`, or \`verifier\` runs on their own models. Pass \`{ agent, task }\` for one run (default) or \`{ tasks }\` for a batch of independent runs (at most \`maxConcurrent\`, default ${DEFAULT_MAX_CONCURRENT_SUBAGENTS}). Returns a receipt immediately; each result is delivered when its run finishes.`,
+		description: `Start background \`researcher\`, \`worker\`, or \`verifier\` runs. Pass \`{ agent, task }\` for one run or \`{ tasks }\` for a batch of independent runs (up to \`maxConcurrent\`, default ${DEFAULT_MAX_CONCURRENT_SUBAGENTS}). Returns a receipt immediately; results arrive automatically.`,
 		promptSnippet: "Delegate research, bounded edits/checks, or a read-only review to background subagents",
 		promptGuidelines: [
 			"Prefer subagent over main-agent tools for multi-file exploration, bounded implementation, tests/docs, check fixes, or reviewing finished edits; default to a single { agent, task } run.",
@@ -109,8 +109,8 @@ export function registerSubagentTool(pi: ExtensionAPI, runtime: SubagentRuntime,
 					if (signal?.aborted) throw new Error("Subagent dispatch cancelled before any run started.");
 				}
 				core.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
-				const baselineCache = launch.tasks.length > 1 ? new Map<string, string>() : undefined;
-				const results = await Promise.all(launch.tasks.map((i) => startBackground(i.agent, i.task, i.cwd, defaultIsolationMode(i.agent, i.isolation), { deliveryRoute: wait ? "await" : "background", automaticIsolation: i.isolation === undefined, baselineCache, ...(params.model ? { modelOverride: params.model, thinkingOverride: params.thinking } : {}) })));
+				const baselineCache = launch.tasks.length > 1 ? new Map<string, string>() : undefined, pinnedModel = params.model?.trim();
+				const results = await Promise.all(launch.tasks.map((i) => startBackground(i.agent, i.task, i.cwd, defaultIsolationMode(i.agent, i.isolation), { deliveryRoute: wait ? "await" : "background", automaticIsolation: i.isolation === undefined, baselineCache, ...(pinnedModel ? { modelOverride: pinnedModel, thinkingOverride: params.thinking } : {}) })));
 				// Release this call's same-turn reservation before a wait-mode await; the finally covers the rest.
 				if (wait) releasePendingDispatch(runtime, toolCallId);
 				const ids = results.flatMap((r) => (r.exitCode === -1 && r.runId !== undefined ? [r.runId] : []));
@@ -174,11 +174,13 @@ export async function sendSubagentMessage(
 			if (!buffered || !monitor.findRun(thread.id)?.activity?.startsWith("waiting for ")) {
 				monitor.setActivity(thread.id, buffered ? "message buffered" : queued ? "message queued" : "message handled");
 			}
+			const status = buffered
+				? "buffered while starting/queued; will be delivered automatically as soon as the child starts."
+				: queued ? "queued for the next steering boundary. Model execution is not yet confirmed."
+				: "handled by an input hook. Delivery to the model is not confirmed.";
 			return {
 				ok: true,
-				text: buffered
-					? `Received by #${thread.id} · buffered while starting/queued; will be delivered automatically as soon as the child starts.\nLeave the run's owned work to the child; end your turn if no disjoint work remains.`
-					: `Received by #${thread.id} · ${queued ? "queued for the next steering boundary. Model execution is not yet confirmed." : "handled by an input hook. Delivery to the model is not confirmed."}\nLeave the run's owned work to the child; end your turn if no disjoint work remains.`,
+				text: `Received by #${thread.id} · ${status}\nLeave the run's owned work to the child; end your turn if no disjoint work remains.`,
 				details: { id: thread.id, steering: thread.lastSteering },
 			};
 		} catch (error) { return fail(`Steering to #${thread.id} was not confirmed: ${errorMessage(error)}`); }
@@ -205,8 +207,8 @@ export async function sendSubagentMessage(
 		dispatchCore.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
 		if (opts.signal?.aborted) throw new Error("Follow-up cancelled before dispatch.");
 		if (runtime.threads.get(thread.id) !== thread || thread.retired || thread.lifecycleOperation || thread.state !== "completed") throw new Error("The source run changed while the follow-up was prepared.");
-		const selectedContext = copyDir ? "session" : "summary", wait = params.wait ?? (ctx.hasUI === false);
-		const result = await dispatchCore.startBackground(thread.agentName, task, thread.cwd, thread.isolation, { deliveryRoute: wait ? "await" : "background", automaticIsolation: thread.automaticIsolation, ...(params.model ? { modelOverride: params.model, thinkingOverride: params.thinking } : {}), ...(copyDir ? { resumeSession: { sessionId: thread.sessionId!, sessionDir: copyDir } } : { stdinText: buildSummaryFollowUp(thread, params.message) }) });
+		const selectedContext = copyDir ? "session" : "summary", wait = params.wait ?? (ctx.hasUI === false), pinnedModel = params.model?.trim();
+		const result = await dispatchCore.startBackground(thread.agentName, task, thread.cwd, thread.isolation, { deliveryRoute: wait ? "await" : "background", automaticIsolation: thread.automaticIsolation, ...(pinnedModel ? { modelOverride: pinnedModel, thinkingOverride: params.thinking } : {}), ...(copyDir ? { resumeSession: { sessionId: thread.sessionId!, sessionDir: copyDir } } : { stdinText: buildSummaryFollowUp(thread, params.message) }) });
 		if (result.runId === undefined) throw new Error(result.errorMessage || "Follow-up dispatch failed.");
 		copyDir = undefined; record.runId = result.runId;
 		// The new run's first prompt carries the message: accepted means delivered, anything that ends the run first means it never got there.
@@ -215,7 +217,7 @@ export async function sendSubagentMessage(
 		else setRunMessageState(thread, record.id, "unconfirmed", "The follow-up run is not tracked in this session; delivery is unconfirmed.");
 		const receipt = `Follow-up #${result.runId} from #${thread.id} with ${selectedContext === "session" ? "its retained session" : "a summary only"}${fallbackReason ? ` (${fallbackReason})` : ""}`;
 		const details = { id: result.runId, sourceId: thread.id, context: selectedContext, ...(fallbackReason ? { fallbackReason } : {}) };
-		if (!wait) return { ok: true, text: `${receipt} ${runtime.threads.get(result.runId)?.waitingFor ? `queued after ${runtime.threads.get(result.runId)!.waitingFor}` : "started"}.\n${formatDispatchSlots(dispatchCapacity(runtime.threads.values(), config.maxConcurrent).available, config.maxConcurrent)} ${BACKGROUND_RECEIPT_TAIL}`, details };
+		if (!wait) return { ok: true, text: `${receipt} ${next?.waitingFor ? `queued after ${next.waitingFor}` : "started"}.\n${formatDispatchSlots(dispatchCapacity(runtime.threads.values(), config.maxConcurrent).available, config.maxConcurrent)} ${BACKGROUND_RECEIPT_TAIL}`, details };
 		const awaited = await awaitRunResultsAndFinalize(runtime, [result.runId], opts.signal, thread.cwd, ctx, { mode: ctx.hasUI === false ? "all" : "first", onProgress: opts.onProgress });
 		const settled = runtime.settledRuns.get(result.runId);
 		const isError = Boolean(opts.signal?.aborted) || (!awaited.backgroundIds.includes(result.runId) && (!settled || isFailedResult(settled)));
@@ -263,13 +265,15 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 	});
 	pi.registerTool({
 		...meta, name: "subagent_message", label: "Subagent Message",
-		description: "Steer a running or queued/starting child (returns its acknowledgement; messages to a starting run are buffered and delivered automatically), or give a completed run its next bounded step in the same role and workspace (uses one dispatch slot and returns a new run id). Prefer it over a new run whenever the child already holds the needed context.",
+		description: "Steer a running or queued/starting child (starting messages buffer automatically), or continue a completed run in the same role and workspace (uses one dispatch slot and returns a new run id).",
 		promptSnippet: "Steer a running subagent or continue a completed run",
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 		parameters: Type.Object({
 			id: Type.Integer({ minimum: 1, description: "Exact run id in this session." }), message: reqStr("Steering instruction or follow-up step."),
-			context: optEnum(["auto", "session", "summary"] as const, "Completed-run history. auto (default): continue a copy of the retained session if available, else start from a bounded summary and report the fallback. session: require full history (reuses provider cache; fails if unavailable). summary: start fresh from earlier objective, result, and touched files."),
-			wait: optBool("Wait in-turn for a completed-run follow-up (default: false in interactive sessions, true in print/JSON). Ignored when steering a running child; cancelling the parent stops an unfinished follow-up."),
+			context: optEnum(["auto", "session", "summary"] as const, "Follow-up history: auto (default, reuse retained session or fall back to summary), session (require full history), or summary (fresh from prior summary)."),
+			wait: optBool("Wait in-turn for a completed-run follow-up (default: false interactive, true print/JSON). Ignored when steering a running child."),
+			model: optStr("Pin a follow-up run to a specific provider/model-id (ignored when steering a running child)."),
+			thinking: optEnum(THINKING_LEVELS, "Thinking level for the pinned model (ignored without model)."),
 		}),
 		async execute(_id, params, signal, onUpdate, ctx) {
 			const res = await sendSubagentMessage(runtime, dispatchCore, ctx, params, {

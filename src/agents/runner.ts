@@ -11,7 +11,7 @@ import type { JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { acquireDirectoryOccupancyLock, errorMessage, findSessionFile, removeSessionArtifact, sessionExists, writeFileAtomically, type DirectoryOccupancyLock } from "../storage/fs.ts";
 import { terminateProcessTree } from "../storage/git.ts";
 import { DEFAULT_MAX_CONCURRENT_SUBAGENTS, DEFAULT_THINKING_LEVEL, type ThinkingLevel } from "../core/config.ts";
-import { emptyUsage, getResultError, isFailedResult, type RunResult, type SingleResult, type UsageStats } from "../core/monitor.ts";
+import { emptyUsage, getResultError, isFailedResult, type SingleResult, type UsageStats } from "../core/monitor.ts";
 import { CHILD_BRIDGE_PREFIX } from "./child-messaging.ts";
 import { BUILTIN_READ_ONLY_TOOL_NAMES, isReadOnlyRole, SUBAGENT_TOOL_NAMES, type AgentConfig, type ToolMetadata } from "./roles.ts";
 
@@ -107,11 +107,11 @@ export class BackgroundTaskQueue {
 		for (const c of this.owned) c.abort();
 	}
 	private drain(): void {
-		while (!this.stopped && this.executing.size < this.concurrency && this.pending.length > 0) this.launch(this.pending.shift()!, true);
+		while (!this.stopped && this.executing.size < this.concurrency && this.pending.length > 0) this.launch(this.pending.shift()!);
 	}
-	private launch({ controller, task, onError, complete }: PendingTask, slotted: boolean): void {
+	private launch({ controller, task, onError, complete }: PendingTask): void {
 		if (this.stopped || controller.signal.aborted) { this.finish(controller, complete); return; }
-		if (slotted) this.executing.add(controller);
+		this.executing.add(controller);
 		const releaseSlot = () => { if (this.executing.delete(controller)) this.drain(); };
 		void (async () => task(controller.signal, releaseSlot))().catch((e: unknown) => this.reportError(controller, onError, e)).finally(() => { releaseSlot(); this.finish(controller, complete); });
 	}
@@ -278,10 +278,10 @@ interface CommonRunOptions {
 interface RunCliAttemptOptions extends CommonRunOptions { thinkingLevel: ThinkingLevel; idleTimeoutMs: number; prompt: string; startupTimeoutMs?: number }
 interface RunWorkerOptions extends CommonRunOptions { thinkingLevel?: ThinkingLevel; idleTimeoutMs?: number; sessionRoot: string; stdinText?: string; resolveAgentBeforeLaunch?: (agent: AgentConfig) => AgentConfig }
 
-export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise<RunResult> {
+export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise<SingleResult> {
 	const { agent, agentName, task, control, signal, onLive } = options;
-	const result: RunResult = { agent: agentName, task, exitCode: 0, messages: [], stderr: "", usage: emptyUsage(), model: agent.model, thinking: options.thinkingLevel, sessionId: options.sessionId, sessionDir: options.sessionDir };
-	const abortedResult = (): RunResult => ({ ...result, exitCode: 1, stopReason: "aborted", errorMessage: control?.getStopMessage() ?? "Subagent was aborted" });
+	const result: SingleResult = { agent: agentName, task, exitCode: 0, messages: [], stderr: "", usage: emptyUsage(), model: agent.model, thinking: options.thinkingLevel, sessionId: options.sessionId, sessionDir: options.sessionDir };
+	const abortedResult = (): SingleResult => ({ ...result, exitCode: 1, stopReason: "aborted", errorMessage: control?.getStopMessage() ?? "Subagent was aborted" });
 	const attemptToken = randomUUID().replaceAll("-", "").slice(0, 12), scratchFiles: string[] = [], setupTasks: Array<Promise<unknown>> = [];
 	let scratchLock: DirectoryOccupancyLock | undefined;
 	const addScratch = (name: string, content: string): string => { const p = join(options.scratchRoot, name); scratchFiles.push(p); setupTasks.push(mkdir(dirname(p), { recursive: true, mode: 0o700 }).then(() => writeFile(p, content, "utf8"))); return p; };
@@ -332,8 +332,8 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 		/** Ends a steer's wait for the acknowledgement, reporting the state before the caller's promise settles. */
 		const closeSteer = (id: string, s: SteerEntry, state: "unconfirmed" | "rejected" | "dropped", note: string, error: Error) => { if (steers.get(id) !== s || s.state !== "pending") return; steers.delete(id); clearTimeout(s.timer); notify(s, { state, note }); s.reject(error); };
 		/** No acknowledgement in time: the caller's promise fails, but the entry stays because a later echo of its exact text still proves injection. */
-			const expireSteer = (id: string, s: SteerEntry, note: string, error: Error): void => { if (steers.get(id) !== s || s.state !== "pending") return; clearTimeout(s.timer); s.state = "unconfirmed"; notify(s, { state: "unconfirmed", note }); s.reject(error); };
-			const rejectSteers = (msg: string, state: "rejected" | "dropped" = "rejected") => { for (const [id, s] of [...steers]) closeSteer(id, s, state, msg, new Error(msg)); };
+		const expireSteer = (id: string, s: SteerEntry, note: string, error: Error): void => { if (steers.get(id) !== s || s.state !== "pending") return; clearTimeout(s.timer); s.state = "unconfirmed"; notify(s, { state: "unconfirmed", note }); s.reject(error); };
+		const rejectSteers = (msg: string, state: "rejected" | "dropped" = "rejected") => { for (const [id, s] of [...steers]) closeSteer(id, s, state, msg, new Error(msg)); };
 		/**
 		 * A user message proves injection only through its exact text: the folded steers when it is the first prompt itself, else the oldest queued steer
 		 * with that text. The first prompt is never evidence against a steer, and any other user message leaves the oldest queued steer unconfirmed.

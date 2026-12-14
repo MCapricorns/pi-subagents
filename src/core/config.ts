@@ -34,9 +34,10 @@ export interface AgentModelRouteInput { selectedRef?: string; mainRef?: string; 
 export interface ResolvedAgentModelRoute { primaryRef?: string; unavailableSelectedRef?: string }
 export interface ResolvedRoleModel { ref?: string; unavailableSelectedRef?: string; model?: Model<Api>; thinkingLevel: ThinkingLevel }
 
-export const DEFAULT_AGENT_SETTINGS: Readonly<RoleSettings> = Object.freeze({ thinking: DEFAULT_THINKING_LEVEL });
+const DEFAULT_AGENT_SETTINGS: Readonly<RoleSettings> = Object.freeze({ thinking: DEFAULT_THINKING_LEVEL });
 const DEFAULT_VERIFIER_SETTINGS: Readonly<RoleSettings> = Object.freeze({ model: FOLLOW_WORKER_MODEL });
 const DEFAULT_ROLE_SETTINGS: Record<AgentName, Readonly<RoleSettings>> = { researcher: DEFAULT_AGENT_SETTINGS, worker: DEFAULT_AGENT_SETTINGS, verifier: DEFAULT_VERIFIER_SETTINGS };
+export const defaultRoleSettings = (role: AgentName): RoleSettings => ({ ...DEFAULT_ROLE_SETTINGS[role] });
 export const DEFAULT_CONFIG: Readonly<SubagentsConfig> = { version: CONFIG_VERSION, maxConcurrent: DEFAULT_MAX_CONCURRENT_SUBAGENTS, ...DEFAULT_ROLE_SETTINGS };
 export const getConfigPath = (agentDir: string = getAgentDir()): string => join(agentDir, "pi-subagents.json");
 
@@ -44,7 +45,7 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 const isCurrent = (v: unknown): v is Record<string, unknown> => isObj(v) && v.version === CONFIG_VERSION;
 /** Written by an older release: no version number, or one below the current schema. A non-object file, a malformed version, or a newer one is not older; it is reported and never rewritten. */
 const isOlder = (v: unknown): v is Record<string, unknown> => isObj(v) && (v.version === undefined || (typeof v.version === "number" && v.version < CONFIG_VERSION));
-const isThinking = (v: unknown): v is ThinkingLevel => typeof v === "string" && (THINKING_LEVELS as readonly string[]).includes(v);
+export const isThinkingLevel = (v: unknown): v is ThinkingLevel => typeof v === "string" && (THINKING_LEVELS as readonly string[]).includes(v);
 /** A whole number of slots from 1 up to MAX_CONCURRENT_SUBAGENTS_LIMIT, which clamps larger values; anything else means the default. */
 const parseMaxConcurrent = (v: unknown): number => typeof v === "number" && Number.isInteger(v) && v >= 1 ? Math.min(v, MAX_CONCURRENT_SUBAGENTS_LIMIT) : DEFAULT_MAX_CONCURRENT_SUBAGENTS;
 const cleanRef = (r?: string) => r?.trim() || undefined;
@@ -55,7 +56,7 @@ const parseVerifierModel = (v: unknown): string | undefined => v === FOLLOW_WORK
 
 /** The current shape of a current or older object-shaped file: recognized settings carry over and everything else takes its default. Anything else, including a newer release's file, yields the defaults. */
 export function normalizeConfig(raw: unknown): SubagentsConfig {
-	const cfg: SubagentsConfig = { version: CONFIG_VERSION, maxConcurrent: DEFAULT_MAX_CONCURRENT_SUBAGENTS, ...Object.fromEntries(BUILTIN_AGENT_NAMES.map((r) => [r, { ...DEFAULT_ROLE_SETTINGS[r] }])) as { [K in AgentName]: RoleSettings } };
+	const cfg: SubagentsConfig = { version: CONFIG_VERSION, maxConcurrent: DEFAULT_MAX_CONCURRENT_SUBAGENTS, ...Object.fromEntries(BUILTIN_AGENT_NAMES.map((r) => [r, defaultRoleSettings(r)])) as { [K in AgentName]: RoleSettings } };
 	if (!isCurrent(raw) && !isOlder(raw)) return cfg;
 	cfg.maxConcurrent = parseMaxConcurrent(raw.maxConcurrent);
 	for (const role of BUILTIN_AGENT_NAMES) {
@@ -63,7 +64,7 @@ export function normalizeConfig(raw: unknown): SubagentsConfig {
 		if (!isObj(s)) continue;
 		const m = role === "verifier" ? parseVerifierModel(s.model) : parseModelRef(s.model);
 		if (m) cfg[role].model = m;
-		if (isThinking(s.thinking)) cfg[role].thinking = s.thinking;
+		if (isThinkingLevel(s.thinking)) cfg[role].thinking = s.thinking;
 		else if (role !== "verifier") cfg[role].thinking = DEFAULT_THINKING_LEVEL;
 		else delete cfg[role].thinking;
 	}
@@ -77,7 +78,7 @@ function findConfigError(raw: Record<string, unknown>, path: string): string | u
 		if (sec === undefined) return undefined;
 		if (!isObj(sec)) return `Invalid "${name}" section in ${path}. Fix the file or run /subagents-setup to repair it.`;
 		return sec.model !== undefined && !parsed ? `Invalid ${name}.model ${JSON.stringify(sec.model)} in ${path}: ${hint(name)}. Fix the file or run /subagents-setup.`
-			: sec.thinking !== undefined && !isThinking(sec.thinking) ? `Invalid ${name}.thinking ${JSON.stringify(sec.thinking)} in ${path}: must be one of ${THINKING_LEVELS.join(", ")}. Fix the file or run /subagents-setup.`
+			: sec.thinking !== undefined && !isThinkingLevel(sec.thinking) ? `Invalid ${name}.thinking ${JSON.stringify(sec.thinking)} in ${path}: must be one of ${THINKING_LEVELS.join(", ")}. Fix the file or run /subagents-setup.`
 			: undefined;
 	};
 	for (const role of BUILTIN_AGENT_NAMES) {
@@ -210,13 +211,13 @@ export function buildModelPickerItems(o: { models: readonly Pick<Model<Api>, "pr
 	}
 	return items;
 }
-export function describeRoleModels(config: SubagentsConfig, ctx: ModelContext, models = availableModelsInScope(ctx)): Array<{ role: AgentName; label: string; text: string; unavailable: boolean; unavailableRef?: string; inherited?: boolean }> {
+export function describeRoleModels(config: SubagentsConfig, ctx: ModelContext, models = availableModelsInScope(ctx)): Array<{ role: AgentName; text: string; unavailable: boolean; unavailableRef?: string; inherited?: boolean }> {
 	return BUILTIN_AGENT_NAMES.map((role) => {
 		const r = resolveRoleModel(config, role, ctx, models);
 		// A verifier that merely follows worker inherits Worker's outage; report that once, on the worker row.
-		if (r.unavailableSelectedRef) return role === "verifier" && config.verifier.model === FOLLOW_WORKER_MODEL ? { role, label: role, text: `${r.unavailableSelectedRef} [unavailable, follows worker]`, unavailable: true, unavailableRef: r.unavailableSelectedRef, inherited: true } : { role, label: role, text: `${r.unavailableSelectedRef} [unavailable] — ${unavailableModelHint(r.unavailableSelectedRef, ctx)}`, unavailable: true, unavailableRef: r.unavailableSelectedRef };
+		if (r.unavailableSelectedRef) return role === "verifier" && config.verifier.model === FOLLOW_WORKER_MODEL ? { role, text: `${r.unavailableSelectedRef} [unavailable, follows worker]`, unavailable: true, unavailableRef: r.unavailableSelectedRef, inherited: true } : { role, text: `${r.unavailableSelectedRef} [unavailable] — ${unavailableModelHint(r.unavailableSelectedRef, ctx)}`, unavailable: true, unavailableRef: r.unavailableSelectedRef };
 		const src = role === "verifier" && config.verifier.model === FOLLOW_WORKER_MODEL ? " (follows worker)" : config[role].model && !(role === "verifier" && config.verifier.model === LEGACY_VERIFIER_FOLLOW_MAIN) ? "" : " (follows main)";
-		return { role, label: role, text: `${r.ref ?? "Pi default"}${src} · thinking ${r.thinkingLevel}${role === "verifier" && !config.verifier.thinking ? " (strongest)" : ""}`, unavailable: false };
+		return { role, text: `${r.ref ?? "Pi default"}${src} · thinking ${r.thinkingLevel}${role === "verifier" && !config.verifier.thinking ? " (strongest)" : ""}`, unavailable: false };
 	});
 }
 

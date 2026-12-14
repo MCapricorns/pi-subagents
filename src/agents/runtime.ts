@@ -24,7 +24,7 @@ export interface SubagentThread {
 	thinkingLevel?: ThinkingLevel; isolation: IsolationMode; automaticIsolation?: boolean; worktree?: WorktreeIsolation; state: ThreadState;
 	control: RunControl; lastSteering?: SteeringReceipt & { message: string }; messages?: RunMessage[]; queueController?: AbortController;
 	generationCompletion: Promise<void>; lifecycleVersion: number; lifecycleOperation?: ThreadLifecycleOperation;
-	sessionId?: string; sessionDir?: string; elapsedMs: number; lastResult?: SingleResult; retired?: boolean; waitingFor?: string; messagingEnabled?: boolean;
+	sessionId?: string; sessionDir?: string; elapsedMs: number; lastResult?: SingleResult; retired?: boolean; waitingFor?: string;
 	finalizeIsolation: (result?: SingleResult) => Promise<WorktreeFinalization | undefined>;
 }
 type RunMessageKind = "steer" | "follow-up";

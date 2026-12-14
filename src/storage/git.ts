@@ -27,8 +27,8 @@ export class WorktreeUnavailableError extends Error {
 }
 
 const GIT_COMMAND_TIMEOUT_MS = 120_000, GIT_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
-export const PLATFORM_GIT_CONFIG: readonly string[] = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
-export const SANITIZED_GIT_ENV: Readonly<Record<string, string | undefined>> = {
+const PLATFORM_GIT_CONFIG: readonly string[] = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
+const SANITIZED_GIT_ENV: Readonly<Record<string, string | undefined>> = {
 	GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined, GIT_COMMON_DIR: undefined,
 	GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined, GIT_PREFIX: undefined,
 	GIT_DIFF_OPTS: undefined, GIT_EXTERNAL_DIFF: undefined, GIT_TERMINAL_PROMPT: "0",
@@ -51,7 +51,7 @@ export function terminateProcessTree(proc: ChildProcess, force: boolean, process
 	direct();
 }
 
-export function commandFailure(action: string, res: CommandResult): Error {
+function commandFailure(action: string, res: CommandResult): Error {
 	const raw = (res.stderr.length ? res.stderr : res.stdout).toString("utf8").trim();
 	return new Error(`${action} failed (exit ${res.code})${raw ? `: ${raw.length <= 8_000 ? raw : raw.slice(0, 7_999) + "…"}` : "."}`);
 }
@@ -106,8 +106,8 @@ const withRepoLock = <T>(root: string, op: () => Promise<T>): Promise<T> => with
 // - `merge.default=text` neutralizes planted default merge drivers during `git apply --3way`.
 // - Deliberately not covered: filter.<name>.* clean/smudge drivers (e.g. Git LFS) and explicit `.gitattributes` merge
 //   drivers stay honored, because disabling them would corrupt checkouts that rely on them.
-export const NO_HOOKS_PATH = fileURLToPath(import.meta.url);
-export const GIT_HARDENED_CONFIG = ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${NO_HOOKS_PATH}`, "-c", "diff.external=", "-c", "merge.default=text"] as const;
+const NO_HOOKS_PATH = fileURLToPath(import.meta.url);
+const GIT_HARDENED_CONFIG = ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${NO_HOOKS_PATH}`, "-c", "diff.external=", "-c", "merge.default=text"] as const;
 const invokeGit = (runner: CommandRunner, cwd: string, args: readonly string[], env?: Record<string, string>) =>
 	runner("git", [...PLATFORM_GIT_CONFIG, ...GIT_HARDENED_CONFIG, "--no-optional-locks", ...args], {
 		cwd, env: { ...SANITIZED_GIT_ENV, ...env }, timeoutMs: GIT_COMMAND_TIMEOUT_MS, maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
