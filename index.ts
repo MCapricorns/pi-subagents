@@ -137,7 +137,7 @@ export default function (pi: ExtensionAPI): void {
 		},
 	});
 	pi.registerShortcut?.("alt+s", { description: "Open the subagents panel: pick a model, then continue, steer, or start a run", handler: async (ctx) => { await openSubagentsPanel(ctx, runtime, panelActions(ctx)); } });
-	pi.registerCommand("subagents-setup", { description: "Configure Researcher, Worker, and Verifier models and thinking levels", handler: async (_a, ctx) => { await runSetup(ctx, configPath); } });
+	pi.registerCommand("subagents-setup", { description: "Configure Researcher, Worker, and Verifier models and thinking levels, and dispatch slots (maxConcurrent)", handler: async (_a, ctx) => { await runSetup(ctx, configPath); } });
 
 	pi.on("session_start", async (_e, ctx) => {
 		installAutocompleteProvider(ctx, runtime);

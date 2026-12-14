@@ -2,7 +2,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionCommandContext, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Input, fuzzyFilter, truncateToWidth, visibleWidth, type Component, type Focusable, type KeybindingsManager, type TUI } from "@earendil-works/pi-tui";
-import { BUILTIN_AGENT_NAMES, CURRENT_MAIN_MODEL, DEFAULT_THINKING_LEVEL, FOLLOW_WORKER_MODEL, LEGACY_VERIFIER_FOLLOW_MAIN, availableModelsInScope, buildRoleModelPickerItems, currentModelRef, defaultRoleSettings, getConfigPath, initializeConfig, loadConfig, resolveRoleModel, strongestThinkingLevel, supportedThinkingLevels, updateConfig, type AgentName, type ConfigInitialization, type ModelPickerItem, type SubagentsConfig, type ThinkingLevel } from "../core/config.ts";
+import { BUILTIN_AGENT_NAMES, CURRENT_MAIN_MODEL, DEFAULT_MAX_CONCURRENT_SUBAGENTS, DEFAULT_THINKING_LEVEL, FOLLOW_WORKER_MODEL, LEGACY_VERIFIER_FOLLOW_MAIN, MAX_CONCURRENT_SUBAGENTS_LIMIT, availableModelsInScope, buildRoleModelPickerItems, currentModelRef, defaultRoleSettings, getConfigPath, initializeConfig, loadConfig, resolveRoleModel, strongestThinkingLevel, supportedThinkingLevels, updateConfig, type AgentName, type ConfigInitialization, type ModelPickerItem, type SubagentsConfig, type ThinkingLevel } from "../core/config.ts";
 import { errorMessage } from "../storage/fs.ts";
 
 export const PICKER_PAGE_SIZE = 10;
@@ -141,6 +141,31 @@ async function editRole(role: AgentName, ctx: ExtensionContext, configPath: stri
 	}
 }
 
+/** One row per slot count from 1 to the limit, marking the saved value and the default. */
+export function dispatchSlotOptions(saved: number): string[] {
+	return Array.from({ length: MAX_CONCURRENT_SUBAGENTS_LIMIT }, (_, i) => i + 1)
+		.map((n) => `${n}${n === saved ? " ✓" : ""}${n === DEFAULT_MAX_CONCURRENT_SUBAGENTS ? " (default)" : ""}`);
+}
+
+/** Pick `maxConcurrent`: how many runs execute at once and the most tasks one `subagent({ tasks })` call accepts. */
+async function editDispatchSlots(ctx: ExtensionContext, configPath: string): Promise<void> {
+	while (true) {
+		const saved = (await loadConfig(configPath)).maxConcurrent;
+		const entries = [
+			["slots", "Slots".padEnd(14) + saved], ["reset", `Reset to default (${DEFAULT_MAX_CONCURRENT_SUBAGENTS})`], ["back", "Back"],
+		] as const;
+		const choice = await ctx.ui.select("Dispatch slots · concurrent runs", entries.map(([, l]) => l));
+		const action = entries.find(([, l]) => l === choice)?.[0];
+		if (!action || action === "back") return;
+		if (action === "reset") { await updateConfig(configPath, (n) => { n.maxConcurrent = DEFAULT_MAX_CONCURRENT_SUBAGENTS; }); continue; }
+		const picked = await ctx.ui.select(`Dispatch slots (1–${MAX_CONCURRENT_SUBAGENTS_LIMIT})`, dispatchSlotOptions(saved));
+		if (picked !== undefined) {
+			const n = Number.parseInt(picked, 10);
+			if (n >= 1) await updateConfig(configPath, (c) => { c.maxConcurrent = n; });
+		}
+	}
+}
+
 export async function runSetup(ctx: ExtensionContext, configPath: string = getConfigPath()): Promise<void> {
 	if (ctx.mode !== "tui") { ctx.ui.notify("/subagents-setup requires Pi's interactive TUI.", "error"); return; }
 	try {
@@ -148,16 +173,17 @@ export async function runSetup(ctx: ExtensionContext, configPath: string = getCo
 		if (init && init !== "upgraded") ctx.ui.notify("pi-subagents: " + INIT_ACTIONS[init] + configPath + ".", "info");
 		while (true) {
 			const config = await loadConfig(configPath), models = availableModelsInScope(ctx);
-			const rows: Array<{ label: string; role?: AgentName; reset?: true }> = [
+			const rows: Array<{ label: string; role?: AgentName; reset?: true; slots?: true }> = [
 				...BUILTIN_AGENT_NAMES.map((role) => { const i = describeRole(role, config, ctx, models); return { label: (ROLE_TITLES[role] + ":").padEnd(13) + i.modelLabel + " · " + i.thinkingLabel, role }; }),
-				{ label: "Reset all roles to defaults", reset: true }, { label: "Done" },
+				{ label: "Dispatch slots: " + config.maxConcurrent + " concurrent runs", slots: true }, { label: "Reset all roles to defaults", reset: true }, { label: "Done" },
 			];
 			const choice = await ctx.ui.select("Subagents · roles, models & thinking", rows.map((r) => r.label)), hit = rows.find((r) => r.label === choice);
-			if (!hit || (!hit.role && !hit.reset)) return;
+			if (!hit || (!hit.role && !hit.reset && !hit.slots)) return;
 			if (hit.reset) {
 				if (await ctx.ui.select("Reset Researcher, Worker (Follow main · medium), and Verifier (Follow worker · strongest) to defaults?", ["Reset all roles", "Cancel"]) === "Reset all roles")
 					await updateConfig(configPath, (n) => { for (const r of BUILTIN_AGENT_NAMES) n[r] = defaultRoleSettings(r); });
-			} else await editRole(hit.role!, ctx, configPath);
+			} else if (hit.slots) await editDispatchSlots(ctx, configPath);
+			else await editRole(hit.role!, ctx, configPath);
 		}
 	} catch (error) { ctx.ui.notify("pi-subagents setup failed: " + errorMessage(error), "error"); }
 }

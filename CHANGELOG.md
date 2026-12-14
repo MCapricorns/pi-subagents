@@ -1,5 +1,9 @@
 # Changelog
 
+## 7.0.38
+
+- **`maxConcurrent` is now configurable from `/subagents-setup`:** the menu gains a **Dispatch slots** row (after the three roles) that shows the current value and opens a picker for `1..32` (the saved value marked `✓`, the default `8` marked `(default)`), plus **Reset to default (8)**. Previously the slot limit could only be changed by editing `pi-subagents.json` by hand. The new value applies immediately: raising it also releases runs waiting for a slot, lowering it affects runs that have not acquired a slot yet.
+
 ## 7.0.37
 
 - **Worktree, retention, and lease-guard fixes:**

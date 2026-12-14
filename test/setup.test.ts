@@ -10,7 +10,7 @@ import {
 	type Component, type Focusable, type TUI,
 } from "@earendil-works/pi-tui";
 import { DEFAULT_CONFIG, type SubagentsConfig } from "../src/core/config.ts";
-import { ensureDefaultConfig, promptSelectOne, runSetup } from "../src/ui/setup.ts";
+import { dispatchSlotOptions, ensureDefaultConfig, promptSelectOne, runSetup } from "../src/ui/setup.ts";
 
 const KEY = { enter: "\r", escape: "\x1b", down: "\x1b[B", up: "\x1b[A", pageDown: "\x1b[6~" };
 const theme = {
@@ -96,7 +96,7 @@ describe("setup menu", () => {
 				assert.match(options[0]!, /^Researcher:\s+Follow main \(test\/reasoning\) · high$/u);
 				assert.match(options[1]!, /^Worker:\s+Follow main \(test\/reasoning\) · medium$/u);
 				assert.match(options[2]!, /^Verifier:\s+Follow worker \(test\/reasoning\) · strongest \(high\)$/u);
-				assert.deepEqual(options.slice(3), ["Reset all roles to defaults", "Done"]);
+				assert.deepEqual(options.slice(3), ["Dispatch slots: 8 concurrent runs", "Reset all roles to defaults", "Done"]);
 				return options[0];
 			} },
 			{ select: /Researcher · model & thinking/u, pick(options) {
@@ -208,6 +208,85 @@ describe("setup menu", () => {
 			} },
 		]);
 		assert.deepEqual(saved(path), baseConfig());
+	});
+
+	it("labels each slot count with the saved value and the default", () => {
+		const options = dispatchSlotOptions(12);
+		assert.equal(options.length, 32);
+		assert.deepEqual(options.slice(0, 12), ["1", "2", "3", "4", "5", "6", "7", "8 (default)", "9", "10", "11", "12 ✓"]);
+		assert.equal(options[31], "32");
+		assert.equal(dispatchSlotOptions(8)[7], "8 ✓ (default)");
+	});
+
+	it("lists dispatch slots after the roles, before Reset and Done", async (t) => {
+		const path = await scenario(t, baseConfig({ maxConcurrent: 12 }), [
+			{ select: /Subagents/u, pick(options) {
+				assert.match(options[3]!, /^Dispatch slots: 12 concurrent runs$/u);
+				assert.deepEqual(options.slice(4), ["Reset all roles to defaults", "Done"]);
+				return "Done";
+			} },
+		]);
+		assert.equal(saved(path).maxConcurrent, 12);
+	});
+
+	it("changes and resets maxConcurrent from the setup menu", async (t) => {
+		const path = await scenario(t, baseConfig(), [
+			{ select: /Subagents/u, pick: (options) => options[3] },
+			{ select: /Dispatch slots · concurrent runs/u, pick(options) {
+				assert.match(options[0]!, /^Slots\s+8$/u);
+				assert.match(options[1]!, /^Reset to default \(8\)$/u);
+				assert.equal(options[2], "Back");
+				return options[0];
+			} },
+			{ select: /Dispatch slots \(1–32\)/u, pick(options) {
+				assert.equal(options.length, 32);
+				assert.equal(options[0], "1");
+				assert.match(options[7]!, /^8 ✓ \(default\)$/u);
+				assert.match(options[11]!, /^12$/u);
+				assert.equal(options[31], "32");
+				return options[11];
+			} },
+			{ select: /Dispatch slots · concurrent runs/u, pick(options) {
+				assert.match(options[0]!, /^Slots\s+12$/u);
+				return options[1];
+			} },
+			{ select: /Dispatch slots · concurrent runs/u, pick(options) {
+				assert.match(options[0]!, /^Slots\s+8$/u);
+				return "Back";
+			} },
+			{ select: /Subagents/u, pick(options) {
+				assert.match(options[3]!, /^Dispatch slots: 8 concurrent runs$/u);
+				return options[3];
+			} },
+			{ select: /Dispatch slots · concurrent runs/u, pick: (options) => options[0] },
+			{ select: /Dispatch slots \(1–32\)/u, pick(options) {
+				assert.match(options[7]!, /^8 ✓ \(default\)$/u);
+				return options[31];
+			} },
+			{ select: /Dispatch slots · concurrent runs/u, pick(options) {
+				assert.match(options[0]!, /^Slots\s+32$/u);
+				return "Back";
+			} },
+			{ select: /Subagents/u, pick(options) {
+				assert.match(options[3]!, /^Dispatch slots: 32 concurrent runs$/u);
+				return "Done";
+			} },
+		]);
+		assert.deepEqual(saved(path), baseConfig({ maxConcurrent: 32 }));
+	});
+
+	it("keeps maxConcurrent when the slot pick is cancelled", async (t) => {
+		const path = await scenario(t, baseConfig({ maxConcurrent: 3 }), [
+			{ select: /Subagents/u, pick: (options) => options[3] },
+			{ select: /Dispatch slots · concurrent runs/u, pick: (options) => options[0] },
+			{ select: /Dispatch slots \(1–32\)/u, pick: () => undefined },
+			{ select: /Dispatch slots · concurrent runs/u, pick(options) {
+				assert.match(options[0]!, /^Slots\s+3$/u);
+				return undefined;
+			} },
+			{ select: /Subagents/u, pick: () => "Done" },
+		]);
+		assert.equal(saved(path).maxConcurrent, 3);
 	});
 
 	it("shows clamped thinking and unavailable models without discarding saved preferences", async (t) => {

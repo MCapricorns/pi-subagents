@@ -33,7 +33,7 @@ Main-model context is the scarcest resource in an agent session. **pi-subagents*
 pi install @ferris1225/pi-subagents
 ```
 
-1. Run `/subagents-setup` to pick a model and thinking level for **Researcher**, **Worker**, and **Verifier**.
+1. Run `/subagents-setup` to pick a model and thinking level for **Researcher**, **Worker**, and **Verifier**, and to set how many runs may execute at once (**Dispatch slots**).
 2. Ask Pi to delegate work—or open `Alt+S` to inspect runs, pick models, steer, continue, or stop them.
 
 ## Architecture
@@ -97,7 +97,7 @@ A stable, prefix-cache-friendly prompt section teaches main the roles, when to s
 
 - **Defaults:** `researcher` and `worker` follow the main model at `medium` thinking; `verifier` follows `worker` at its **strongest** supported thinking level. Omitted roles use their defaults.
 - **Fail-closed routing:** if a pinned model (or the worker model that `verifier` follows) becomes unavailable, that role pauses and surfaces `[unavailable]` instead of silently falling back to main. Roles following main—and explicit pins targeting the main model—stay usable even when `/scoped-models` hides main from the picker.
-- **Dispatch slots (`maxConcurrent`):** integer `1..32` (default `8`; larger values clamp to `32`, invalid values fall back to `8`). Sets both concurrent execution slots and the maximum batch size for `subagent({ tasks })`.
+- **Dispatch slots (`maxConcurrent`):** integer `1..32` (default `8`; larger values clamp to `32`, invalid values fall back to `8`). Sets both concurrent execution slots and the maximum batch size for `subagent({ tasks })`. Change it in `/subagents-setup` → **Dispatch slots** or edit the file directly; the new value applies immediately (raising it also releases runs waiting for a slot).
 - **Silent upgrades:** older config versions upgrade in place on first read while preserving valid settings. Invalid JSON, newer schema versions, or malformed role values fail closed until repaired via `/subagents-setup`.
 
 ## Git worktree isolation & fail-closed storage
