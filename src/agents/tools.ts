@@ -1,25 +1,24 @@
 /** Parent subagent tools (`subagent`, `subagent_status`, `subagent_message`) and shared tool reply/render helpers. */
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Text, TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { comparablePath, errorMessage, findSessionFile, forkRetainedSession, sessionExists } from "../storage/fs.ts";
+import { comparablePath, errorMessage, findSessionFile, forkRetainedSession, isPathInside, sessionExists } from "../storage/fs.ts";
 import { isWorktreeAvailable, type IsolationMode } from "../storage/git.ts";
 import { BUILTIN_AGENT_NAMES, DEFAULT_MAX_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_SUBAGENTS_LIMIT, THINKING_LEVELS, loadConfig, optBool, optEnum, optStr, reqStr, stringEnum, toolReply, type ThinkingLevel } from "../core/config.ts";
 import { cleanDisplayText, emptyUsage, formatDuration, formatExpandedBrief, formatTaskSummary, formatUsage, formatWorktreeStatus, getResultError, getResultOutput, isFailedResult, monitor, resolveRunLabels, statusIcon, type SingleResult, type SubagentDetails } from "../core/monitor.ts";
-import { BACKGROUND_RECEIPT_TAIL, dispatchCapacity, duplicateDispatchRemedy, duplicatePhaseConflict, findDuplicateDispatch, formatDispatchSlots, formatPhaseLeaseReceipt, isReadOnlyRole, loadBuiltinAgents, statusDisplayState } from "./roles.ts";
+import { BACKGROUND_RECEIPT_TAIL, dispatchCapacity, duplicateDispatchRemedy, duplicatePhaseConflict, findDuplicateDispatch, formatDispatchSlots, formatPhaseLeaseReceipt, isReadOnlyRole, isSteerableThread, loadBuiltinAgents, statusDisplayState } from "./roles.ts";
 import { findBatchWriteOverlaps, formatMergedWorkerTask, releasePendingDispatch } from "./guard.ts";
 import { appendRunMessage, awaitRunResultsAndFinalize, formatRuntimeCompletionBlock, setRunMessageState, steerThread, type RunMessageSource, type SubagentRuntime, type SubagentThread } from "./runtime.ts";
 import { createDispatchCore, type DispatchCore } from "./dispatcher.ts";
 
-
-const renderToolResult = (label: string, maxWidth = 60) => (result: { content?: unknown }, options: { expanded?: boolean }, theme: Theme): Text => {
+const renderToolResult = (label: string) => (result: { content?: unknown }, options: { expanded?: boolean }, theme: Theme): Text => {
 	const texts = ((result.content ?? []) as Array<{ type?: string; text?: string }>).flatMap((p) => (p.type === "text" && typeof p.text === "string" ? [p.text] : []));
 	if (options.expanded) return new Text(cleanDisplayText(texts.join("\n")), 0, 0);
 	const first = texts.join("\n").split("\n").find((l) => l.trim())?.trim() ?? "(no output)";
-	return new Text(`${theme.fg("toolTitle", theme.bold(label))}${theme.fg("dim", formatTaskSummary(first, maxWidth, false))}`, 0, 0);
+	return new Text(`${theme.fg("toolTitle", theme.bold(label))}${theme.fg("dim", formatTaskSummary(first, 60, false))}`, 0, 0);
 };
 const renderTitle = (theme: Theme, label: string, accent: string) => theme.fg("toolTitle", theme.bold(label)) + theme.fg("accent", accent);
 export const defaultIsolationMode = (agentName: string, requested?: IsolationMode): IsolationMode => requested ?? (isReadOnlyRole(agentName) ? "shared" : "worktree");
@@ -32,7 +31,7 @@ const SubagentParams = Type.Object({
 	cwd: optStr("Working directory (or batch base directory), relative to session cwd."),
 	isolation: optEnum(["shared", "worktree"] as const, "Usually omit. Workers default to a temporary Git worktree snapshotting your checkout (including uncommitted/untracked files) and applying back on finish; read-only roles read the checkout. worktree = require isolation (worker only); shared = edit checkout directly."),
 	wait: optBool("Wait in-turn for completion (default: false interactive, true print/JSON). Omit for concurrent runs; in interactive mode, returns on the first finished run and leaves others in the background."),
-	model: optStr("Pin a single run to a specific provider/model-id instead of the role default."),
+	model: Type.Optional(reqStr("Pin a single run to a specific provider/model-id instead of the role default.")),
 	thinking: optEnum(THINKING_LEVELS, "Thinking level for the pinned model (ignored without model)."),
 });
 
@@ -84,14 +83,11 @@ export function registerSubagentTool(pi: ExtensionAPI, runtime: SubagentRuntime,
 		name: "subagent", label: "Subagent", exposure: "model-only", executionMode: "parallel",
 		description: `Start background \`researcher\`, \`worker\`, or \`verifier\` runs. Pass \`{ agent, task }\` for one run or \`{ tasks }\` for a batch of independent runs (up to \`maxConcurrent\`, default ${DEFAULT_MAX_CONCURRENT_SUBAGENTS}). Returns a receipt immediately; results arrive automatically.`,
 		promptSnippet: "Delegate research, bounded edits/checks, or a read-only review to background subagents",
-		promptGuidelines: [
-			"Prefer subagent over main-agent tools for multi-file exploration, bounded implementation, tests/docs, check fixes, or reviewing finished edits; default to a single { agent, task } run.",
-			"Do not overuse subagent: handle direct answers, reading 1–2 known files, quick 1–2 edit tweaks, and tightly coupled changes in main.",
-		],
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 		parameters: SubagentParams,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			try {
+				if (params.model !== undefined && !params.model.trim()) throw new Error("model must contain at least one non-whitespace character. No runs were started.");
 				const { agent, task, tasks } = params;
 				if (tasks !== undefined && params.model !== undefined) throw new Error("model applies to a single run only; omit it for a batch. No runs were started.");
 				if (tasks !== undefined && (!tasks.length || agent !== undefined || task !== undefined)) throw new Error("Provide a non-empty tasks array for a batch and omit top-level agent and task. No runs were started.");
@@ -150,10 +146,23 @@ export function registerSubagentTool(pi: ExtensionAPI, runtime: SubagentRuntime,
 	});
 }
 
+function remapReferencedFile(raw: string, executionCwd: string, projectCwd: string): string {
+	const s = raw.trim();
+	if (!s || !isAbsolute(s) || comparablePath(executionCwd) === comparablePath(projectCwd)) return s;
+	return isPathInside(comparablePath(executionCwd), comparablePath(s)) ? (relative(executionCwd, s) || ".") : s;
+}
 function buildSummaryFollowUp(t: SubagentThread, message: string): string {
-	const prior = t.lastResult ? getResultOutput(t.lastResult) : "(no recorded result)", files = t.lastResult?.referencedFiles ?? [], rf = t.lastResult?.resultFile;
-	const bounded = prior.length > 4_000 ? prior.slice(0, 4_000) + "\n…(truncated; read the files for detail)" : prior;
-	return [`Current objective for this follow-up to run #${t.id}:\n${message}`, "Use the earlier findings as evidence. Verify relevant files in the current workspace before editing.", `Earlier objective:\n${formatTaskSummary(t.task, 1_200, false)}`, `Earlier result:\n${bounded}${rf && existsSync(rf) ? `\nFull result: ${rf}` : ""}`, ...(files.length ? [`Files referenced in earlier tool calls:\n${files.map((p) => `- ${p}`).join("\n")}`] : [])].join("\n\n");
+	const prior = t.lastResult ? getResultOutput(t.lastResult) : "(no recorded result)", rf = t.lastResult?.resultFile;
+	const truncatedPrior = prior.length > 4_000, bounded = truncatedPrior ? prior.slice(0, 4_000) + "\n…(truncated; read the files for detail)" : prior;
+	const rawTask = cleanDisplayText(t.task).trim(), earlierTask = rawTask.length > 2_000 ? rawTask.slice(0, 2_000) + "\n…(truncated)" : rawTask;
+	const files = [...new Set((t.lastResult?.referencedFiles ?? []).map((p) => remapReferencedFile(p, t.executionCwd, t.cwd)).filter(Boolean))];
+	return [
+		`Current objective for this follow-up to run #${t.id}:\n${message}`,
+		"Use the earlier findings as evidence. Verify relevant files in the current workspace before editing. The current cwd is authoritative; do not reuse paths to an earlier temporary worktree.",
+		`Earlier objective:\n${earlierTask}`,
+		`Earlier result:\n${bounded}${truncatedPrior && rf && existsSync(rf) ? `\nFull result: ${rf}` : ""}`,
+		...(files.length ? [`Files referenced in earlier tool calls:\n${files.map((p) => `- ${p}`).join("\n")}`] : []),
+	].join("\n\n");
 }
 interface SubagentMessageResult {
 	ok: boolean; text: string;
@@ -163,12 +172,13 @@ interface SubagentMessageResult {
 export async function sendSubagentMessage(
 	runtime: SubagentRuntime, dispatchCore: DispatchCore | undefined, ctx: ExtensionContext,
 	params: { id: number; message: string; context?: "auto" | "session" | "summary"; wait?: boolean; model?: string; thinking?: ThinkingLevel },
-	opts: { signal?: AbortSignal; onProgress?: (text: string) => void; source?: RunMessageSource } = {},
+	opts: { signal?: AbortSignal; onProgress?: (text: string) => void; source?: RunMessageSource; toolCallId?: string } = {},
 ): Promise<SubagentMessageResult> {
 	const thread = runtime.threads.get(params.id), source = opts.source ?? "main", fail = (text: string): SubagentMessageResult => ({ ok: false, text, details: {} });
 	if (opts.signal?.aborted) return fail("Subagent message cancelled before delivery.");
+	if (params.model !== undefined && !params.model.trim()) return fail("model must contain at least one non-whitespace character.");
 	if (!thread || thread.retired) return fail(`No available run matches #${params.id} in this session.`);
-	if ((thread.state === "running" || thread.state === "queued") && !thread.lifecycleOperation) {
+	if (isSteerableThread(thread)) {
 		try {
 			const receipt = await steerThread(thread, params.message, source), buffered = receipt.disposition === "buffered", queued = receipt.disposition === "queued";
 			if (!buffered || !monitor.findRun(thread.id)?.activity?.startsWith("waiting for ")) {
@@ -208,9 +218,10 @@ export async function sendSubagentMessage(
 		if (opts.signal?.aborted) throw new Error("Follow-up cancelled before dispatch.");
 		if (runtime.threads.get(thread.id) !== thread || thread.retired || thread.lifecycleOperation || thread.state !== "completed") throw new Error("The source run changed while the follow-up was prepared.");
 		const selectedContext = copyDir ? "session" : "summary", wait = params.wait ?? (ctx.hasUI === false), pinnedModel = params.model?.trim();
-		const result = await dispatchCore.startBackground(thread.agentName, task, thread.cwd, thread.isolation, { deliveryRoute: wait ? "await" : "background", automaticIsolation: thread.automaticIsolation, ...(pinnedModel ? { modelOverride: pinnedModel, thinkingOverride: params.thinking } : {}), ...(copyDir ? { resumeSession: { sessionId: thread.sessionId!, sessionDir: copyDir } } : { stdinText: buildSummaryFollowUp(thread, params.message) }) });
+		const result = await dispatchCore.startBackground(thread.agentName, task, thread.cwd, thread.isolation, { deliveryRoute: wait ? "await" : "background", automaticIsolation: thread.automaticIsolation, scopeTask: thread.scopeTask ?? thread.task, ...(pinnedModel ? { modelOverride: pinnedModel, thinkingOverride: params.thinking } : {}), ...(copyDir ? { resumeSession: { sessionId: thread.sessionId!, sessionDir: copyDir } } : { stdinText: buildSummaryFollowUp(thread, params.message) }) });
 		if (result.runId === undefined) throw new Error(result.errorMessage || "Follow-up dispatch failed.");
 		copyDir = undefined; record.runId = result.runId;
+		if (wait && opts.toolCallId) releasePendingDispatch(runtime, opts.toolCallId);
 		// The new run's first prompt carries the message: accepted means delivered, anything that ends the run first means it never got there.
 		const next = runtime.threads.get(result.runId);
 		if (next) next.control.watchPrompt((outcome) => { setRunMessageState(thread, record.id, outcome.state, outcome.note); });
@@ -239,9 +250,11 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			const threads = params.id === undefined ? [...runtime.threads.values()].sort((a, b) => a.id - b.id) : sel ? [sel] : [];
 			const runs = threads.map((t) => {
 				const live = monitor.findRun(t.id), r = runtime.settledRuns.get(t.id) ?? t.lastResult, state = statusDisplayState(t);
+				const steerMsg = t.lastSteering && (t.lastSteering.messageId ? t.messages?.find((m) => m.id === t.lastSteering!.messageId) : t.messages?.findLast((m) => m.kind === "steer" && m.state !== "rejected"));
+				const lastSteering = t.lastSteering && { ...t.lastSteering, ...(steerMsg ? { state: steerMsg.state, ...(steerMsg.note ? { note: steerMsg.note } : {}) } : {}) };
 				return {
 					id: t.id, agent: t.agentName, cwd: t.cwd, executionCwd: t.executionCwd, taskSummary: formatTaskSummary(t.task, 80, false), state, waitingFor: t.waitingFor,
-					activity: live?.activity, recentActivity: live?.recentActivity ?? [], lastSteering: t.lastSteering, elapsedMs: monitor.getElapsedMs(t.id) ?? t.elapsedMs,
+					activity: live?.activity, recentActivity: live?.recentActivity ?? [], lastSteering, elapsedMs: monitor.getElapsedMs(t.id) ?? t.elapsedMs,
 					model: live?.model ?? r?.model, thinking: live?.thinking ?? r?.thinking ?? t.thinkingLevel, usage: { ...(live?.usage ?? r?.usage ?? emptyUsage()) }, exitCode: r?.exitCode, stopReason: r?.stopReason,
 					errorMessage: r ? getResultError(r) : state === "failed" ? "No failure reason was recorded." : undefined, resultFile: r?.resultFile && existsSync(r.resultFile) ? r.resultFile : undefined,
 					sessionDir: t.retired ? undefined : t.sessionDir ?? r?.sessionDir, followUpContext: state === "completed" ? (t.sessionDir && t.sessionId && sessionExists(t.sessionDir, t.sessionId) ? "session" : "summary") : undefined,
@@ -254,7 +267,7 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 				const trail = [...run.recentActivity, ...(run.activity && run.recentActivity.at(-1) !== run.activity ? [run.activity] : [])];
 				const paths = [run.resultFile && `full result: ${run.resultFile}`, run.integrationWorktreePath && `retained worktree: ${run.integrationWorktreePath}`, run.integrationPatchPath && `retained patch: ${run.integrationPatchPath}`].filter(Boolean);
 				return [`#${run.id} ${run.agent} · ${run.state} · ${formatDuration(run.elapsedMs)}${wait}\n  task: ${run.taskSummary}`, run.isolationNote && `  isolation: ${run.isolationNote}`,
-					run.lastSteering && `  last steering: ${run.lastSteering.disposition} · acknowledged ${formatDuration(Math.max(0, Date.now() - run.lastSteering.acknowledgedAt))} ago${run.lastSteering.requestId ? ` · request ${run.lastSteering.requestId}` : ""} · ${run.lastSteering.message}`,
+					run.lastSteering && `  last steering: ${run.lastSteering.state ?? run.lastSteering.disposition}${run.lastSteering.note ? ` (${run.lastSteering.note})` : ""} · acknowledged ${formatDuration(Math.max(0, Date.now() - run.lastSteering.acknowledgedAt))} ago${run.lastSteering.requestId ? ` · request ${run.lastSteering.requestId}` : ""} · ${run.lastSteering.message}`,
 					run.followUpContext && `  follow-up: ${run.followUpContext}${run.followUpContext === "summary" ? " (retained session unavailable)" : " available"}`,
 					trail.length > 0 && `  activity: ${trail.slice(-4).join(" · ")}`, run.errorMessage && `  error: ${formatTaskSummary(run.errorMessage, 300, false)}`, paths.length > 0 && `  ${paths.join("\n  ")}`].filter(Boolean).join("\n");
 			}).join("\n");
@@ -272,15 +285,17 @@ export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, 
 			id: Type.Integer({ minimum: 1, description: "Exact run id in this session." }), message: reqStr("Steering instruction or follow-up step."),
 			context: optEnum(["auto", "session", "summary"] as const, "Follow-up history: auto (default, reuse retained session or fall back to summary), session (require full history), or summary (fresh from prior summary)."),
 			wait: optBool("Wait in-turn for a completed-run follow-up (default: false interactive, true print/JSON). Ignored when steering a running child."),
-			model: optStr("Pin a follow-up run to a specific provider/model-id (ignored when steering a running child)."),
+			model: Type.Optional(reqStr("Pin a follow-up run to a specific provider/model-id (ignored when steering a running child).")),
 			thinking: optEnum(THINKING_LEVELS, "Thinking level for the pinned model (ignored without model)."),
 		}),
-		async execute(_id, params, signal, onUpdate, ctx) {
-			const res = await sendSubagentMessage(runtime, dispatchCore, ctx, params, {
-				signal,
-				onProgress: onUpdate ? (text) => onUpdate({ content: [{ type: "text", text }], details: {} }) : undefined,
-			});
-			return toolReply(res.text, res.details, !res.ok);
+		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			try {
+				const res = await sendSubagentMessage(runtime, dispatchCore, ctx, params, {
+					signal, toolCallId,
+					onProgress: onUpdate ? (text) => onUpdate({ content: [{ type: "text", text }], details: {} }) : undefined,
+				});
+				return toolReply(res.text, res.details, !res.ok);
+			} finally { releasePendingDispatch(runtime, toolCallId); }
 		},
 		renderCall: (args, theme, { expanded }) => { const h = renderTitle(theme, "subagent_message ", `#${args.id ?? "?"}`), m = typeof args.message === "string" ? args.message : ""; return expanded ? new Text(m ? h + "\n" + formatExpandedBrief(m) : h, 0, 0) : new TruncatedText(h + " " + theme.fg("dim", formatTaskSummary(m, 80, false))); },
 		renderResult: renderToolResult("subagent_message "),

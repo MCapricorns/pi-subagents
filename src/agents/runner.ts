@@ -37,7 +37,7 @@ type RunControlPhase = "queued" | "starting" | "running" | "interrupting" | "set
 export type RunMessageState = "delivered" | "queued" | "buffered" | "handled" | "unconfirmed" | "rejected" | "dropped";
 /** A delivery report; `buffered` never appears because it is only the parent-side state before the child reacts. */
 export interface DeliveryStatus { state: Exclude<RunMessageState, "buffered">; note?: string }
-export type DeliveryListener = (status: DeliveryStatus) => void;
+type DeliveryListener = (status: DeliveryStatus) => void;
 /** Only a child-side signal reaches `delivered`, a final state never changes, and an unconfirmed message can still be matched by its exact text. */
 const NEXT_RUN_MESSAGE_STATE: Readonly<Record<RunMessageState, readonly RunMessageState[]>> = {
 	buffered: ["queued", "handled", "delivered", "unconfirmed", "rejected", "dropped"], queued: ["delivered", "unconfirmed", "dropped"], unconfirmed: ["delivered"],
@@ -46,7 +46,7 @@ const NEXT_RUN_MESSAGE_STATE: Readonly<Record<RunMessageState, readonly RunMessa
 export const canChangeRunMessageState = (from: RunMessageState, to: RunMessageState): boolean => NEXT_RUN_MESSAGE_STATE[from]!.includes(to);
 export interface SteeringReceipt { requestId?: string; disposition: "queued" | "handled" | "buffered"; acknowledgedAt: number }
 /** A steer held back before launch; its listener must outlive both the fold into the first prompt and the resend on agent_start. */
-export interface BufferedSteer { text: string; onStatus?: DeliveryListener }
+interface BufferedSteer { text: string; onStatus?: DeliveryListener }
 /** A steer still only buffered or queued, with the last state its listener was told; whoever ends the run reports how that end found it. */
 interface OpenSteer { report: DeliveryListener; state: RunMessageState }
 export interface AttemptControl { stop(reason?: string): Promise<void>; steer?(message: string, onStatus?: DeliveryListener): Promise<SteeringReceipt> }
@@ -249,8 +249,8 @@ const buildReadOnlyActivationScript = (launchTools: readonly string[] | undefine
  */
 const buildWorkerIndirectHygieneScript = (): string => [
 	"export default function (pi) {",
-	" let ran = false;",
-	" pi.on('before_agent_start', () => { if (ran) return; ran = true; const reg = new Map(pi.getAllTools().map(t => [t.name, t])), active = pi.getActiveTools(); if (!active.some(n => Boolean(reg.get(n)?.reachesTools))) return; const next = active.filter(n => { const e = reg.get(n)?.exposure; return e !== 'codemode' && e !== 'deferred'; }); if (next.length !== active.length) pi.setActiveTools(next); });\n}\n",
+	" const prune = () => { const reg = new Map(pi.getAllTools().map(t => [t.name, t])), active = pi.getActiveTools(); if (!active.some(n => Boolean(reg.get(n)?.reachesTools))) return; const next = active.filter(n => { const e = reg.get(n)?.exposure; return e !== 'codemode' && e !== 'deferred'; }); if (next.length !== active.length) pi.setActiveTools(next); };",
+	" pi.on('before_agent_start', prune);\n pi.on('turn_end', prune);\n}\n",
 ].join("\n");
 
 interface ChildLaunchOptions {
@@ -344,7 +344,7 @@ export async function runCliAgentAttempt(options: RunCliAttemptOptions): Promise
 			if (!start && judgedUserStart === text) { judgedUserStart = undefined; return; } // the end half of a start already judged
 			judgedUserStart = start ? text : undefined;
 			// Only the first prompt's own echo delivers the folded steers; a steer whose text equals that prompt is matched like any other.
-			if (!initialPromptEchoed && text === initialPromptText) { initialPromptEchoed = true; for (const s of folded.splice(0)) notify(s, { state: "delivered" }); return; }
+			if (!initialPromptEchoed && text === initialPromptText) { initialPromptEchoed = true; control?.acceptPrompt(); for (const s of folded.splice(0)) notify(s, { state: "delivered" }); return; }
 			for (const [id, s] of steers) if (s.state !== "pending" && s.text === text) { steers.delete(id); notify(s, { state: "delivered" }); return; }
 			const oldest = [...steers].find(([, s]) => s.state === "queued")?.[1];
 			if (oldest) { oldest.state = "unconfirmed"; notify(oldest, { state: "unconfirmed", note: "A user message with different text arrived instead; the child may have rewritten this message." }); }

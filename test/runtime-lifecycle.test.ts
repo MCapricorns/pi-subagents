@@ -365,7 +365,7 @@ describe("per-run message log", () => {
 			assert.equal(setRunMessageState(thread, "missing", "delivered"), false);
 			assert.equal(notified, 6);
 
-			monitor.touch(99);
+			monitor.touch();
 			assert.equal(notified, 7, "touch wakes subscribers even for a run the store no longer lists");
 		} finally { unsubscribe(); }
 	});

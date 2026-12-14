@@ -41,8 +41,7 @@ it("upgrades old settings silently and installs live orchestration without chang
 		ui: { notify: (message: string) => notices.push(message) },
 	} as unknown as ExtensionContext;
 	let activeTools = ["read", "write", "subagent", "subagent_status", "subagent_message"];
-	let allTools: Array<{ name: string; reachesTools?: (input: unknown) => unknown }> = [];
-		const pi = {
+	const pi = {
 		on: (name: string, handler: (event: any, ctx: ExtensionContext) => Promise<any>) => {
 			handlers.set(name, [...handlers.get(name) ?? [], handler]);
 		},
@@ -52,7 +51,7 @@ it("upgrades old settings silently and installs live orchestration without chang
 		registerMessageRenderer() {},
 		registerEntryRenderer() {},
 		getActiveTools: () => activeTools,
-		getAllTools: () => allTools,
+		getAllTools: () => [],
 		sendMessage() {},
 		sendUserMessage() {},
 	} as unknown as ExtensionAPI;
@@ -81,15 +80,16 @@ it("upgrades old settings silently and installs live orchestration without chang
 	const stable = sections[DELEGATION_SECTION];
 	assert.match(stable!, /Main stays on planning, judgment, review, and the final answer/u);
 	assert.match(stable!, /- verifier: Read-only review of finished work/u, "the verifier role is listed in the catalog");
-	assert.match(stable!, /Pick the cheapest next step: continue a finished run with `subagent_message` when it already holds the context/u, "run guidance prefers continuing over restarting");
+	assert.match(stable!, /Pick the cheapest next step: continue a completed run with `subagent_message` when it already holds the context/u, "run guidance prefers continuing over restarting");
 	assert.doesNotMatch(stable!, /swarm/iu, "swarm guidance is gone");
-	assert.doesNotMatch(stable!, /codemode/iu, "codemode guidance is omitted when codemode is inactive");
+	assert.doesNotMatch(stable!, /codemode/iu, "no codemode adaptation in <subagents>");
 	const subagentTool = tools.get("subagent");
 	assert.match(subagentTool.promptSnippet, /research, bounded edits\/checks, or a read-only review/u);
 	assert.match(subagentTool.description, /background `researcher`, `worker`, or `verifier` runs.*returns a receipt immediately/iu);
 	assert.match(subagentTool.parameters.properties.isolation.description, /temporary Git worktree/u);
 	assert.match(subagentTool.parameters.properties.wait.description, /Omit for concurrent runs/u);
-	assert.match(subagentTool.promptGuidelines.join("\n"), /Prefer subagent over main-agent tools for multi-file exploration/u);
+	assert.match(stable!, /Prefer subagents over main-agent tools for multi-file exploration/u, "the delegation preference lives in <subagents>");
+	assert.equal(subagentTool.promptGuidelines, undefined, "subagent does not repeat the <subagents> rules");
 	assert.match(sections[ORCHESTRATION_SECTION]!, /researcher: fixture\/main \(follows main\)/u);
 	assert.match(sections[ORCHESTRATION_SECTION]!, /verifier: fixture\/main \(follows worker\)/u);
 	await updateConfig(configPath, (config) => { config.worker = { model: "fixture/worker", thinking: "low" }; });

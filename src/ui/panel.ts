@@ -2,17 +2,18 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { fuzzyFilter, Input, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable, type KeybindingsManager, type TUI } from "@earendil-works/pi-tui";
-import { isLiveThread, statusDisplayState } from "../agents/roles.ts";
+import { isLiveThread, isSteerableThread, statusDisplayState } from "../agents/roles.ts";
 import type { RunMessage, SubagentThread } from "../agents/runtime.ts";
 import type { RunMessageState } from "../agents/runner.ts";
-import { type AgentName } from "../core/config.ts";
+import { isAgentName, type AgentName } from "../core/config.ts";
 import { cleanDisplayText, createTickTimer, formatDuration, formatElapsed, formatTaskSummary, formatUsage, formatWorktreeStatus, getResultError, getResultOutput, isRunActiveStatus, monitor, oneLine, resolveRunLabels, retainedBadge, RUN_STATE_ORDER, runIconStatus, runPriority, splitRow, statusIcon, statusLabel, summarizeRoleSpend, type MonitorStore, type RunIconStatus, type RunView, type SingleResult, type UsageStats } from "../core/monitor.ts";
 import { errorMessage, truncateUtf8Bytes } from "../storage/fs.ts";
 import type { IsolationMode } from "../storage/git.ts";
 import { formatRightTelemetry } from "./widget.ts";
 import { isAddressableRun } from "./mentions.ts";
+import { createPasteTracker, PICKER_PAGE_SIZE } from "./setup.ts";
 
-const SEP = " · ", PAGE_SIZE = 10, PASTE_START = "\x1b[200~", PASTE_END = "\x1b[201~";
+const SEP = " · ";
 const HINTS = {
 	list: ["↑/↓ move · Enter details · m pick model & act · x stop · Esc close", "↑/↓ · Enter · m · Esc"],
 	detail: ["↑/↓ scroll · Enter pick model & act · Esc back", "↑/↓ · Enter · Esc back"],
@@ -132,12 +133,12 @@ function collectPanelRuns(runtime: SubagentsPanelRuntime, store: MonitorStore, n
 
 
 type PickerRow = { value: string; label: string; thinking: readonly string[] };
-type ComposerState = { kind: "follow-up" | "steer" | "new"; runId?: number; agent: AgentName; model?: string; thinking?: string; input: Input };
+type ComposerState = { kind: "follow-up" | "steer" | "new"; runId?: number; agent: AgentName; model?: string; thinking?: string; input: Input; paste: ReturnType<typeof createPasteTracker> };
 
 export class SubagentsPanelComponent implements Component, Focusable {
 	private lastWidth = 80;
 	private s = { sel: 0, scroll: 0, key: undefined as number | undefined, detailRunId: undefined as number | undefined, detailScroll: 0, pinBottom: false, maxScroll: 0, disposed: false, focused: false, confirmStop: undefined as { runId: number } | undefined, composer: undefined as ComposerState | undefined, notice: undefined as { text: string; isError?: boolean } | undefined,
-		picker: undefined as { rows: PickerRow[]; filtered: PickerRow[]; sel: number; search: Input; target: { runId?: number; agent: AgentName }; inPaste?: boolean } | undefined };
+		picker: undefined as { rows: PickerRow[]; filtered: PickerRow[]; sel: number; search: Input; paste: ReturnType<typeof createPasteTracker>; target: { runId?: number; agent: AgentName } } | undefined };
 	private readonly ticker: ReturnType<typeof createTickTimer>;
 	private readonly resultCache = new Map<string, { mtimeMs: number; size: number; preview: FilePreview }>();
 	private readonly unsubMonitor: () => void;
@@ -210,7 +211,7 @@ export class SubagentsPanelComponent implements Component, Focusable {
 		const parts = RUN_STATE_ORDER.map((s) => [s, entries.filter((e) => e.stateLabel === s).length] as const).filter(([, n]) => n > 0).map(([s, n]) => `${n} ${s}`);
 		const summary = !entries.length ? "0 runs" : parts.join(SEP) + (parts.length > 1 ? `${SEP}${entries.length} total` : "");
 		const spend = summarizeRoleSpend(entries.map((e) => ({ role: e.agent, model: e.model, usage: e.usage })));
-		const lines = spend.compact ? [theme.fg("dim", `Spend: ${formatTaskSummary(spend.compact, Math.max(12, width - 8), false)}`), ""] : [];
+		const lines = spend ? [theme.fg("dim", `Spend: ${formatTaskSummary(spend, Math.max(12, width - 8), false)}`), ""] : [];
 		if (!entries.length) {
 			this.s.sel = 0; this.s.scroll = 0; this.s.key = undefined;
 			return { title, summary, lines: [...lines, theme.fg("dim", "No subagent runs in this session yet."), theme.fg("dim", "Press Enter to start one, or ask the agent to delegate.")], blocks: [], selection: 0, count: 0, hints: HINTS.list };
@@ -233,7 +234,7 @@ export class SubagentsPanelComponent implements Component, Focusable {
 	private renderRunDetail(entries: readonly PanelRunEntry[], runId: number, width: number): DetailModel {
 		const theme = this.theme, e = entries.find((i) => i.id === runId);
 		if (!e) return { title: theme.fg("accent", theme.bold("#" + runId)) + theme.fg("dim", SEP + "unavailable"), summary: "", body: ["", theme.fg("dim", "This run is no longer present in the current session.")], hints: HINTS.detail };
-		const body: string[] = [], res = e.result, isoNote = e.integrationStatus ? formatWorktreeStatus(e.integrationStatus, res?.integrationApplied) : undefined;
+		const body: string[] = [], res = e.result, isoNote = e.integrationStatus ? formatWorktreeStatus(e.integrationStatus, e.integrationApplied) : undefined;
 		const usage = e.usage ? formatUsage(e.usage) : "";
 		pushMetaLines(body, theme, width, [
 			["Model", [e.model ?? "default", e.thinking && "think:" + e.thinking].filter(Boolean).join(SEP)],
@@ -253,9 +254,10 @@ export class SubagentsPanelComponent implements Component, Focusable {
 	/** The model list: the focused run's role default first, then every in-scope model, with thinking levels for the chosen one. */
 	private renderPicker(p: NonNullable<SubagentsPanelComponent["s"]["picker"]>, width: number): ListModel {
 		const theme = this.theme, target = p.target, run = target.runId !== undefined ? this.runtime.threads.get(target.runId) : undefined;
-		const verb = run?.state === "completed" ? "continue" : run && isLiveThread(run) ? "steer" : "new", what = target.runId !== undefined ? `#${target.runId}` : `${target.agent} run`;
+		const addressable = Boolean(run && isAddressableRun(run));
+		const verb = addressable && run!.state === "completed" ? "continue" : addressable ? "steer" : "new", what = addressable ? `#${target.runId}` : `${target.agent} run`;
 		const title = theme.fg("accent", theme.bold(`${verb} ${what}`)) + theme.fg("dim", SEP + "pick a model"), lines = [...p.search.render(width).map((l) => truncateToWidth(l, width, "…"))];
-		const start = Math.max(0, Math.min(p.sel - Math.floor(PAGE_SIZE / 2), p.filtered.length - PAGE_SIZE)), visible = p.filtered.slice(start, start + PAGE_SIZE), blocks: Block[] = [];
+		const start = Math.max(0, Math.min(p.sel - Math.floor(PICKER_PAGE_SIZE / 2), p.filtered.length - PICKER_PAGE_SIZE)), visible = p.filtered.slice(start, start + PICKER_PAGE_SIZE), blocks: Block[] = [];
 		if (!visible.length) lines.push(theme.fg("dim", "  No models match. Clear the search."));
 		for (const [i, row] of visible.entries()) {
 			const sel = start + i === p.sel, thinking = row.thinking.length ? theme.fg("dim", `(thinking: ${row.thinking.at(-1)})`) : "";
@@ -299,12 +301,12 @@ export class SubagentsPanelComponent implements Component, Focusable {
 		const list = this.renderRunList(entries, cw); this.s.scroll = ensureVisible(this.s.scroll, list.blocks[list.selection], list.lines.length, this.rows);
 		return this.renderListCard(list, width);
 	}
-	private isKey(d: string, k: "esc" | "confirm" | "back" | "up" | "down" | "pgUp" | "pgDn"): boolean {
+	private isKey(d: string, k: "esc" | "confirm" | "back" | "up" | "down" | "pgUp" | "pgDn", vim = true): boolean {
 		return k === "esc" ? this.keys.matches(d, "tui.select.cancel") || matchesKey(d, Key.escape) || d === "\x1b"
 			: k === "confirm" ? this.keys.matches(d, "tui.select.confirm") || matchesKey(d, Key.enter) || matchesKey(d, Key.return) || d === "\r" || d === "\n"
 			: k === "back" ? matchesKey(d, Key.backspace) || d === "\x7f" || d === "\b"
-			: k === "up" ? d === "k" || this.keys.matches(d, "tui.select.up") || matchesKey(d, Key.up)
-			: k === "down" ? d === "j" || this.keys.matches(d, "tui.select.down") || matchesKey(d, Key.down)
+			: k === "up" ? (vim && d === "k") || this.keys.matches(d, "tui.select.up") || matchesKey(d, Key.up)
+			: k === "down" ? (vim && d === "j") || this.keys.matches(d, "tui.select.down") || matchesKey(d, Key.down)
 			: k === "pgUp" ? this.keys.matches(d, "tui.select.pageUp") || matchesKey(d, Key.pageUp) : this.keys.matches(d, "tui.select.pageDown") || matchesKey(d, Key.pageDown);
 	}
 	private step(cur: number, d: string, page: number, max: number) { return this.isKey(d, "down") ? Math.min(max, cur + 1) : this.isKey(d, "up") ? Math.max(0, cur - 1) : this.isKey(d, "pgDn") ? Math.min(max, cur + page) : this.isKey(d, "pgUp") ? Math.max(0, cur - page) : d === "g" ? 0 : d === "G" ? max : undefined; }
@@ -318,13 +320,14 @@ export class SubagentsPanelComponent implements Component, Focusable {
 	private openPicker(): void {
 		if (!this.actions) return;
 		const runId = this.selectedRunId(), thread = runId !== undefined ? this.runtime.threads.get(runId) : undefined;
-		const target = thread && isAddressableRun(thread) ? { runId, agent: thread.agentName as AgentName } : { agent: "worker" as AgentName };
+		const agent: AgentName = thread && isAgentName(thread.agentName) ? thread.agentName : "worker";
+		const target = thread && isAddressableRun(thread) ? { runId, agent } : { agent };
 		const search = new Input({ prompt: "Model: ", placeholder: "type to filter" }); search.focused = this.s.focused;
 		const options = this.actions.listModels(target.agent);
 		const open = (rows: PickerRow[]) => {
 			if (this.s.disposed) return;
 			this.s.confirmStop = undefined; this.s.notice = undefined;
-			this.s.picker = { rows, filtered: rows, sel: Math.max(0, rows.findIndex((r) => r.value === "default")), search, target };
+			this.s.picker = { rows, filtered: rows, sel: Math.max(0, rows.findIndex((r) => r.value === "default")), search, paste: createPasteTracker(), target };
 			this.tui.requestRender();
 		};
 		if (Array.isArray(options)) open(options); else void Promise.resolve(options).then(open, (e) => this.setNotice(errorMessage(e), true));
@@ -339,20 +342,21 @@ export class SubagentsPanelComponent implements Component, Focusable {
 		this.s.picker = undefined;
 		const { runId, agent } = p.target, thread = runId !== undefined ? this.runtime.threads.get(runId) : undefined;
 		const pick = row.value === "default" ? {} : { model: row.value, thinking: row.thinking.at(-1) };
-		const kind: ComposerState["kind"] = thread?.state === "completed" ? "follow-up" : thread && isLiveThread(thread) ? "steer" : "new";
-		this.openComposer({ kind, ...(runId !== undefined ? { runId } : {}), agent, ...pick });
+		const addressable = Boolean(thread && isAddressableRun(thread));
+		const kind: ComposerState["kind"] = addressable && thread!.state === "completed" ? "follow-up" : addressable && isSteerableThread(thread!) ? "steer" : "new";
+		this.openComposer({ kind, ...(kind !== "new" && runId !== undefined ? { runId } : {}), agent, ...pick });
 	}
-	private openComposer(state: Omit<ComposerState, "input">): void {
+	private openComposer(state: Omit<ComposerState, "input" | "paste">): void {
 		this.s.confirmStop = undefined; this.s.notice = undefined;
 		const input = new Input({ prompt: `${state.kind} ${state.runId !== undefined ? "#" + state.runId : state.agent}: `, placeholder: state.kind === "new" ? "describe the task and press Enter" : "type message and press Enter" });
-		this.s.composer = { ...state, input }; input.focused = this.s.focused; this.tui.requestRender();
+		this.s.composer = { ...state, input, paste: createPasteTracker() }; input.focused = this.s.focused; this.tui.requestRender();
 	}
 	private submitComposer(c: ComposerState): void {
 		const text = c.input.getValue().trim();
 		this.s.composer = undefined;
 		if (!text) { this.tui.requestRender(); return; }
 		if (!this.actions) return;
-		const { input: _input, kind, ...rest } = c;
+		const { input: _input, paste: _paste, kind, ...rest } = c;
 		this.setNotice(kind === "new" ? "Starting…" : `Sending to #${c.runId}…`);
 		void this.actions.dispatch({ ...rest, task: text }).then((msg) => this.setNotice(msg || (kind === "new" ? "Started." : `Sent to #${c.runId}.`)), (e) => this.setNotice(errorMessage(e), true));
 	}
@@ -362,21 +366,23 @@ export class SubagentsPanelComponent implements Component, Focusable {
 	}
 	handleInput(data: string): void {
 		if (this.s.composer) {
-			if (this.isKey(data, "esc")) { this.s.composer = undefined; this.tui.requestRender(); return; }
-			if (this.isKey(data, "confirm")) { this.submitComposer(this.s.composer); return; }
-			this.s.composer.input.handleInput(data); this.tui.requestRender(); return;
+			const c = this.s.composer, rem = c.paste(data, (chunk) => c.input.handleInput(chunk));
+			if (rem === undefined) { this.tui.requestRender(); return; }
+			if (this.isKey(rem, "esc")) { this.s.composer = undefined; this.tui.requestRender(); return; }
+			if (this.isKey(rem, "confirm")) { this.submitComposer(c); return; }
+			c.input.handleInput(rem); this.tui.requestRender(); return;
 		}
 		if (this.s.picker) {
-			const p = this.s.picker, s = data.lastIndexOf(PASTE_START), e = data.lastIndexOf(PASTE_END);
-			if (p.inPaste || s !== -1) { if (s > e) p.inPaste = true; else if (e !== -1) p.inPaste = false; this.feedSearch(data); return; }
-			if (this.isKey(data, "esc")) { this.s.picker = undefined; this.tui.requestRender(); return; }
-			if (this.isKey(data, "confirm")) { this.confirmPicker(); return; }
+			const p = this.s.picker, rem = p.paste(data, (chunk) => this.feedSearch(chunk));
+			if (rem === undefined) { this.tui.requestRender(); return; }
+			if (this.isKey(rem, "esc")) { this.s.picker = undefined; this.tui.requestRender(); return; }
+			if (this.isKey(rem, "confirm")) { this.confirmPicker(); return; }
 			const n = p.filtered.length;
-			if (this.isKey(data, "up")) { if (n) p.sel = (p.sel - 1 + n) % n; }
-			else if (this.isKey(data, "down")) { if (n) p.sel = (p.sel + 1) % n; }
-			else if (this.isKey(data, "pgUp")) p.sel = Math.max(0, p.sel - PAGE_SIZE);
-			else if (this.isKey(data, "pgDn")) p.sel = Math.max(0, Math.min(n - 1, p.sel + PAGE_SIZE));
-			else this.feedSearch(data);
+			if (this.isKey(rem, "up", false)) { if (n) p.sel = (p.sel - 1 + n) % n; }
+			else if (this.isKey(rem, "down", false)) { if (n) p.sel = (p.sel + 1) % n; }
+			else if (this.isKey(rem, "pgUp")) p.sel = Math.max(0, p.sel - PICKER_PAGE_SIZE);
+			else if (this.isKey(rem, "pgDn")) p.sel = Math.max(0, Math.min(n - 1, p.sel + PICKER_PAGE_SIZE));
+			else this.feedSearch(rem);
 			this.tui.requestRender(); return;
 		}
 		if (this.s.confirmStop && data !== "x") {

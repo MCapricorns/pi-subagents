@@ -378,6 +378,18 @@ describe("subagent_message", () => {
 			], "an input hook consumed the handled message, so no later report may call it delivered");
 			const status = resultText(await execute(tools.get("subagent_status")!, { id: 60 }));
 			assert.match(status, /last steering: handled/u);
+
+			// When the newest steer transitions from queued to dropped, subagent_status surfaces the observed dropped state and note.
+			assert.equal((await send(runtime, undefined, { id: 60, message: "Final steer before exit" }, "main")).ok, true);
+			reports[3]!({ state: "dropped", note: "The subagent finished before injecting the message." });
+			const droppedStatus = await execute(tools.get("subagent_status")!, { id: 60 });
+			assert.equal(droppedStatus.details.runs[0].lastSteering.state, "dropped");
+			assert.match(resultText(droppedStatus), /last steering: dropped \(The subagent finished before injecting the message\.\)/u);
+			// An in-flight buffered steer appended before acknowledgement must not overwrite the acknowledged steer's state.
+			thread.messages!.push({ id: "m-inflight", kind: "steer", source: "main", sentAt: Date.now(), text: "Pending acknowledgement", state: "buffered" });
+			const duringInflight = await execute(tools.get("subagent_status")!, { id: 60 });
+			assert.equal(duringInflight.details.runs[0].lastSteering.state, "dropped");
+			assert.equal(duringInflight.details.runs[0].lastSteering.message, "Final steer before exit");
 			assert.equal(sent.length, 0);
 		} finally { await shutdown(runtime); }
 	});
@@ -566,14 +578,16 @@ describe("subagent_message", () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-subagents-summary-"));
 		const { runtime, tools } = harness(join(root, "config.json"));
 		const source = makeThread(64, "completed");
-		source.cwd = source.executionCwd = root;
+		source.cwd = root;
+		source.executionCwd = join(root, "deleted-worktree");
+		source.task = "Fix cache race\nOwned paths:\n- src/cache.ts";
 		source.sessionId = "summary-source";
 		source.sessionDir = join(root, "source");
 		await mkdir(source.sessionDir);
 		await writeFile(join(source.sessionDir, "2026_summary-source.jsonl"), "context");
 		source.lastResult = {
 			agent: "worker", task: source.task, exitCode: 0, stderr: "", usage: emptyUsage(),
-			referencedFiles: ["src/cache.ts"],
+			referencedFiles: [join(source.executionCwd, "src", "cache.ts")],
 			messages: [
 				{ role: "assistant", content: [{ type: "text", text: "Found a race in src/cache.ts" }], stopReason: "stop" } as never,
 			],
@@ -603,7 +617,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			assert.match(resultText(response), /result: /u);
 			const saved = await readFile(followUp.lastResult!.resultFile!, "utf8");
 			assert.match(saved, /Now add the regression test[\s\S]*Found a race in src\/cache\.ts/u);
-			assert.match(saved, /Files referenced in earlier tool calls:\n- src\/cache\.ts/u);
+			assert.match(saved, /Owned paths:\n- src\/cache\.ts/u, "earlier multi-line brief structure is preserved");
+			assert.match(saved, /Files referenced in earlier tool calls:\n- src[\\/]cache\.ts/u, "stale temporary worktree paths are remapped relative to the project");
+			assert.doesNotMatch(saved, /deleted-worktree/u);
 			const sessions = join(getProjectRoot(runtime.configPath, root), "sessions");
 			const beforeRetry = await readdir(sessions);
 			const retry = await execute(tool, { ...request, context: "session" });

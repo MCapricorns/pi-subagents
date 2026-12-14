@@ -49,7 +49,6 @@ const MERGED_WORKER_HEADER_RE = new RegExp(`^${mergedWorkerHeader("\0", "\u0001"
 const cleanTok = (raw: string) => raw.trim().replace(/^[`"'(\[{<]+/u, "").replace(/[`"'),.;:!?>\]}]+$/u, "").replace(/:\d+(?::\d+)?$/u, "");
 const stripNegativeTail = (t: string) => { const m = NEGATIVE_CLAUSE_RE.exec(t); return (m ? t.slice(0, m.index) : t).trim(); };
 
-
 function classifyPathToken(token: string, cwd: string): { path: string; kind: "file" | "dir" } | undefined {
 	let c = cleanTok(token);
 	// A trailing directory glob (`src/session/**`, `src/ui/*`) names that directory; any other glob (`tray*`, `src/*.ts`) stays ambiguous.
@@ -184,19 +183,24 @@ const targetsOverlap = (a: ExtractedTargets, b: ExtractedTargets): string | unde
 	return undefined;
 };
 const dispRel = (p: string, base: string) => { const r = relative(resolve(base), resolve(p)); return r && !r.startsWith("..") && !isAbsolute(r) ? r.replaceAll(sep, "/") : p; };
+function threadTargets(t: Pick<SubagentThread, "task" | "cwd" | "scopeTask">): ExtractedTargets {
+	const out = extractBriefTargets(t.task, t.cwd);
+	if (t.scopeTask) { const base = extractBriefTargets(t.scopeTask, t.cwd); base.files.forEach((f) => out.files.add(f)); base.dirs.forEach((d) => out.dirs.add(d)); }
+	return out;
+}
 
 export function findBatchWriteOverlaps(tasks: ReadonlyArray<{ index: number; agent: string; task: string; cwd: string }>): Array<{ left: number; right: number; path: string }> {
 	const ws = tasks.filter((t) => t.agent === "worker").map((t) => ({ ...t, targets: extractBriefTargets(t.task, t.cwd) })), out: Array<{ left: number; right: number; path: string }> = [];
 	for (let i = 0; i < ws.length; i++) for (let j = i + 1; j < ws.length; j++) { const ov = targetsOverlap(ws[i]!.targets, ws[j]!.targets); if (ov) out.push({ left: ws[i]!.index, right: ws[j]!.index, path: dispRel(ov, ws[i]!.cwd) }); }
 	return out;
 }
-export function findWriteScopeOwners(rt: SubagentRuntime, agent: string, task: string, cwd: string, beforeRunId?: number): WriteOwner[] {
+export function findWriteScopeOwners(rt: SubagentRuntime, agent: string, task: string, cwd: string, beforeRunId?: number, scopeTask?: string): WriteOwner[] {
 	if (agent !== "worker") return [];
-	const cand = extractBriefTargets(task, cwd); if (!cand.files.size && !cand.dirs.size) return [];
+	const cand = threadTargets({ task, cwd, scopeTask }); if (!cand.files.size && !cand.dirs.size) return [];
 	const state = guardStates.get(rt), owners: WriteOwner[] = [];
 	for (const t of rt.threads.values()) {
 		if ((beforeRunId !== undefined && t.id >= beforeRunId) || t.agentName !== "worker" || !isOwnerBusy(t)) continue;
-		const targets = extractBriefTargets(t.task, t.cwd);
+		const targets = threadTargets(t);
 		for (const f of state?.writtenFiles.get(t.id) ?? []) targets.files.add(f);
 		const ov = targetsOverlap(cand, targets); if (ov) owners.push({ id: t.id, path: dispRel(ov, cwd) });
 	}
@@ -238,15 +242,24 @@ export function evaluateMainToolCall(runtime: SubagentRuntime, event: ToolCallEv
 		state.pendingDispatches.set(event.toolCallId, cands); return undefined;
 	}
 	if (event.toolName === "subagent_message") {
-		const id = typeof input.id === "number" ? input.id : undefined, msg = typeof input.message === "string" ? normalizeTaskText(input.message) : "";
-		if (id !== undefined && msg) { const k = `${id}|${msg}`; if (state.seenSteers.has(k)) return blk(`Duplicate subagent_message to #${id} in the same turn; wait for the child's response instead of sending the same instruction twice.`); state.seenSteers.add(k); state.inFlightSteers.set(event.toolCallId, k); }
+		const id = typeof input.id === "number" ? input.id : undefined, rawMsg = typeof input.message === "string" ? input.message : "", msg = normalizeTaskText(rawMsg);
+		if (id !== undefined && msg) {
+			const k = `${id}|${msg}`;
+			if (state.seenSteers.has(k)) return blk(`Duplicate subagent_message to #${id} in the same turn; wait for the child's response instead of sending the same instruction twice.`);
+			state.seenSteers.add(k); state.inFlightSteers.set(event.toolCallId, k);
+			const src = runtime.threads.get(id);
+			if (src && !src.retired && !src.lifecycleOperation && src.state === "completed" && src.agentName === "worker") {
+				const task = `Follow-up to run #${src.id}:\n${rawMsg}`;
+				state.pendingDispatches.set(event.toolCallId, [{ agent: "worker", task, cwd: src.cwd, writeTargets: threadTargets({ task, cwd: src.cwd, scopeTask: src.scopeTask ?? src.task }) }]);
+			}
+		}
 		return undefined;
 	}
 	if (event.toolName === "edit" || event.toolName === "write") {
 		const rawPath = typeof input.path === "string" ? input.path : ""; if (!rawPath) return undefined;
 		const resolved = comparablePath(resolve(cwd, rawPath)); if (inSubagentsRoot(runtime, resolved)) return undefined;
 		let owner: string | undefined;
-		for (const t of runtime.threads.values()) if (isOwnerBusy(t) && t.agentName === "worker" && (state.writtenFiles.get(t.id)?.has(resolved) || targetCovers(extractBriefTargets(t.task, t.cwd), resolved))) { owner = `Run #${t.id} (${t.agentName}, ${statusDisplayState(t)})`; break; }
+		for (const t of runtime.threads.values()) if (isOwnerBusy(t) && t.agentName === "worker" && (state.writtenFiles.get(t.id)?.has(resolved) || targetCovers(threadTargets(t), resolved))) { owner = `Run #${t.id} (${t.agentName}, ${statusDisplayState(t)})`; break; }
 		if (!owner) for (const tasks of state.pendingDispatches.values()) for (const i of tasks) if (i.agent === "worker" && targetCovers(i.writeTargets, resolved)) { owner = "A pending worker dispatch in this turn"; break; }
 		if (owner) return blk(`${owner} already owns edits to ${dispRel(resolved, cwd)}. Leave leased work to its owner; wait for its automatic result or steer it with subagent_message.`);
 	}
@@ -255,7 +268,7 @@ export function evaluateMainToolCall(runtime: SubagentRuntime, event: ToolCallEv
 export function registerLeaseGuardHooks(pi: ExtensionAPI, runtime: SubagentRuntime): void {
 	const reset = () => { const s = guardStates.get(runtime); if (s) { s.pendingDispatches.clear(); s.seenSteers.clear(); s.inFlightSteers.clear(); } };
 	pi.on("tool_call", (e, ctx) => evaluateMainToolCall(runtime, e, ctx.cwd));
-	pi.on("tool_execution_end", (e) => { const s = guardStates.get(runtime); if (!s) return; if (e.toolName === "subagent") s.pendingDispatches.delete(e.toolCallId); const k = s.inFlightSteers.get(e.toolCallId); if (k) { s.inFlightSteers.delete(e.toolCallId); if (e.isError) s.seenSteers.delete(k); } });
+	pi.on("tool_execution_end", (e) => { const s = guardStates.get(runtime); if (!s) return; if (e.toolName === "subagent" || e.toolName === "subagent_message") s.pendingDispatches.delete(e.toolCallId); const k = s.inFlightSteers.get(e.toolCallId); if (k) { s.inFlightSteers.delete(e.toolCallId); if (e.isError) s.seenSteers.delete(k); } });
 	pi.on("turn_start", reset); pi.on("turn_end", reset); pi.on("agent_settled", reset);
 	pi.on("session_shutdown", () => { guardStates.delete(runtime); });
 }

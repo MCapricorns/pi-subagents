@@ -1,6 +1,6 @@
 /** Direct `@#id` prompt routing and leading-`@` autocomplete suggestions for live and completed runs. */
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import { isLiveThread, statusDisplayState } from "../agents/roles.ts";
+import { isLiveThread, isSteerableThread, statusDisplayState } from "../agents/roles.ts";
 import { parseExactRunId, type SubagentThread } from "../agents/runtime.ts";
 import { formatTaskSummary, monitor } from "../core/monitor.ts";
 
@@ -10,7 +10,7 @@ const LEADING_MENTION_RE = /^@(#?[a-zA-Z0-9][a-zA-Z0-9-]{0,31})\s+([\s\S]+)$/u;
 export const LEADING_TOKEN_RE = /^@(#?[a-zA-Z0-9-]{0,32})$/u;
 /** Plain runs that accept a message: steer queued/running runs, or continue a completed one. */
 export const isAddressableRun = (t: SubagentThread): boolean =>
-	!t.retired && !t.lifecycleOperation && (t.state === "queued" || t.state === "running" || t.state === "completed");
+	isSteerableThread(t) || (!t.retired && !t.lifecycleOperation && t.state === "completed");
 
 /** Parse a leading `@#<id> <message>` (or `@main <message>`) input for zero-turn routing; returns undefined for normal chat. */
 export function parseDirectMention(rawText: string, threads: ReadonlyMap<number, SubagentThread>): DirectMentionTarget | undefined {

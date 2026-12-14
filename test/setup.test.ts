@@ -148,8 +148,13 @@ describe("setup menu", () => {
 			} },
 			{ select: /Verifier · model & thinking/u, pick(options) {
 				assert.match(options[0]!, /^Model\s+Follow main \(test\/reasoning\)$/u);
-				return options[1];
+				return options[0];
 			} },
+			{ picker: /Verifier model/u, act(c, screen) {
+				assert.match(screen, /› Follow main \(now test\/reasoning\) \(current\)/u, "Follow main stays marked (current) for Verifier");
+				press(c, KEY.escape);
+			} },
+			{ select: /Verifier · model & thinking/u, pick: (options) => options[1] },
 			{ select: /Verifier thinking/u, pick(options) {
 				assert.match(options[0]!, /^strongest — highest supported \(high\) \(default\) ✓$/u);
 				return startsWith("medium")(options);

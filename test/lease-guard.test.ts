@@ -404,7 +404,7 @@ describe("runtime lease guard", () => {
 		} finally { await h.cleanup(); }
 	});
 
-	it("prevents same-turn duplicates, concurrent pending worker edits, and real script calls to model-only tools without false positives", async () => {
+	it("prevents same-turn duplicates and concurrent pending worker edits without false positives", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-lease-turn-"));
 		const h = makeHarness(root);
 		try {
@@ -432,6 +432,22 @@ describe("runtime lease guard", () => {
 			assert.equal((await h.emit("tool_call", { type: "tool_call", toolCallId: "msg-2", toolName: "subagent_message", input: { id: 9, message: "  Focus   on tests " } }))?.block, true);
 			await h.emit("tool_execution_end", { type: "tool_execution_end", toolCallId: "msg-1", toolName: "subagent_message", isError: true });
 			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "msg-3", toolName: "subagent_message", input: { id: 9, message: "Focus on tests" } }), undefined);
+
+			// Continuing a completed worker reserves its inherited write scope in the same turn and keeps it leased while the follow-up runs.
+			await h.emit("turn_end", {});
+			h.runtime.threads.set(14, makeThread(14, "worker", "Owned paths: src/leased.ts", root, "completed"));
+			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "fu-1", toolName: "subagent_message", input: { id: 14, message: "Fix the failing null check and re-run tests" } }), undefined);
+			const blockedSameTurnFollowUpEdit = await h.emit("tool_call", { type: "tool_call", toolCallId: "edit-fu", toolName: "edit", input: { path: "src/leased.ts", oldText: "a", newText: "b" } });
+			assert.equal(blockedSameTurnFollowUpEdit?.block, true, "same-turn edit on a follow-up worker's inherited path is blocked");
+			await h.emit("tool_execution_end", { type: "tool_execution_end", toolCallId: "fu-1", toolName: "subagent_message", isError: false });
+			assert.equal(await h.emit("tool_call", { type: "tool_call", toolCallId: "edit-fu-after", toolName: "edit", input: { path: "src/leased.ts", oldText: "a", newText: "b" } }), undefined);
+
+			const followUp = makeThread(15, "worker", "Follow-up to run #14:\nFix the failing null check and re-run tests", root, "running");
+			followUp.scopeTask = "Owned paths: src/leased.ts";
+			h.runtime.threads.set(15, followUp);
+			const blockedActiveFollowUpEdit = await h.emit("tool_call", { type: "tool_call", toolCallId: "edit-fu-live", toolName: "edit", input: { path: "src/leased.ts", oldText: "a", newText: "b" } });
+			assert.equal(blockedActiveFollowUpEdit?.block, true, "live follow-up worker retains its source run's write lease");
+			assert.deepEqual(findWriteScopeOwners(h.runtime, "worker", "Follow-up to run #14:\nRe-run checks", root, undefined, "Owned paths: src/leased.ts").map((o) => o.id), [15]);
 
 		} finally { await h.cleanup(); }
 	});
@@ -670,10 +686,10 @@ describe("runtime lease guard", () => {
 				// tool_search must NEVER be treated as a script tool even if query mentions tools.subagent.
 				["tool_search", { query: "tools.subagent" }],
 			] as const) {
-				assert.equal(await emitTool(toolName, input), undefined, `${toolName} must stay usable during Swarm`);
+				assert.equal(await emitTool(toolName, input), undefined, `${toolName} must stay usable while a worker holds a lease`);
 			}
 
-			// Concurrent edit/write on the active Swarm worker's leased file IS blocked (both direct and nested via codemode) with swarm_post guidance.
+			// Concurrent edit/write on the active worker's leased file IS blocked (both direct and nested via codemode) with subagent_message guidance.
 			for (const parentId of [undefined, "codemode-call-1"]) {
 				const blocked = await emitTool("edit", { path: "src/owned.ts", oldText: "a", newText: "b" }, parentId);
 				assert.equal(blocked?.block, true);

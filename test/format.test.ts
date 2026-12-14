@@ -188,8 +188,7 @@ describe("concurrent run labels", () => {
 		}
 	});
 
-	it("keeps explicit labels, tells identical briefs apart by folder, and stays inside any width", () => {
-		assert.deepEqual(resolveRunLabels([{ task: "anything", explicitLabel: "@parser" }, { task: "anything" }]), ["@parser", "anything"]);
+	it("tells identical briefs apart by folder and stays inside any width", () => {
 		assert.deepEqual(resolveRunLabels([{ task: "Inspect package", cwd: "/repo/api" }, { task: "Inspect package", cwd: "/repo/web" }]), ["Inspect package (api)", "Inspect package (web)"]);
 
 		const previews = resolveRunLabels([

@@ -57,6 +57,7 @@ it("validates schemas and metadata for all 3 registered tools through the Pi SDK
 	const overCeiling = Array.from({ length: MAX_CONCURRENT_SUBAGENTS_LIMIT + 1 }, (_, i) => ({ agent: "worker", task: `T${i}` }));
 	assert.throws(() => validate("subagent", { tasks: overCeiling }), /tasks:/u);
 	assert.deepEqual(validate("subagent", { ...task, model: "fixture/strong", thinking: "high" }), { ...task, model: "fixture/strong", thinking: "high" });
+	assert.throws(() => validate("subagent", { ...task, model: "   " }), /model:/u);
 	assert.throws(() => validate("subagent", { ...task, thinking: "sideways" }), /thinking:/u);
 
 	// 2. subagent_status & 3. subagent_message
@@ -65,6 +66,7 @@ it("validates schemas and metadata for all 3 registered tools through the Pi SDK
 	assert.throws(() => validate("subagent_status", { id: 0 }), /id:/u);
 	assert.deepEqual(validate("subagent_message", { id: 1, message: "Add a regression test." }), { id: 1, message: "Add a regression test." });
 	assert.deepEqual(validate("subagent_message", { id: 1, message: "Re-check with a stronger model.", model: "fixture/strong", thinking: "high" }), { id: 1, message: "Re-check with a stronger model.", model: "fixture/strong", thinking: "high" });
+	assert.throws(() => validate("subagent_message", { id: 1, message: "Re-check", model: "   " }), /model:/u);
 	assert.throws(() => validate("subagent_message", { id: 1, message: "Re-check", thinking: "sideways" }), /thinking:/u);
 	assert.throws(() => validate("subagent_message", { id: 1, message: "   " }), /message:/u);
 

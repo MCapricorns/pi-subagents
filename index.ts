@@ -7,7 +7,7 @@ import { buildOrchestrationSection, installDelegationSections, isLiveThread, loa
 import { currentSubagentDepth } from "./src/agents/runner.ts";
 import { createRuntime, formatRuntimeCompletionBlock, isSettlingThread, registerCancellationHooks, stopThreads, type SubagentThread } from "./src/agents/runtime.ts";
 import { defaultIsolationMode, registerLookupTools, registerSubagentTool, sendSubagentMessage } from "./src/agents/tools.ts";
-import { availableModelsInScope, buildModelPickerItems, CURRENT_MAIN_MODEL, currentModelRef, FOLLOW_WORKER_MODEL, getConfigPath, isThinkingLevel, loadConfig, resolveRoleModel, supportedThinkingLevels, type ModelPickerItem } from "./src/core/config.ts";
+import { availableModelsInScope, buildRoleModelPickerItems, CURRENT_MAIN_MODEL, currentModelRef, effectiveRoleThinking, findModelByRef, FOLLOW_WORKER_MODEL, getConfigPath, isThinkingLevel, loadConfig, resolveRoleModel, supportedThinkingLevels } from "./src/core/config.ts";
 import { cleanDisplayText, formatRetainedWorktreeNote, getResultOutput, monitor, plural } from "./src/core/monitor.ts";
 import { runStartupCleanup } from "./src/storage/cleanup.ts";
 import { errorMessage } from "./src/storage/fs.ts";
@@ -94,11 +94,26 @@ export default function (pi: ExtensionAPI): void {
 	const panelActions = (ctx: ExtensionContext): SubagentsPanelActions => ({
 		listModels: async (agent) => {
 			const config = await loadConfig(configPath), models = availableModelsInScope(ctx), mainRef = currentModelRef(ctx);
-			const items: ModelPickerItem[] = buildModelPickerItems({ models, configuredRef: config[agent].model === FOLLOW_WORKER_MODEL ? undefined : config[agent].model, mainRef, ...(agent === "verifier" ? { followWorker: { workerRef: resolveRoleModel(config, "worker", ctx, models).ref, selected: config.verifier.model === FOLLOW_WORKER_MODEL } } : {}) });
-			return items.map((item) => {
-				const ref = item.value === CURRENT_MAIN_MODEL || item.value === FOLLOW_WORKER_MODEL ? resolveRoleModel(config, agent, ctx, models).ref : item.value;
-				const model = ref ? models.find((m) => `${m.provider}/${m.id}` === ref) ?? (ref === mainRef ? ctx.model : undefined) : undefined;
-				return { value: item.value === CURRENT_MAIN_MODEL || item.value === FOLLOW_WORKER_MODEL ? "default" : item.value, label: item.label + (item.saved ? " (current)" : ""), thinking: supportedThinkingLevels(model) };
+			const roleResolved = resolveRoleModel(config, agent, ctx, models), workerResolved = agent === "verifier" ? resolveRoleModel(config, "worker", ctx, models) : undefined;
+			return buildRoleModelPickerItems(config, agent, ctx, models).flatMap((item) => {
+				if (item.saved) {
+					const thinking = supportedThinkingLevels(roleResolved.model).length ? [roleResolved.thinkingLevel] : [];
+					return [{ value: "default", label: item.label + " (current)", thinking }];
+				}
+				if (item.value === CURRENT_MAIN_MODEL) {
+					if (!mainRef) return [];
+					const thinking = supportedThinkingLevels(ctx.model).length ? [effectiveRoleThinking(config, agent, ctx.model)] : [];
+					return [{ value: mainRef, label: item.label, thinking }];
+				}
+				if (item.value === FOLLOW_WORKER_MODEL) {
+					const wRef = workerResolved?.ref ?? workerResolved?.unavailableSelectedRef;
+					if (!wRef) return [];
+					const thinking = supportedThinkingLevels(workerResolved?.model).length ? [effectiveRoleThinking(config, agent, workerResolved?.model)] : [];
+					return [{ value: wRef, label: item.label, thinking }];
+				}
+				const model = findModelByRef(models, item.value) ?? (item.value === mainRef ? ctx.model : undefined);
+				const thinking = supportedThinkingLevels(model).length ? [effectiveRoleThinking(config, agent, model)] : [];
+				return [{ value: item.value, label: item.label, thinking }];
 			});
 		},
 		dispatch: async ({ runId, agent, task, model, thinking }) => {
@@ -111,7 +126,7 @@ export default function (pi: ExtensionAPI): void {
 			}
 			const config = await loadConfig(configPath);
 			dispatchCore.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
-			const result = await dispatchCore.startBackground(agent, task, ctx.cwd, defaultIsolationMode(agent), { ...(model ? { modelOverride: model, thinkingOverride: level } : {}) });
+			const result = await dispatchCore.startBackground(agent, task, ctx.cwd, defaultIsolationMode(agent), { automaticIsolation: true, ...(model ? { modelOverride: model, thinkingOverride: level } : {}) });
 			if (result.exitCode !== -1 || result.runId === undefined) throw new Error(getResultOutput(result).trim() || "The run could not start.");
 			return `Started #${result.runId} ${agent}${model ? ` on ${model}` : ""}.`;
 		},

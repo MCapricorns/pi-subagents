@@ -20,7 +20,7 @@ let lastAutomaticCleanupAt = 0;
 
 export interface RecoveryRecord { durableId: string; runId: number; createdAt: number; integrated: boolean; originalRoot?: string; worktreePath?: string; patchPath?: string; error?: string }
 interface CleanupThreadLike { cwd: string; state: string; lifecycleOperation?: string; sessionDir?: string; sessionId?: string; worktree?: { tempDir?: string } }
-export interface CleanupRuntime { threads: ReadonlyMap<unknown, CleanupThreadLike>; resultFiles?: Set<string>; sessionDirs?: ReadonlySet<string> }
+interface CleanupRuntime { threads: ReadonlyMap<unknown, CleanupThreadLike>; resultFiles?: Set<string> }
 
 const bestEffort = (fn: () => void) => { try { fn(); } catch {} };
 const isActive = (t: CleanupThreadLike) => t.lifecycleOperation !== undefined || t.state === "queued" || t.state === "running" || t.state === "interrupting";
@@ -204,7 +204,7 @@ export function cleanupLegacySubagentsRoot(cfg: string, now = Date.now()): numbe
 }
 const activeProjectDirs = (cfg: string, rt: Pick<CleanupRuntime, "threads">) => new Set([...rt.threads.values()].filter(isActive).map((t) => getProjectRoot(cfg, t.cwd)));
 const protectedPathsOf = (rt: CleanupRuntime, claimed: ReadonlySet<string>) => [
-	...claimed, ...(rt.sessionDirs ?? []),
+	...claimed,
 	// Active runs keep their session artifact and whole worktree group (worktree + patch) even if a lock file is missing.
 	...[...rt.threads.values()].flatMap((t) => { if (!isActive(t)) return []; const a = resolveSessionArtifactPath(t.sessionDir, t.sessionId), wt = t.worktree?.tempDir; return [...(a ? [a] : []), ...(wt ? [wt] : [])]; }),
 ];

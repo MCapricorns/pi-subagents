@@ -20,9 +20,9 @@ const PENDING_STOP_RECOVERY_ERROR = "integration had not finished when the run w
 interface CompletionBatcher<T> { push(item: T): void; flush(): void; dispose(): T[] }
 export interface CompletionMessageItem { runId?: number; agent: string; block: string; resultFile?: string; usage?: UsageStats; model?: string }
 export interface SubagentThread {
-	id: number; durableId: string; agentName: string; task: string; cwd: string; executionCwd: string;
+	id: number; durableId: string; agentName: string; task: string; scopeTask?: string; cwd: string; executionCwd: string;
 	thinkingLevel?: ThinkingLevel; isolation: IsolationMode; automaticIsolation?: boolean; worktree?: WorktreeIsolation; state: ThreadState;
-	control: RunControl; lastSteering?: SteeringReceipt & { message: string }; messages?: RunMessage[]; queueController?: AbortController;
+	control: RunControl; lastSteering?: SteeringReceipt & { message: string; messageId?: string }; messages?: RunMessage[]; queueController?: AbortController;
 	generationCompletion: Promise<void>; lifecycleVersion: number; lifecycleOperation?: ThreadLifecycleOperation;
 	sessionId?: string; sessionDir?: string; elapsedMs: number; lastResult?: SingleResult; retired?: boolean; waitingFor?: string;
 	finalizeIsolation: (result?: SingleResult) => Promise<WorktreeFinalization | undefined>;
@@ -47,13 +47,12 @@ export interface SubagentRuntime {
 	completionBatcher: CompletionBatcher<CompletionMessageItem>; settledRuns: Map<number, SingleResult>;
 	settledListeners: Map<number, Set<(result: SingleResult) => void>>; anySettledListeners: Set<(runId: number | undefined) => void>;
 	registerRunResult: (runId: number, result: SingleResult) => void; threads: Map<number, SubagentThread>;
-	shutdownHooks: Array<() => Promise<void> | void>; sessionDirs: Set<string>;
+	shutdownHooks: Array<() => Promise<void> | void>;
 	retainSession: (result: Pick<SingleResult, "sessionDir" | "sessionId">) => void; registerRunLock: (runId: number, lock: DirectoryOccupancyLock) => void;
 	releaseRunLock: (runId: number) => void; resultFiles: Set<string>; retainResultFile: (path: string) => void;
 	notifiedSharedFallbackDirs: Set<string>; retireThreadSession: (thread: SubagentThread) => void;
 	emitEvent: (channel: string, data: unknown) => void; shutdown: () => Promise<void>;
 }
-export interface CancellationOptions { context?: Pick<ExtensionContext, "mode" | "ui">; notifyParent?: boolean; pruneMonitor?: boolean }
 
 export function safeNotify(ui: { notify(message: string, kind: "info" | "warning" | "error"): void } | undefined, message: string, kind: "info" | "warning" | "error"): void { try { ui?.notify(message, kind); } catch {} }
 function quiesced(promise: Promise<unknown>): Promise<boolean> {
@@ -94,7 +93,7 @@ const invokeListeners = <T>(ls: Iterable<(a: T) => void>, a: T) => { for (const 
 export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRuntime {
 	const backgroundQueue = new BackgroundTaskQueue();
 	let compactionInFlight = false, heldCompletions: CompletionMessageItem[] = [], heldChildMessages: Array<{ content: string; details: { fromRunId: number; fromAgent: string } }> = [];
-	const runDeliveries = new Map<number, "background" | "await">(), deferredRuns = new Set<number>();
+	const runDeliveries = new Map<number, "background" | "await">(), deferredRuns = new Set<number>(), retainedSessionDirs = new Set<string>();
 	const retainedFlatSessions = new Map<string, { sessionDir: string; sessionId: string }>(), activeRunLocks = new Map<number, DirectoryOccupancyLock>();
 	const flatKey = (dir: string, id: string) => `${comparablePath(dir)}|${id}`;
 	const sendResultMessage = (items: CompletionMessageItem[], suffix: string, deliverAs: "nextTurn" | "steer", triggerTurn: boolean) => {
@@ -142,10 +141,10 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 		releaseAwaitToBackground: (ids) => { for (const id of ids) if (runDeliveries.get(id) === "await" && !runtime.settledRuns.has(id)) runDeliveries.set(id, "background"); },
 		completionBatcher: undefined as unknown as CompletionBatcher<CompletionMessageItem>,
 		settledRuns: new Map(), settledListeners: new Map(), anySettledListeners: new Set(), threads: new Map(),
-		shutdownHooks: [], sessionDirs: new Set(),
+		shutdownHooks: [],
 		retainSession: ({ sessionDir, sessionId }) => {
 			if (!sessionDir) return;
-			if (isFlatSessionsContainer(sessionDir)) { if (sessionId) retainedFlatSessions.set(flatKey(sessionDir, sessionId), { sessionDir, sessionId }); } else runtime.sessionDirs.add(sessionDir);
+			if (isFlatSessionsContainer(sessionDir)) { if (sessionId) retainedFlatSessions.set(flatKey(sessionDir, sessionId), { sessionDir, sessionId }); } else retainedSessionDirs.add(sessionDir);
 		},
 		registerRunLock: (id, lock) => { activeRunLocks.get(id)?.release(); activeRunLocks.set(id, lock); },
 		releaseRunLock: (id) => { const l = activeRunLocks.get(id); if (l) { activeRunLocks.delete(id); l.release(); } },
@@ -153,7 +152,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 		retireThreadSession: (t) => {
 			t.retired = true; if (!t.sessionDir) return;
 			const { sessionDir, sessionId } = t;
-			try { removeSessionArtifact(sessionDir, sessionId); if (isFlatSessionsContainer(sessionDir)) { if (sessionId) retainedFlatSessions.delete(flatKey(sessionDir, sessionId)); } else runtime.sessionDirs.delete(sessionDir); t.sessionDir = t.sessionId = undefined; } catch {}
+			try { removeSessionArtifact(sessionDir, sessionId); if (isFlatSessionsContainer(sessionDir)) { if (sessionId) retainedFlatSessions.delete(flatKey(sessionDir, sessionId)); } else retainedSessionDirs.delete(sessionDir); t.sessionDir = t.sessionId = undefined; } catch {}
 		},
 		emitEvent: (channel, data) => { try { pi.events?.emit(channel, data); } catch {} },
 		registerRunResult: (id, result) => { runtime.settledRuns.set(id, result); const ls = runtime.settledListeners.get(id); if (ls) { runtime.settledListeners.delete(id); invokeListeners(ls, result); } },
@@ -166,7 +165,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			await Promise.all([...interrupting.map((t) => t.control.stop("Parent session shut down").catch(() => undefined)), ...all.map((t) => t.generationCompletion?.catch(() => undefined)), runtime.backgroundQueue.waitForIdle()]);
 			await Promise.all(all.filter((t) => t.worktree && t.worktree.state === "active").map((t) => t.worktree!.discard().catch(() => undefined)));
 			const dels: Array<Promise<unknown>> = [
-				...[...runtime.sessionDirs].filter((d) => !isFlatSessionsContainer(d)).map((d) => rm(d, { recursive: true, force: true }).catch(() => undefined)),
+				...[...retainedSessionDirs].filter((d) => !isFlatSessionsContainer(d)).map((d) => rm(d, { recursive: true, force: true }).catch(() => undefined)),
 				...[...runtime.resultFiles].map((f) => rm(f, { force: true }).catch(() => undefined)),
 			];
 			for (const e of retainedFlatSessions.values()) try { removeSessionArtifact(e.sessionDir, e.sessionId); } catch {}
@@ -174,7 +173,7 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 			for (const l of activeRunLocks.values()) l.release(); activeRunLocks.clear();
 			for (const t of runtime.threads.values()) if (t.worktree) releaseWorktreeLock(t.worktree.tempDir);
 			pruneEmptyProjectDirs(getSubagentsRoot(runtime.configPath));
-			for (const c of [runtime.settledRuns, runtime.settledListeners, runtime.anySettledListeners, runDeliveries, deferredRuns, runtime.sessionDirs, retainedFlatSessions, runtime.resultFiles, runtime.notifiedSharedFallbackDirs, runtime.threads]) c.clear();
+			for (const c of [runtime.settledRuns, runtime.settledListeners, runtime.anySettledListeners, runDeliveries, deferredRuns, retainedSessionDirs, retainedFlatSessions, runtime.resultFiles, runtime.notifiedSharedFallbackDirs, runtime.threads]) c.clear();
 			runtime.shutdownHooks = []; monitor.clear();
 		},
 	};
@@ -206,20 +205,20 @@ export function appendRunMessage(thread: SubagentThread, message: Omit<RunMessag
 	const record: RunMessage = { ...message, id: `m${++runMessageSeq}`, sentAt: Date.now(), text: clipped.truncated ? `${clipped.text}\n…(truncated at 4 KiB)` : clipped.text };
 	(thread.messages ??= []).push(record);
 	if (thread.messages.length > RUN_MESSAGES_MAX) thread.messages.splice(0, thread.messages.length - RUN_MESSAGES_MAX);
-	monitor.touch(thread.id); return record;
+	monitor.touch(); return record;
 }
 /** Moves a logged message to `state` when the delivery rules allow it; a message that reached a final state never changes. */
 export function setRunMessageState(thread: SubagentThread, id: string, state: RunMessageState, note?: string): boolean {
 	const record = thread.messages?.find((m) => m.id === id);
 	if (!record || !canChangeRunMessageState(record.state, state)) return false;
-	record.state = state; record.note = note; monitor.touch(thread.id); return true;
+	record.state = state; record.note = note; monitor.touch(); return true;
 }
 /** Steers a live run and logs the message on its thread; a refusal is recorded as rejected before the error is rethrown. */
 export async function steerThread(thread: SubagentThread, text: string, source: RunMessageSource, runId?: number): Promise<SteeringReceipt> {
 	const record = appendRunMessage(thread, { kind: "steer", source, text, state: "buffered", ...(runId !== undefined ? { runId } : {}) });
 	try {
 		const receipt = await thread.control.steer(text, (status) => { setRunMessageState(thread, record.id, status.state, status.note); });
-		thread.lastSteering = { ...receipt, message: formatTaskSummary(text, 160, false) };
+		thread.lastSteering = { ...receipt, message: formatTaskSummary(text, 160, false), messageId: record.id };
 		if (receipt.disposition !== "buffered") setRunMessageState(thread, record.id, receipt.disposition);
 		return receipt;
 	} catch (error) { setRunMessageState(thread, record.id, "rejected", errorMessage(error)); throw error; }
@@ -294,9 +293,9 @@ const formatStoppedRun = (rt: SubagentRuntime, t: SubagentThread, label?: string
 	const r = rt.settledRuns.get(t.id);
 	return [`#${t.id} ${t.agentName}`, label ?? monitor.findRun(t.id)?.label ?? runLabel(t.task, { cwd: t.cwd }), formatDuration(t.elapsedMs), r?.model && formatTaskSummary(r.model, 60, false), r && formatUsage(r.usage), r?.integrationStatus !== undefined && formatWorktreeStatus(r.integrationStatus, r.integrationApplied)].filter(Boolean).join(" · ");
 };
-export function cancelActiveWork(runtime: SubagentRuntime, reason: string, { context, notifyParent = true, pruneMonitor = false }: CancellationOptions = {}): Promise<void> {
+export function cancelActiveWork(runtime: SubagentRuntime, reason: string, { context, notifyParent = true }: { context?: Pick<ExtensionContext, "mode" | "ui">; notifyParent?: boolean } = {}): Promise<void> {
 	const existing = cancellations.get(runtime);
-	if (existing && (notifyParent || !existing.notifyParent)) { if (pruneMonitor) monitor.beginTurn(); return existing.done; }
+	if (existing && (notifyParent || !existing.notifyParent)) return existing.done;
 	runtime.suppressCompletions = true;
 	const deferredCount = notifyParent ? runtime.deferPendingCompletions() : 0;
 	runtime.discardCompletions(notifyParent);
@@ -304,7 +303,7 @@ export function cancelActiveWork(runtime: SubagentRuntime, reason: string, { con
 	const active = threads.filter((t) => isLiveThread(t) && !(notifyParent && isSettlingThread(t))), ids = active.map((t) => t.id);
 	const labels = new Map(active.map((t) => [t.id, monitor.findRun(t.id)?.label]));
 	// A user-initiated cancel also sweeps finished rows so Esc always clears the widget, even with nothing left to stop.
-	const runCount = plural(ids.length, "subagent run"), idList = ids.map((id) => `#${id}`).join(", "), shouldPrune = ids.length > 0 || pruneMonitor || notifyParent;
+	const runCount = plural(ids.length, "subagent run"), idList = ids.map((id) => `#${id}`).join(", "), shouldPrune = ids.length > 0 || notifyParent;
 	if (shouldPrune) monitor.beginTurn();
 	const entry = existing ?? { done: Promise.resolve(), notifyParent }; entry.notifyParent = notifyParent;
 	const stopping = stopThreads(runtime, ids, reason).then(() => {

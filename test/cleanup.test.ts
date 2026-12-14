@@ -229,6 +229,7 @@ describe("automatic cleanup", () => {
 			const settled = thread(1, "completed", session);
 			settled.cwd = settled.executionCwd = cwd;
 			runtime.threads.set(1, settled);
+			runtime.retainSession(settled);
 			markSessionSettled(settled);
 			const now = Date.now();
 			await runAutomaticCleanup(runtime, { force: true, now: now + 60_000 });

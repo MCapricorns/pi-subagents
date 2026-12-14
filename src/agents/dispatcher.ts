@@ -9,7 +9,7 @@ import { createWorktreeIsolation, WorktreeUnavailableError, type IsolationMode, 
 import { persistRecoveryRecords, recoveryRecordFromFinalization, runAutomaticCleanup } from "../storage/cleanup.ts";
 import { DEFAULT_IDLE_TIMEOUT_SEC, loadConfig, resolveDispatchModelRoute, type SubagentsConfig, type ThinkingLevel } from "../core/config.ts";
 import { dispatchFailedResult, failedStartResult, formatTaskSummary, formatToolActivity, getResultError, isFailedResult, isModelLevelFailure, monitor, queuedResult, type SingleResult, type SubagentDetails } from "../core/monitor.ts";
-import { duplicatePhaseConflict, isReadOnlyRole, resolveAgentTools, type AgentConfig, type ThreadState } from "./roles.ts";
+import { duplicatePhaseConflict, isReadOnlyRole, isSteerableThread, resolveAgentTools, type AgentConfig, type ThreadState } from "./roles.ts";
 import { CHILD_MESSAGING_TOOL_NAME } from "./child-messaging.ts";
 import { RunControl, runWorker, steerDropNote, type ChildBridgeReply, type ChildBridgeRequest, type SubagentLiveEvent } from "./runner.ts";
 import { clearThreadLease, findUnresolvedWriteOwner, findWriteScopeOwners, recordChildToolStart, waitForWriteOwners, writeOwnersToWait, type WriteOwner } from "./guard.ts";
@@ -17,12 +17,12 @@ import { formatRuntimeCompletionBlock, parseExactRunId, safeNotify, steerThread,
 
 interface DispatchEnvironment { ctx: ExtensionContext; config: SubagentsConfig; agents: AgentConfig[] }
 interface StartBackgroundOptions {
-	resumeSession?: { sessionId: string; sessionDir: string }; stdinText?: string; automaticIsolation?: boolean;
+	resumeSession?: { sessionId: string; sessionDir: string }; stdinText?: string; automaticIsolation?: boolean; scopeTask?: string;
 	baselineCache?: Map<string, string>; deliveryRoute?: "background" | "await";
 	/** Explicit model override (from `subagent`/`subagent_message` or Alt+S); omit to use the role's configured model. */
 	modelOverride?: string; thinkingOverride?: ThinkingLevel;
 }
-export type StartBackgroundInternal = (agentName: string, task: string, cwd: string | undefined, isolation?: IsolationMode, options?: StartBackgroundOptions) => Promise<SingleResult>;
+type StartBackgroundInternal = (agentName: string, task: string, cwd: string | undefined, isolation?: IsolationMode, options?: StartBackgroundOptions) => Promise<SingleResult>;
 export interface DispatchCore {
 	setEnvironment(environment: DispatchEnvironment): void; startBackground: StartBackgroundInternal;
 	finishRun: (runId: number, status: "done" | "failed", opts?: { silent?: boolean }) => void;
@@ -42,14 +42,13 @@ const withWorktreeSystemPrompt = (agent: AgentConfig, wt: Pick<WorktreeIsolation
 	...agent,
 	systemPrompt: `${agent.systemPrompt.trimEnd()}\n\nYou are running in a temporary detached Git worktree at ${wt.worktreePath}, a snapshot of the original checkout ${wt.originalRoot}. Work only inside this worktree: map every brief path under the original checkout to the same relative path here. Do not commit, push, switch branches, write to the original checkout, create another worktree, or copy/apply changes back manually. The runtime merges your tracked, deleted, and untracked changes after you finish.`,
 });
-const isLivePeer = (t: SubagentThread) => !t.retired && !t.lifecycleOperation && (t.state === "queued" || t.state === "running");
 function createChildBridgeHandler(runtime: SubagentRuntime, thread: SubagentThread): (request: ChildBridgeRequest) => Promise<ChildBridgeReply> {
 	const { id: runId, agentName } = thread;
 	return async (request) => {
 		const rawTo = request.to.trim(), lower = rawTo.toLowerCase(), msg = request.message?.trim() ?? "";
 		if (lower === "peers") {
 			const peers = [...runtime.threads.values()]
-				.filter((t) => t.id !== runId && isLivePeer(t))
+				.filter((t) => t.id !== runId && isSteerableThread(t))
 				.sort((a, b) => a.id - b.id)
 				.map((t) => ({ id: t.id, agent: t.agentName, state: t.state, isolation: t.isolation, task: formatTaskSummary(t.task, 80, false) }));
 			const text = peers.length ? peers.map((p) => `#${p.id} ${p.agent} (${p.state}, ${p.isolation}): ${p.task}`).join("\n") : "No other live sibling subagent runs.";
@@ -62,14 +61,14 @@ function createChildBridgeHandler(runtime: SubagentRuntime, thread: SubagentThre
 				`Message from subagent #${runId} (${agentName}):\n${msg}\n\nReply with subagent_message({ id: ${runId}, message: "..." }) if direction or correction is needed.`,
 				{ fromRunId: runId, fromAgent: agentName },
 			);
-			return { ok: true, text: "Delivered to main." };
+			return { ok: true, text: "Delivered to main (non-blocking). Continue safe in-scope work so main can steer you, or stop and return your blocked state if nothing else can proceed." };
 		}
 		const targetId = parseExactRunId(rawTo);
 		if (targetId !== undefined) {
 			if (!msg) return { ok: false, text: "Message text is required when messaging a sibling run." };
 			if (targetId === runId) return { ok: false, text: `Cannot send a message to yourself (#${runId}).` };
 			const peer = runtime.threads.get(targetId);
-			if (!peer || !isLivePeer(peer)) return { ok: false, text: `Sibling run #${targetId} is not a live messageable sibling.` };
+			if (!peer || !isSteerableThread(peer)) return { ok: false, text: `Sibling run #${targetId} is not a live messageable sibling.` };
 			const worktreeNote = thread.isolation === "worktree" ? "\nNote: Sender is running in an isolated Git worktree; its uncommitted edits are not in the shared checkout yet." : "";
 			const steerText = `Message from sibling subagent #${runId} (${agentName}):\n${msg}${worktreeNote}\nReply directly with subagent_message({ to: "#${runId}", message: "..." }) if needed.`;
 			try {
@@ -95,12 +94,12 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 		const originalCwd = resolve(cwd ?? runCtx.cwd);
 		if (isolation === "worktree" && isReadOnlyRole(agent.name)) return { ...failedStartResult(agentName, task, `Agent "${agentName}" is read-only; worktree isolation is available only to write-capable agents such as worker.`), isolation };
 		{ const dup = duplicatePhaseConflict(runtime.threads.values(), task, originalCwd); if (dup) return failedStartResult(agentName, task, dup); }
-		const writeOwners = findWriteScopeOwners(runtime, agent.name, task, originalCwd);
+		const writeOwners = findWriteScopeOwners(runtime, agent.name, task, originalCwd, undefined, startOptions.scopeTask);
 		try { ensureSafeSubagentsRoot(runtime.configPath); } catch (error) { return failedStartResult(agentName, task, errorMessage(error)); }
 
 		const projectRoot = getProjectRoot(runtime.configPath, originalCwd), sessionsRoot = join(projectRoot, "sessions");
 		let worktree: WorktreeIsolation | undefined, executionCwd = originalCwd;
-		const routeOverride = startOptions.modelOverride || startOptions.thinkingOverride ? { model: startOptions.modelOverride, thinking: startOptions.thinkingOverride } : undefined;
+		const routeOverride = startOptions.modelOverride ? { model: startOptions.modelOverride, thinking: startOptions.thinkingOverride } : undefined;
 		const route = resolveDispatchModelRoute(agent, runConfig, runCtx, routeOverride);
 		if (route.error) return failedStartResult(agentName, task, route.error);
 		const thinkingLevel = route.thinkingLevel;
@@ -116,7 +115,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 			thread.state = state; if (state !== "stopped") monitor.setStatus(runId, state);
 		});
 		thread = {
-			id: runId, durableId: randomUUID(), agentName: agent.name, task, cwd: originalCwd, executionCwd, thinkingLevel, isolation,
+			id: runId, durableId: randomUUID(), agentName: agent.name, task, ...(startOptions.scopeTask ? { scopeTask: startOptions.scopeTask } : {}), cwd: originalCwd, executionCwd, thinkingLevel, isolation,
 			// Remember whether the isolation mode was auto-assigned so a subagent_message follow-up can still fall back to shared.
 			automaticIsolation: startOptions.automaticIsolation === true,
 			state: "queued", control, generationCompletion: Promise.resolve(), lifecycleVersion: 0, elapsedMs: 0,
@@ -192,7 +191,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 			let owners = explicit;
 			if (!owners) {
 				const merged = new Map(writeOwners.map((o) => [o.id, o]));
-				for (const o of findWriteScopeOwners(runtime, agent.name, task, originalCwd, runId)) if (!merged.has(o.id)) merged.set(o.id, o);
+				for (const o of findWriteScopeOwners(runtime, agent.name, task, originalCwd, runId, startOptions.scopeTask)) if (!merged.has(o.id)) merged.set(o.id, o);
 				owners = writeOwnersToWait(runtime, [...merged.values()], ownWt);
 				if (!owners.length) { thread.waitingFor = undefined; return isCurrent() && !sig.aborted; }
 				waitedForOwners = true; setWaiting(owners);
@@ -236,7 +235,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 					if (activeRoute.error) throw new Error(activeRoute.error);
 					thread.thinkingLevel = activeRoute.thinkingLevel; monitor.setModel(runId, activeRoute.agent.model); monitor.setThinking(runId, activeRoute.thinkingLevel);
 					let launchAgent = worktree ? withWorktreeSystemPrompt(activeRoute.agent, worktree) : activeRoute.agent;
-					launchAgent = { ...launchAgent, systemPrompt: `${launchAgent.systemPrompt.trimEnd()}\n\nCommunication: You are run #${runId}. Use \`subagent_message\` directly (never inside a script tool) to message \`"main"\` for direction or blockers, list \`"peers"\`, or message a live sibling \`"#<id>"\`.` };
+					launchAgent = { ...launchAgent, systemPrompt: `${launchAgent.systemPrompt.trimEnd()}\n\nCommunication: You are run #${runId}. Your final response returns to main automatically (never send it via \`subagent_message\`). Use \`subagent_message\` directly (never inside a script tool) only to list \`"peers"\`, coordinate with a live sibling \`"#<id>"\`, or ask \`"main"\` for direction while continuing other safe work (if completely blocked, stop and return instead).` };
 					result = await runWorker({
 						defaultCwd: executionCwd, agent: launchAgent, resolveAgentBeforeLaunch: (c) => resolveAgentTools(c, runtime.getActiveTools(), runtime.getToolInfos()),
 						toolInfos: runtime.getToolInfos(), agentName, task, stdinText: startOptions.stdinText, cwd: executionCwd, thinkingLevel: activeRoute.thinkingLevel,
@@ -298,6 +297,6 @@ export function createDispatchCore(runtime: SubagentRuntime): DispatchCore {
 		else monitor.setActivity(runId, e.kind === "thinking" ? "thinking" : "responding");
 	};
 	const startBackground = createBackgroundDispatcher({ runtime, finishRun, makeLiveHandler, getEnvironment: () => { if (!environment) throw new Error("pi-subagents dispatch environment is not ready yet."); return environment; } });
-		// The scheduler takes the slot limit of the settings this dispatch runs with.
-		return { setEnvironment: (n) => { environment = n; runtime.backgroundQueue.setConcurrency(n.config.maxConcurrent); }, startBackground, finishRun, scheduleCleanup, trackCleanup, makeDetails: (mode) => (results) => ({ mode, results }) };
+	// The scheduler takes the slot limit of the settings this dispatch runs with.
+	return { setEnvironment: (n) => { environment = n; runtime.backgroundQueue.setConcurrency(n.config.maxConcurrent); }, startBackground, finishRun, scheduleCleanup, trackCleanup, makeDetails: (mode) => (results) => ({ mode, results }) };
 }

@@ -11,8 +11,8 @@ import {
 
 export type IsolationMode = "shared" | "worktree";
 export type WorktreeFinalizationStatus = "integrated" | "no_changes" | "retained";
-export interface CommandRunOptions { cwd: string; timeoutMs?: number; maxOutputBytes?: number; env?: Record<string, string | undefined>; signal?: AbortSignal }
-export interface CommandResult { code: number; stdout: Buffer; stderr: Buffer }
+interface CommandRunOptions { cwd: string; timeoutMs?: number; maxOutputBytes?: number; env?: Record<string, string | undefined>; signal?: AbortSignal }
+interface CommandResult { code: number; stdout: Buffer; stderr: Buffer }
 export type CommandRunner = (command: string, args: readonly string[], options: CommandRunOptions) => Promise<CommandResult>;
 export interface WorktreeFinalization { status: WorktreeFinalizationStatus; integrated: boolean; hadChanges: boolean; worktreePath?: string; patchPath?: string; error?: string }
 export interface WorktreeIsolation {
@@ -205,10 +205,12 @@ export async function createWorktreeIsolation(cwd: string, options: { runner?: C
 		const finalizeOnce = async (): Promise<WorktreeFinalization> => {
 			let hadChanges = false, integrated = false;
 			try {
-				await runGit(runner, worktreePath, ["-c", "core.safecrlf=false", "add", "-N", "--", "."], `Collecting untracked files in isolated worktree ${worktreePath}`);
-				const diff = await runGit(runner, worktreePath, ["-c", "diff.suppressBlankEmpty=false", "-c", "diff.ignoreSubmodules=none", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--no-relative", "--submodule=short", "-O/dev/null", "-U3", head, "--"], `Collecting isolated changes from ${worktreePath}`);
-				if ((hadChanges = diff.stdout.length > 0)) await writeFileAtomically(patchPath, diff.stdout);
+				// Linked worktrees share the main repository's .git/objects; serialize `git add -N` and diff generation under
+				// the repo lock so concurrent worktrees on Windows never race writing shared loose objects (e.g. the empty blob).
 				const err = await withRepoLock(t.originalRoot, async () => {
+					await runGit(runner, worktreePath, ["-c", "core.safecrlf=false", "add", "-N", "--", "."], `Collecting untracked files in isolated worktree ${worktreePath}`);
+					const diff = await runGit(runner, worktreePath, ["-c", "diff.suppressBlankEmpty=false", "-c", "diff.ignoreSubmodules=none", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--no-relative", "--submodule=short", "-O/dev/null", "-U3", head, "--"], `Collecting isolated changes from ${worktreePath}`);
+					if ((hadChanges = diff.stdout.length > 0)) await writeFileAtomically(patchPath, diff.stdout);
 					if (hadChanges) {
 						const idx = resolve(t.originalRoot, (await runGit(runner, t.originalRoot, ["rev-parse", "--git-path", "index"], `Resolving index path for ${t.originalRoot}`)).stdout.toString("utf8").trim());
 						const directArgs = ["-c", "apply.ignoreWhitespace=no", "apply", "--binary", "--whitespace=nowarn", patchPath];

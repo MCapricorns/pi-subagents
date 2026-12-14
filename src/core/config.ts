@@ -23,7 +23,7 @@ export const CURRENT_MAIN_MODEL = "__current_main_model__", FOLLOW_WORKER_MODEL 
 export const LEGACY_VERIFIER_FOLLOW_MAIN = "main";
 
 /** `thinking` omitted (verifier only) means "this model's strongest level", re-evaluated whenever the model changes. */
-export type RoleSettings = { model?: string; thinking?: ThinkingLevel };
+type RoleSettings = { model?: string; thinking?: ThinkingLevel };
 /** `verifier.model` also accepts the picker alias `FOLLOW_WORKER_MODEL` (default: Worker's model at its strongest thinking). `maxConcurrent` is the dispatch slot limit in effect. */
 export type SubagentsConfig = { version: typeof CONFIG_VERSION; maxConcurrent: number } & Record<AgentName, RoleSettings>;
 /** How `initializeConfig` changed the file. An older release's file is `upgraded` in place, keeping every setting this release still reads, and that is never announced. */
@@ -32,7 +32,7 @@ export type ModelContext = Pick<ExtensionContext, "model" | "modelRegistry" | "s
 export interface ModelPickerItem { value: string; label: string; saved?: boolean }
 export interface AgentModelRouteInput { selectedRef?: string; mainRef?: string; availableRefs?: readonly string[] }
 export interface ResolvedAgentModelRoute { primaryRef?: string; unavailableSelectedRef?: string }
-export interface ResolvedRoleModel { ref?: string; unavailableSelectedRef?: string; model?: Model<Api>; thinkingLevel: ThinkingLevel }
+interface ResolvedRoleModel { ref?: string; unavailableSelectedRef?: string; model?: Model<Api>; thinkingLevel: ThinkingLevel }
 
 const DEFAULT_AGENT_SETTINGS: Readonly<RoleSettings> = Object.freeze({ thinking: DEFAULT_THINKING_LEVEL });
 const DEFAULT_VERIFIER_SETTINGS: Readonly<RoleSettings> = Object.freeze({ model: FOLLOW_WORKER_MODEL });
@@ -45,6 +45,7 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 const isCurrent = (v: unknown): v is Record<string, unknown> => isObj(v) && v.version === CONFIG_VERSION;
 /** Written by an older release: no version number, or one below the current schema. A non-object file, a malformed version, or a newer one is not older; it is reported and never rewritten. */
 const isOlder = (v: unknown): v is Record<string, unknown> => isObj(v) && (v.version === undefined || (typeof v.version === "number" && v.version < CONFIG_VERSION));
+export const isAgentName = (v: unknown): v is AgentName => typeof v === "string" && (BUILTIN_AGENT_NAMES as readonly string[]).includes(v);
 export const isThinkingLevel = (v: unknown): v is ThinkingLevel => typeof v === "string" && (THINKING_LEVELS as readonly string[]).includes(v);
 /** A whole number of slots from 1 up to MAX_CONCURRENT_SUBAGENTS_LIMIT, which clamps larger values; anything else means the default. */
 const parseMaxConcurrent = (v: unknown): number => typeof v === "number" && Number.isInteger(v) && v >= 1 ? Math.min(v, MAX_CONCURRENT_SUBAGENTS_LIMIT) : DEFAULT_MAX_CONCURRENT_SUBAGENTS;
@@ -163,36 +164,37 @@ export function resolveAgentModelRoute(input: AgentModelRouteInput): ResolvedAge
 export const supportedThinkingLevels = (m?: Model<Api>): ThinkingLevel[] => (m ? (getSupportedThinkingLevels(m) as ThinkingLevel[]) : []);
 export const strongestThinkingLevel = (m?: Model<Api>): ThinkingLevel => (m ? (clampThinkingLevel(m, "max") as ThinkingLevel) : "max");
 const clampThinking = (m: Model<Api> | undefined, t: ThinkingLevel): ThinkingLevel => (m ? (clampThinkingLevel(m, t) as ThinkingLevel) : t);
+/** Effective thinking level when `role` runs on `model`, applying an optional `override` and clamping to `model`'s capabilities. */
+export const effectiveRoleThinking = (config: SubagentsConfig, role: AgentName, m?: Model<Api>, override?: ThinkingLevel): ThinkingLevel =>
+	clampThinking(m, override ?? config[role].thinking ?? (role === "verifier" ? strongestThinkingLevel(m) : DEFAULT_THINKING_LEVEL));
 
 /** Resolve one role's model. `verifier` follows Worker when its model is the picker alias; the others follow main when `model` is unset. */
 export function resolveRoleModel(config: SubagentsConfig, role: AgentName, ctx: ModelContext, models = availableModelsInScope(ctx)): ResolvedRoleModel {
 	const s = config[role];
 	if (role === "verifier" && s.model === FOLLOW_WORKER_MODEL) {
 		const w = resolveRoleModel(config, "worker", ctx, models);
-		return { ...w, thinkingLevel: w.unavailableSelectedRef ? (s.thinking ?? "max") : s.thinking ? clampThinking(w.model, s.thinking) : strongestThinkingLevel(w.model) };
+		return { ...w, thinkingLevel: effectiveRoleThinking(config, "verifier", w.unavailableSelectedRef ? undefined : w.model) };
 	}
 	// `"main"` is the legacy spelling of follow-main kept for existing config files; it is not a provider/id reference.
 	const selectedRef = role === "verifier" && s.model === LEGACY_VERIFIER_FOLLOW_MAIN ? undefined : s.model;
 	const route = resolveAgentModelRoute({ selectedRef, mainRef: currentModelRef(ctx), availableRefs: models.map(modelRef) });
 	const model = route.unavailableSelectedRef ? undefined : selectedRef ? findModelByRef(models, route.primaryRef) : ctx.model;
-	const thinkingLevel = s.thinking ?? (role === "verifier" ? strongestThinkingLevel(model) : DEFAULT_THINKING_LEVEL);
-	return { ref: route.primaryRef, ...(route.unavailableSelectedRef ? { unavailableSelectedRef: route.unavailableSelectedRef } : {}), model, thinkingLevel: route.unavailableSelectedRef ? thinkingLevel : clampThinking(model, thinkingLevel) };
+	return { ref: route.primaryRef, ...(route.unavailableSelectedRef ? { unavailableSelectedRef: route.unavailableSelectedRef } : {}), model, thinkingLevel: effectiveRoleThinking(config, role, model) };
 }
 export function resolveDispatchModelRoute<T extends { name: string; model?: string }>(
 	agent: T, config: SubagentsConfig, ctx: ModelContext, override?: { model?: string; thinking?: ThinkingLevel },
 ): { agent: T; error?: string; thinkingLevel: ThinkingLevel } {
-	if (!(BUILTIN_AGENT_NAMES as readonly string[]).includes(agent.name)) throw new Error(`Unknown subagent role: ${agent.name}`);
+	if (!isAgentName(agent.name)) throw new Error(`Unknown subagent role: ${agent.name}`);
 	const unavailMsg = (ref: string) => `${agent.name} model ${ref} is unavailable in this session. Dispatch paused; ${unavailableModelHint(ref, ctx)} No main-model ${agent.name} was started.`;
 	const ov = cleanRef(override?.model);
 	if (ov) {
-			// An explicit picker pick may use the main model even when /scoped-models hides it from the registry scope.
+		// An explicit picker pick may use the main model even when /scoped-models hides it from the registry scope.
 		const found = findModelByRef(availableModelsInScope(ctx), ov) ?? (ov === currentModelRef(ctx) ? ctx.model : undefined);
-		// With no saved or picked level, a pinned model runs at its strongest thinking for the verifier and the default level otherwise.
-		const pref = override?.thinking ?? config[agent.name as AgentName].thinking ?? (agent.name === "verifier" ? strongestThinkingLevel(found) : DEFAULT_THINKING_LEVEL);
-		return found ? { agent: { ...agent, model: modelRef(found) }, thinkingLevel: clampThinking(found, pref) } : { agent: { ...agent, model: ov }, thinkingLevel: pref, error: unavailMsg(ov) };
+		const thinkingLevel = effectiveRoleThinking(config, agent.name, found, override?.thinking);
+		return found ? { agent: { ...agent, model: modelRef(found) }, thinkingLevel } : { agent: { ...agent, model: ov }, thinkingLevel, error: unavailMsg(ov) };
 	}
-	const r = resolveRoleModel(config, agent.name as AgentName, ctx);
-	return { agent: { ...agent, model: r.ref }, thinkingLevel: !r.unavailableSelectedRef && override?.thinking ? clampThinking(r.model, override.thinking) : r.thinkingLevel, ...(r.unavailableSelectedRef ? { error: unavailMsg(r.unavailableSelectedRef) } : {}) };
+	const r = resolveRoleModel(config, agent.name, ctx);
+	return { agent: { ...agent, model: r.ref }, thinkingLevel: r.thinkingLevel, ...(r.unavailableSelectedRef ? { error: unavailMsg(r.unavailableSelectedRef) } : {}) };
 }
 /** Picker entries for one role: Follow main (every role), Follow worker (verifier only), then every in-scope model with the saved one ranked first. */
 export function buildModelPickerItems(o: { models: readonly Pick<Model<Api>, "provider" | "id" | "name">[]; configuredRef?: string; mainRef?: string; followWorker?: { workerRef?: string; selected: boolean } }): ModelPickerItem[] {
@@ -210,6 +212,15 @@ export function buildModelPickerItems(o: { models: readonly Pick<Model<Api>, "pr
 		items.push({ value: ref, label: ref + (tags.length ? " · " + tags.join(" · ") : ""), saved: ref === cfgRef });
 	}
 	return items;
+}
+/** Picker items for one configured role (treating both `FOLLOW_WORKER_MODEL` and `LEGACY_VERIFIER_FOLLOW_MAIN` as follow aliases rather than pinned refs). */
+export function buildRoleModelPickerItems(config: SubagentsConfig, role: AgentName, ctx: ModelContext, models = availableModelsInScope(ctx)): ModelPickerItem[] {
+	const raw = config[role].model, isV = role === "verifier";
+	const configuredRef = raw === FOLLOW_WORKER_MODEL || (isV && raw === LEGACY_VERIFIER_FOLLOW_MAIN) ? undefined : raw;
+	return buildModelPickerItems({
+		models, configuredRef, mainRef: currentModelRef(ctx),
+		...(isV ? { followWorker: { workerRef: resolveRoleModel(config, "worker", ctx, models).ref, selected: raw === FOLLOW_WORKER_MODEL } } : {}),
+	});
 }
 export function describeRoleModels(config: SubagentsConfig, ctx: ModelContext, models = availableModelsInScope(ctx)): Array<{ role: AgentName; text: string; unavailable: boolean; unavailableRef?: string; inherited?: boolean }> {
 	return BUILTIN_AGENT_NAMES.map((role) => {

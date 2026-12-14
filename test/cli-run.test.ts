@@ -98,15 +98,16 @@ describe("child launch arguments", () => {
 		// `--tools` filters MCP tools once an entry names one.
 		assert.equal(valueOf(named, "--exclude-tools"), "subagent,subagent_status,subagent_message");
 
-		// Read-only roles (researcher, verifier) get the shell-free git_read tool and never see a delegation tool.
+		// Read-only roles (researcher, verifier) receive only approved read-only tools plus the bridged child subagent_message tool.
 		for (const role of ["researcher", "verifier"]) {
 			const readOnlyChild = buildChildLaunchArgs({
 				...base,
-				agent: { tools: ["read", "grep", "git_read"] },
-				extraExtensions: ["/ext/researcher-git-extension.ts"],
+				agent: { tools: ["read", "grep", "subagent_message"] },
+				extraExtensions: ["/ext/child-messaging.ts"],
+				extraToolNames: ["subagent_message"],
 			});
-			assert.equal(valueOf(readOnlyChild, "--tools"), "read,grep,git_read", `${role} keeps only its read-only tools`);
-			assert.equal(valueOf(readOnlyChild, "--exclude-tools"), "subagent,subagent_status,subagent_message,mcp__*");
+			assert.equal(valueOf(readOnlyChild, "--tools"), "read,grep,subagent_message", `${role} keeps only its read-only and child-bridge tools`);
+			assert.equal(valueOf(readOnlyChild, "--exclude-tools"), "subagent,subagent_status,mcp__*");
 		}
 	});
 

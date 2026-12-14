@@ -18,11 +18,11 @@ export interface SingleResult {
 	integrationApplied?: boolean; integrationError?: string; integrationWorktreePath?: string; integrationPatchPath?: string;
 }
 export interface SubagentDetails { mode: "single" | "parallel"; results: SingleResult[]; awaited?: boolean; backgroundIds?: number[] }
-export type RunStatus = "queued" | "running" | "interrupting" | "done" | "failed";
+type RunStatus = "queued" | "running" | "interrupting" | "done" | "failed";
 export type RunIconStatus = RunStatus | "inactive";
-export type RunIntegrationStatus = "pending" | "finalizing" | WorktreeFinalizationStatus;
+type RunIntegrationStatus = "pending" | "finalizing" | WorktreeFinalizationStatus;
 export interface RunView {
-	id: number; agent: string; task: string; label?: string; explicitLabel?: boolean; cwd?: string;
+	id: number; agent: string; task: string; label?: string; cwd?: string;
 	model?: string; thinking?: string; isolation?: IsolationMode; integrationStatus?: RunIntegrationStatus; integrationApplied?: boolean;
 	status: RunStatus; usage: UsageStats; activity?: string; recentActivity?: string[];
 	startedAt?: number; activeSince?: number; elapsedMs: number; endedAt?: number;
@@ -176,13 +176,13 @@ export function runLabel(task: string, o: { maxWidth?: number; cwd?: string; edg
 	const text = frag?.text ?? src;
 	return visibleWidth(text) <= maxW ? text : frag ? shrinkRunLabel(text, maxW) : truncateHeadTail(text, maxW);
 }
-export function resolveRunLabels(items: readonly { task: string; explicitLabel?: string; cwd?: string }[], o: { maxWidth?: number; preview?: boolean } = {}): string[] {
+export function resolveRunLabels(items: readonly { task: string; cwd?: string }[], o: { maxWidth?: number; preview?: boolean } = {}): string[] {
 	const maxW = Math.max(1, o.maxWidth ?? 32), preview = o.preview === true;
 	const edges = !preview && items.length > 1 ? sharedEdges(items.map((i) => firstLine(i.task) || oneLine(i.task))) : undefined;
-	const labels = items.map((i) => i.explicitLabel?.trim() || (preview ? formatTaskSummary(i.task, maxW, true, i.cwd) : runLabel(i.task, { maxWidth: maxW, cwd: i.cwd, edges })));
+	const labels = items.map((i) => (preview ? formatTaskSummary(i.task, maxW, true, i.cwd) : runLabel(i.task, { maxWidth: maxW, cwd: i.cwd, edges })));
 	for (let pass = 0; pass < 4; pass++) {
 		const groups = new Map<string, number[]>();
-		labels.forEach((l, i) => { if (l && !items[i]!.explicitLabel?.trim()) groups.set(l.toLowerCase(), [...(groups.get(l.toLowerCase()) ?? []), i]); });
+		labels.forEach((l, i) => { if (l) groups.set(l.toLowerCase(), [...(groups.get(l.toLowerCase()) ?? []), i]); });
 		let changed = false;
 		const setL = (i: number, next: string) => { if (labels[i] !== next) { labels[i] = next; changed = true; } };
 		for (const g of groups.values()) {
@@ -217,8 +217,8 @@ const formatUsageCompact = (u: UsageStats): string => [formatUsageTokens(u), u.c
 export const formatUsage = (u: UsageStats): string => [u.turns ? `${u.turns} turn${u.turns > 1 ? "s" : ""}` : undefined, formatUsageCompact(u)].filter(Boolean).join(" ");
 const hasUsage = (u?: UsageStats): boolean => Boolean(u && (u.turns > 0 || u.input > 0 || u.output > 0 || u.cacheRead > 0 || u.cacheWrite > 0 || u.cost > 0));
 interface RoleSpendRow { role: string; model?: string; runs: number; usage: UsageStats }
-export interface RoleSpendSummary { rows: RoleSpendRow[]; total: UsageStats; compact: string }
-export function summarizeRoleSpend(entries: ReadonlyArray<{ role: string; model?: string; usage?: UsageStats }>): RoleSpendSummary {
+/** One-line spend ledger grouped by role and model, with a total when more than one group spent anything; empty when nothing did. */
+export function summarizeRoleSpend(entries: ReadonlyArray<{ role: string; model?: string; usage?: UsageStats }>): string {
 	const byKey = new Map<string, RoleSpendRow>(), allUsage: UsageStats[] = [];
 	for (const e of entries) {
 		if (!hasUsage(e.usage)) continue;
@@ -230,11 +230,9 @@ export function summarizeRoleSpend(entries: ReadonlyArray<{ role: string; model?
 		allUsage.push(e.usage!);
 	}
 	const rows = [...byKey.values()].sort((a, b) => b.usage.cost - a.usage.cost || a.role.localeCompare(b.role));
-	const total = sumUsage(allUsage);
 	const parts = rows.map((r) => `${r.role}${r.model ? ` (${r.model})` : ""}: ${plural(r.runs, "run")}, ${formatUsage(r.usage)}`);
-	const totalStr = rows.length > 1 ? formatUsageCompact(total) : "";
-	const compact = parts.length ? `${parts.join(" · ")}${totalStr ? ` | total ${totalStr}` : ""}` : "";
-	return { rows, total, compact };
+	const totalStr = rows.length > 1 ? formatUsageCompact(sumUsage(allUsage)) : "";
+	return parts.length ? `${parts.join(" · ")}${totalStr ? ` | total ${totalStr}` : ""}` : "";
 }
 export function sumUsage(parts: readonly UsageStats[]): UsageStats {
 	const t = emptyUsage();
@@ -312,11 +310,11 @@ export class MonitorStore {
 	private nextId = 1;
 	private subs = new Set<() => void>();
 	beginTurn(): void { const n = this.runs.filter((r) => isRunActiveStatus(r.status)); if (n.length !== this.runs.length) { this.runs = n; this.notify(); } }
-	addRun(agent: string, task: string, model?: string, thinking?: string, isolation?: IsolationMode, o?: { label?: string; cwd?: string }): number {
-		const id = this.nextId++, explicit = o?.label?.trim();
-		this.runs.push({ id, agent, task, label: explicit ?? "", ...(explicit ? { explicitLabel: true } : {}), ...(o?.cwd ? { cwd: o.cwd } : {}), model, thinking, status: "queued", usage: emptyUsage(), elapsedMs: 0, ...(isolation ? { isolation, integrationStatus: isolation === "worktree" ? "pending" : undefined } : {}) });
-		const labels = resolveRunLabels(this.runs.map((r) => ({ task: r.task, ...(r.explicitLabel ? { explicitLabel: r.label } : {}), ...(r.cwd ? { cwd: r.cwd } : {}) })));
-		this.runs.forEach((r, i) => { if (!r.explicitLabel) r.label = labels[i] ?? ""; });
+	addRun(agent: string, task: string, model?: string, thinking?: string, isolation?: IsolationMode, o?: { cwd?: string }): number {
+		const id = this.nextId++;
+		this.runs.push({ id, agent, task, label: "", ...(o?.cwd ? { cwd: o.cwd } : {}), model, thinking, status: "queued", usage: emptyUsage(), elapsedMs: 0, ...(isolation ? { isolation, integrationStatus: isolation === "worktree" ? "pending" : undefined } : {}) });
+		const labels = resolveRunLabels(this.runs.map((r) => ({ task: r.task, ...(r.cwd ? { cwd: r.cwd } : {}) })));
+		this.runs.forEach((r, i) => { r.label = labels[i] ?? ""; });
 		this.notify();
 		return id;
 	}
@@ -350,7 +348,7 @@ export class MonitorStore {
 	clear(): void { if (this.runs.length) { this.runs = []; this.notify(); } }
 	removeRun(id: number): RunView | undefined { const i = this.runs.findIndex((r) => r.id === id); if (i === -1) return undefined; const [run] = this.runs.splice(i, 1); this.notify(); return run; }
 	/** Wakes subscribers after thread-only data changes (a run's message log); it notifies even when the run already left the store, because panels merge store rows with live threads. */
-	touch(_id: number): void { this.notify(); }
+	touch(): void { this.notify(); }
 	subscribe(cb: () => void): () => void { this.subs.add(cb); return () => { this.subs.delete(cb); }; }
 	summarize(r: RunView): string { return [r.agent, r.label, r.model, r.thinking && `thinking ${r.thinking}`, r.isolation === "worktree" && formatWorktreeStatus(r.integrationStatus, r.integrationApplied), formatUsageCompact(r.usage), formatElapsed(r)].filter(Boolean).join(" · "); }
 	private mutate(id: number, fn: (r: RunView) => boolean | void): void { const r = this.findRun(id); if (r && fn(r) !== false) this.notify(); }

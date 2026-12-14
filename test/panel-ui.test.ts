@@ -152,7 +152,7 @@ describe("SubagentsPanelComponent — normal mode", () => {
 		assert.ok(renders > 0);
 	});
 
-	it("notifies compact summary in non-TUI mode", async () => {
+	it("stays silent and opens nothing in non-TUI mode", async () => {
 		const notes: string[] = [];
 		const ctx = {
 			mode: "print",
@@ -164,9 +164,7 @@ describe("SubagentsPanelComponent — normal mode", () => {
 });
 
 describe("SubagentsPanelComponent — model picker", () => {
-	it("Enter opens the model list; picking one continues a completed run, steers a live one, or starts a new one", async (t) => {
-		const dir = await mkdtemp(join(tmpdir(), "pi-panel-ui-picker-"));
-		t.after(() => rm(dir, { recursive: true, force: true }));
+	it("Enter opens the model list; picking one continues a completed run, steers a live one, or starts a new one", (t) => {
 		const store = new MonitorStore();
 		const live = store.addRun("researcher", "Map auth routing", "fixture/main", "medium", "shared");
 		store.setStatus(live, "running");
@@ -224,9 +222,7 @@ describe("SubagentsPanelComponent — model picker", () => {
 		assert.deepEqual(calls[2], { stop: live });
 	});
 
-	it("starts a new worker run when no run exists", async (t) => {
-		const dir = await mkdtemp(join(tmpdir(), "pi-panel-ui-new-"));
-		t.after(() => rm(dir, { recursive: true, force: true }));
+	it("starts a new worker run when no run exists", (t) => {
 		const { calls, actions } = recorder();
 		const panel = new SubagentsPanelComponent({ threads: new Map() }, { requestRender: () => undefined } as unknown as TUI, plainTheme, mockKeys, () => undefined, new MonitorStore(), actions);
 		t.after(() => panel.dispose());
@@ -237,6 +233,53 @@ describe("SubagentsPanelComponent — model picker", () => {
 		panel.handleInput("g"); panel.handleInput("o");
 		panel.handleInput("\r");
 		assert.deepEqual(calls, [{ agent: "worker", task: "go" }]);
+	});
+
+	it("types j and k into model search, handles multi-chunk paste in composer, and drops stale runId if a run fails mid-picker", async (t) => {
+		const calls: Array<Record<string, unknown>> = [];
+		const actions: SubagentsPanelActions = {
+			listModels: () => [
+				{ value: "default", label: "Follow main (now fixture/main)", thinking: ["medium"] },
+				{ value: "moonshot/kimi-k2", label: "moonshot/kimi-k2", thinking: ["high"] },
+				{ value: "x/proj-j1", label: "x/proj-j1", thinking: ["medium"] },
+			],
+			dispatch: async (input) => { calls.push({ ...input }); return "ok"; },
+			stopRun: async () => "stopped",
+		};
+		const store = new MonitorStore();
+		const id = store.addRun("researcher", "Audit auth", "fixture/main", "medium", "shared");
+		store.setStatus(id, "running");
+		const thread = makeThread({ id, agentName: "researcher", task: "Audit auth", state: "running" });
+		const panel = new SubagentsPanelComponent({ threads: new Map([[id, thread]]) }, { requestRender: () => undefined } as unknown as TUI, plainTheme, mockKeys, () => undefined, store, actions);
+		t.after(() => panel.dispose());
+
+		// 1. Typing "k" and "j" filters models instead of triggering vim up/down navigation.
+		panel.handleInput("m");
+		for (const ch of "kimi") panel.handleInput(ch);
+		assert.match(panel.render(80).join("\n"), /moonshot\/kimi-k2.*1\/1/su);
+		for (let i = 0; i < 4; i++) panel.handleInput("\x7f");
+		for (const ch of "proj-j1") panel.handleInput(ch);
+		assert.match(panel.render(80).join("\n"), /x\/proj-j1.*1\/1/su);
+
+		// 2. If the focused run fails while the picker is open, confirming starts a new researcher run (without the failed runId).
+		thread.state = "failed";
+		store.setStatus(id, "failed");
+		assert.match(panel.render(80).join("\n"), /new researcher run/u);
+		panel.handleInput("\r");
+
+		// 3. Multi-chunk bracketed paste (with embedded \r and split \x1b[201~) in the composer does not submit prematurely.
+		panel.handleInput("\x1b[200~first");
+		panel.handleInput("\r");
+		panel.handleInput("second\x1b[20");
+		panel.handleInput("1~");
+		assert.equal(calls.length, 0, "embedded newline inside bracketed paste must not submit the composer");
+		panel.handleInput("\r");
+		await new Promise((r) => setImmediate(r));
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0]!.runId, undefined, "a failed run must not carry its stale runId into a new-run dispatch");
+		assert.equal(calls[0]!.agent, "researcher", "starting from a failed researcher keeps the researcher role");
+		assert.equal(calls[0]!.model, "x/proj-j1");
+		assert.match(String(calls[0]!.task), /first.*second/su);
 	});
 });
 
@@ -294,9 +337,7 @@ describe("SubagentsPanelComponent — message log", () => {
 	}
 	const at = (minute: number) => new Date(2026, 0, 2, 3, 4, minute).getTime(), stamp = (minute: number) => new Date(at(minute)).toTimeString().slice(0, 8);
 
-	it("shows each message under the task with time, state, and source, spells handled out, and counts messages on the run row", async (t) => {
-		const dir = await mkdtemp(join(tmpdir(), "pi-panel-ui-messages-"));
-		t.after(() => rm(dir, { recursive: true, force: true }));
+	it("shows each message under the task with time, state, and source, spells handled out, and counts messages on the run row", (t) => {
 		const store = new MonitorStore();
 		const id = store.addRun("worker", "Fix token cache", "fixture/main", "medium", "shared");
 		store.setStatus(id, "running"); store.recordToolStart(id, "read", "read src/cache.ts");
@@ -334,9 +375,7 @@ describe("SubagentsPanelComponent — message log", () => {
 		assert.doesNotMatch(detailText(panel, 110), /Messages/u);
 	});
 
-	it("colours delivered as success, queued and buffered as warning, handled and unconfirmed as dim, rejected and dropped as error", async (t) => {
-		const dir = await mkdtemp(join(tmpdir(), "pi-panel-ui-message-colors-"));
-		t.after(() => rm(dir, { recursive: true, force: true }));
+	it("colours delivered as success, queued and buffered as warning, handled and unconfirmed as dim, rejected and dropped as error", (t) => {
 		const store = new MonitorStore();
 		const id = store.addRun("worker", "Fix token cache", "fixture/main", "medium", "shared");
 		store.setStatus(id, "running");
@@ -357,7 +396,7 @@ describe("SubagentsPanelComponent — message log", () => {
 		const panel = new SubagentsPanelComponent({ threads: new Map() }, { requestRender: () => { renders++; } } as unknown as TUI, plainTheme, mockKeys, () => undefined, store);
 		try {
 			const before = renders;
-			store.touch(99);
+			store.touch();
 			assert.ok(renders > before, "touch notifies panel subscribers even for a run the store no longer lists");
 		} finally { panel.dispose(); }
 	});

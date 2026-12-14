@@ -58,9 +58,9 @@ Read-only roles re-filter their active tools inside the child process, so a stee
 | --- | --- |
 | `subagent({ agent, task })`<br/>`subagent({ tasks })` | Start one run or a batch of independent runs (up to `maxConcurrent`, default `8`). Optional `model` + `thinking` pin a single run; `isolation` (`"worktree"` \| `"shared"`) overrides defaults; `wait: true` blocks until the first run finishes in interactive mode (or all runs in print/JSON). |
 | `subagent_message({ id, message, context?, wait?, model?, thinking? })` | **Steer** a running or queued/starting run (starting messages buffer automatically), or **continue** a completed run in the same role and workspace (`context: "auto"` \| `"session"` \| `"summary"`). Optional `model` + `thinking` override a follow-up run's model. |
-| `subagent_status({ id? })` | List session runs or inspect one run's progress, failure, and retained result artifact. Results arrive automatically—no polling needed. |
+| `subagent_status({ id? })` | List session runs or inspect one run's progress, failure, observed last-steering state, and retained result artifact. Results arrive automatically—no polling needed. |
 
-Children also get a model-only `subagent_message({ to, message? })` over a nonce-authenticated RPC bridge (`"main"`, `"peers"`, or `"#<id>"`) for mid-run questions and sibling coordination.
+Children also get a model-only, non-blocking `subagent_message({ to, message? })` over a nonce-authenticated RPC bridge (`"main"`, `"peers"`, or `"#<id>"`) for mid-run direction and sibling coordination.
 
 A stable, prefix-cache-friendly prompt section teaches main the roles, when to stay in main, how to write briefs, and when to continue vs. start a new run.
 
@@ -74,7 +74,7 @@ A stable, prefix-cache-friendly prompt section teaches main the roles, when to s
 - **`Alt+S` panel:** centered overlay over the editor.
   - **Run list & spend ledger:** every session run with role/model token and cost totals, plus `✉` message counts (and any undelivered count). Model names show their final reference segment in full (or omit cleanly on narrow rows).
   - **`Enter` (details):** full model reference, usage, isolation & recovery paths, task brief, **observed message delivery log**, error details, colorized recovery-patch preview, and saved result output.
-  - **`m` (or `Enter` in details):** searchable model picker (role default first, then in-scope models). Continues a completed run, steers a live run, or starts a new run when none is selected.
+  - **`m` (or `Enter` in details):** searchable model picker (pre-focused on the role's current setting with its effective thinking level, plus `Follow main`, `Follow worker` for `verifier`, and in-scope models). Continues a completed run, steers a live run, or starts a new run when none is addressable.
   - **`x` twice:** stops the focused active run.
   - **Navigation:** `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `g`/`G`; `Esc`/`Backspace`/`q` back, `Esc`/`q` close.
 - **Observed message delivery:** every post-brief message (via `subagent_message`, `@#id`, `Alt+S`, or a sibling) is logged (up to 4 KiB each, newest 50 kept) with its observed state: `delivered` (echoed by the child or accepted in the initial prompt), `queued` / `buffered`, `handled` (consumed by a child input hook before reaching the model), `unconfirmed`, `rejected`, or `dropped`.
@@ -102,7 +102,7 @@ A stable, prefix-cache-friendly prompt section teaches main the roles, when to s
 
 ## Git worktree isolation & fail-closed storage
 
-- **Automatic Git worktrees:** workers snapshot your checkout—including uncommitted edits and untracked files—into a detached temporary worktree (falling back to shared checkout when no Git repo or committed `HEAD` exists). On completion, patches apply per-repo via atomic `git apply --check` + `git apply`, falling back to `--3way` only on conflict; failed merges retain the patch and worktree and surface at startup and in `Alt+S`.
+- **Automatic Git worktrees:** workers snapshot your checkout—including uncommitted edits and untracked files—into a detached temporary worktree (falling back to shared checkout when no Git repo or committed `HEAD` exists, including runs started from `Alt+S`). On completion, untracked staging, diffing, and patch application run under a per-repo lock via atomic `git apply --check` + `git apply`, falling back to `--3way` only on conflict; failed merges retain the patch and worktree and surface at startup and in `Alt+S`.
 - **Git config hardening:** parent Git calls neutralize `core.fsmonitor`, `core.hooksPath`, `diff.external`, and `merge.default=text` while skipping optional locks, preventing a child from planting repo-config hooks or drivers in the parent. (Defense in depth, not a sandbox; checkout filters like Git LFS remain honored.)
 - **Config-only `~/.pi/agent/`:** all ephemeral state (`sessions/`, `results/`, `tmp/`, `worktrees/`, recovery manifest) lives under `<tmpdir>/ferris-pi-subagents-<scope>/`.
 - **Automatic fail-closed cleanup:** runs at session start, after runs settle, and on prompts (at most once every 5 minutes), reclaiming settled sessions after 30 minutes (or earlier past 256 MB/project or 512 MB total), recovery records after 14 days, and idle project roots after 24 hours. Storage roots are verified via non-symlink + UID checks; an unreadable recovery manifest aborts all deletions in that pass.

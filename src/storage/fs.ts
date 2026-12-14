@@ -22,8 +22,8 @@ const LOCK_TIMEOUT_MS = 15_000, EMPTY_LOCK_MAX_AGE_MS = 60_000, BOOT_TOLERANCE_M
 const RESULT_MAX_AGE_MS = 86_400_000, RESULT_MAX_FILES = 100, RESULT_MAX_BYTES = 32 * 1024 * 1024;
 
 export interface DirectoryOccupancyLock { readonly lockPath: string; release(): void }
-export interface TempOwner { pid: number; createdAt: number; bootId?: number }
-export interface SweepOptions { now?: number; keep?: (path: string) => boolean }
+interface TempOwner { pid: number; createdAt: number; bootId?: number }
+interface SweepOptions { now?: number; keep?: (path: string) => boolean }
 
 export const ignore = () => undefined;
 const ensureParent = (p: string) => mkdir(dirname(p), { recursive: true, mode: 0o700 });

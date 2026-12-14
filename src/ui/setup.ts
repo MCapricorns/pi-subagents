@@ -2,10 +2,42 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionCommandContext, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Input, fuzzyFilter, truncateToWidth, visibleWidth, type Component, type Focusable, type KeybindingsManager, type TUI } from "@earendil-works/pi-tui";
-import { BUILTIN_AGENT_NAMES, CURRENT_MAIN_MODEL, DEFAULT_THINKING_LEVEL, FOLLOW_WORKER_MODEL, LEGACY_VERIFIER_FOLLOW_MAIN, availableModelsInScope, buildModelPickerItems, currentModelRef, defaultRoleSettings, getConfigPath, initializeConfig, loadConfig, resolveRoleModel, strongestThinkingLevel, supportedThinkingLevels, updateConfig, type AgentName, type ConfigInitialization, type ModelPickerItem, type SubagentsConfig, type ThinkingLevel } from "../core/config.ts";
+import { BUILTIN_AGENT_NAMES, CURRENT_MAIN_MODEL, DEFAULT_THINKING_LEVEL, FOLLOW_WORKER_MODEL, LEGACY_VERIFIER_FOLLOW_MAIN, availableModelsInScope, buildRoleModelPickerItems, currentModelRef, defaultRoleSettings, getConfigPath, initializeConfig, loadConfig, resolveRoleModel, strongestThinkingLevel, supportedThinkingLevels, updateConfig, type AgentName, type ConfigInitialization, type ModelPickerItem, type SubagentsConfig, type ThinkingLevel } from "../core/config.ts";
 import { errorMessage } from "../storage/fs.ts";
 
-const PAGE_SIZE = 10, PASTE_START = "\x1b[200~", PASTE_END = "\x1b[201~";
+export const PICKER_PAGE_SIZE = 10;
+const PASTE_START = "\x1b[200~", PASTE_END = "\x1b[201~";
+const suffixPrefix = (s: string, marker: string): string => {
+	for (let n = Math.min(s.length, marker.length - 1); n > 0; n--) if (s.endsWith(marker.slice(0, n))) return s.slice(-n);
+	return "";
+};
+/**
+ * Tracks bracketed paste across chunks (including split start/end markers) so Enter/Esc/navigation inside a paste
+ * feed the target `Input` instead of firing outer hotkeys, returning any trailing input after `\x1b[201~`.
+ */
+export function createPasteTracker(): (data: string, feed: (chunk: string) => void) => string | undefined {
+	let inPaste = false, tail = "";
+	return (data, feed) => {
+		let cur = data;
+		while (cur) {
+			if (!inPaste) {
+				const combined = tail + cur, s = combined.indexOf(PASTE_START);
+				if (s === -1) { tail = suffixPrefix(combined, PASTE_START); return cur; }
+				const prefixInCur = s - tail.length;
+				if (prefixInCur > 0) feed(cur.slice(0, prefixInCur));
+				cur = prefixInCur < 0 ? PASTE_START + cur.slice(prefixInCur + PASTE_START.length) : cur.slice(prefixInCur);
+				inPaste = true; tail = "";
+			}
+			const combinedEnd = tail + cur, e = combinedEnd.indexOf(PASTE_END);
+			if (e === -1) { tail = combinedEnd.slice(-(PASTE_END.length - 1)); feed(cur); return undefined; }
+			const endAfterInCur = e + PASTE_END.length - tail.length;
+			feed(cur.slice(0, endAfterInCur));
+			inPaste = false; tail = "";
+			cur = cur.slice(endAfterInCur);
+		}
+		return undefined;
+	};
+}
 const ROLE_TITLES: Record<AgentName, string> = { researcher: "Researcher", worker: "Worker", verifier: "Verifier" };
 const ROLE_DEFAULTS: Record<AgentName, string> = { researcher: "Follow main · medium", worker: "Follow main · medium", verifier: "Follow worker · strongest" };
 const THINKING_HINTS: Record<ThinkingLevel, string> = { off: "no reasoning tokens", minimal: "minimal reasoning", low: "light reasoning", medium: "balanced reasoning", high: "deep reasoning", xhigh: "extra-deep reasoning", max: "strongest reasoning" };
@@ -18,8 +50,8 @@ const INIT_ACTIONS: Record<Exclude<ConfigInitialization, "upgraded">, string> = 
 /** Searchable single-choice list used for picking a role's model. */
 export function promptSelectOne(ctx: Pick<ExtensionCommandContext, "ui">, title: string, hint: string, items: ModelPickerItem[]): Promise<string | undefined> {
 	return ctx.ui.custom<string | undefined>((tui: TUI, theme: Theme, keys: KeybindingsManager, done): Component & Focusable => {
-		let focused = false, cursor = Math.max(0, items.findIndex((item) => item.saved)), inPaste = false, filtered = items;
-		const search = new Input({ prompt: "Search: ", placeholder: "type to filter" });
+		let focused = false, cursor = Math.max(0, items.findIndex((item) => item.saved)), filtered = items;
+		const search = new Input({ prompt: "Search: ", placeholder: "type to filter" }), paste = createPasteTracker();
 		const feed = (data: string) => {
 			const before = search.getValue().trim();
 			search.handleInput(data);
@@ -33,8 +65,8 @@ export function promptSelectOne(ctx: Pick<ExtensionCommandContext, "ui">, title:
 				if (width <= 0) return [];
 				const dim = (t: string) => theme.fg("dim", t), fit = (l: string) => truncateToWidth(l, width, "…"), border = theme.fg("border", "─".repeat(width));
 				const lines = [border, fit(theme.fg("accent", theme.bold(title))), ...(hint ? [fit(dim(hint))] : []), ...search.render(width).map(fit)];
-				const start = Math.max(0, Math.min(cursor - Math.floor(PAGE_SIZE / 2), filtered.length - PAGE_SIZE));
-				const visible = filtered.slice(start, start + PAGE_SIZE);
+				const start = Math.max(0, Math.min(cursor - Math.floor(PICKER_PAGE_SIZE / 2), filtered.length - PICKER_PAGE_SIZE));
+				const visible = filtered.slice(start, start + PICKER_PAGE_SIZE);
 				if (!visible.length) lines.push(dim(fit("  No matches. Clear or change the search.")));
 				for (const [i, item] of visible.entries()) {
 					const suffix = item.saved && width - 2 - visibleWidth(" (current)") >= 6 ? " (current)" : "";
@@ -44,16 +76,16 @@ export function promptSelectOne(ctx: Pick<ExtensionCommandContext, "ui">, title:
 				return [...lines, fit(dim(`${filtered.length ? `${cursor + 1}/${filtered.length}` : "0/0"} · ↑↓ move · PgUp/PgDn page · Enter select · Esc back`)), border];
 			},
 			handleInput(data: string): void {
-				const s = data.lastIndexOf(PASTE_START), e = data.lastIndexOf(PASTE_END);
-				if (inPaste || s !== -1) { if (s > e) inPaste = true; else if (e !== -1) inPaste = false; feed(data); tui.requestRender(); return; }
+				const rem = paste(data, feed);
+				if (rem === undefined) { tui.requestRender(); return; }
 				const n = filtered.length;
-				if (keys.matches(data, "tui.select.cancel")) return done(undefined);
-				if (keys.matches(data, "tui.select.confirm")) { if (filtered[cursor]) done(filtered[cursor]!.value); return; }
-				if (keys.matches(data, "tui.select.up")) { if (n) cursor = (cursor - 1 + n) % n; }
-				else if (keys.matches(data, "tui.select.down")) { if (n) cursor = (cursor + 1) % n; }
-				else if (keys.matches(data, "tui.select.pageUp")) cursor = Math.max(0, cursor - PAGE_SIZE);
-				else if (keys.matches(data, "tui.select.pageDown")) cursor = Math.max(0, Math.min(n - 1, cursor + PAGE_SIZE));
-				else feed(data);
+				if (keys.matches(rem, "tui.select.cancel")) return done(undefined);
+				if (keys.matches(rem, "tui.select.confirm")) { if (filtered[cursor]) done(filtered[cursor]!.value); return; }
+				if (keys.matches(rem, "tui.select.up")) { if (n) cursor = (cursor - 1 + n) % n; }
+				else if (keys.matches(rem, "tui.select.down")) { if (n) cursor = (cursor + 1) % n; }
+				else if (keys.matches(rem, "tui.select.pageUp")) cursor = Math.max(0, cursor - PICKER_PAGE_SIZE);
+				else if (keys.matches(rem, "tui.select.pageDown")) cursor = Math.max(0, Math.min(n - 1, cursor + PICKER_PAGE_SIZE));
+				else feed(rem);
 				tui.requestRender();
 			},
 			invalidate() { search.invalidate(); },
@@ -84,15 +116,11 @@ async function editRole(role: AgentName, ctx: ExtensionContext, configPath: stri
 		if (!action || action === "back") return;
 		if (action === "reset") { await updateConfig(configPath, (n) => { n[role] = defaultRoleSettings(role); }); continue; }
 		if (action === "model") {
-			const mainRef = currentModelRef(ctx);
-			const configuredRef = isV ? (config.verifier.model !== FOLLOW_WORKER_MODEL ? config.verifier.model : undefined) : config[role].model;
 			const hint = !models.length
 				? `${info.unavailable ? `Saved model ${info.unavailable} is unavailable. ` : ""}No models are available in this session. Sign in with /login (or add an API key), or choose ${isV ? "Follow worker" : "Follow main"}.`
 				: info.unavailable ? `Saved model ${info.unavailable} is unavailable; choose another to resume ${title}.`
 				: isV ? "Follow worker uses Worker's model at its strongest thinking level (default)." : "Follow main uses whatever model the main window runs.";
-			const picked = await promptSelectOne(ctx, `${title} model`, hint, buildModelPickerItems({
-				models, configuredRef, mainRef, ...(isV ? { followWorker: { workerRef: resolveRoleModel(config, "worker", ctx, models).ref, selected: config.verifier.model === FOLLOW_WORKER_MODEL } } : {}),
-			}));
+			const picked = await promptSelectOne(ctx, `${title} model`, hint, buildRoleModelPickerItems(config, role, ctx, models));
 			if (picked !== undefined) await updateConfig(configPath, (n) => {
 				if (isV) n.verifier.model = picked === CURRENT_MAIN_MODEL ? LEGACY_VERIFIER_FOLLOW_MAIN : picked; else if (picked === CURRENT_MAIN_MODEL) delete n[role].model; else n[role].model = picked;
 			});

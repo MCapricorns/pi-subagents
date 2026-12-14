@@ -180,9 +180,10 @@ describe("role spend ledger", () => {
 			{ role: "worker", model: "test/cheap", usage: { ...emptyUsage(), input: 1_000, output: 100, cost: 0.001 } },
 			{ role: "verifier", model: "test/strong", usage: { ...emptyUsage(), input: 3_000, output: 300, cost: 0.01 } },
 		]);
-		assert.match(spend.compact ?? "", /worker \(test\/cheap\): 2 runs, ↑3\.0k ↓600 \$0\.0030/u);
-		assert.match(spend.compact ?? "", /verifier \(test\/strong\): 1 run, ↑3\.0k ↓300 \$0\.0100/u);
-		assert.equal(summarizeRoleSpend([]).compact, "", "empty input yields no ledger row");
+		assert.match(spend, /worker \(test\/cheap\): 2 runs, ↑3\.0k ↓600 \$0\.0030/u);
+		assert.match(spend, /verifier \(test\/strong\): 1 run, ↑3\.0k ↓300 \$0\.0100/u);
+		assert.match(spend, /\| total ↑6\.0k ↓900 \$0\.0130$/u);
+		assert.equal(summarizeRoleSpend([]), "", "empty input yields no ledger row");
 	});
 });
 
@@ -277,5 +278,96 @@ describe("audit regressions and pi.events lifecycle bus", () => {
 		const ctx = { cwd: root, hasUI: false, mode: "print", scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: () => undefined } };
 		const res = await inputHandlers[0]!({ text: "@main explain this", source: "interactive" }, ctx);
 		assert.deepEqual(res, { action: "transform", text: "explain this" });
+	});
+
+	it("routes Alt+S model options accurately across Follow main/worker and falls back to shared outside Git", async (t) => {
+		const root = await mkdtemp(join(tmpdir(), "pi-ext-panel-actions-"));
+		const configPath = join(root, "pi-subagents.json");
+		const subagentsRoot = getSubagentsRoot(configPath);
+		const prev = { agentDir: process.env.PI_CODING_AGENT_DIR, depth: process.env.PI_SUBAGENT_DEPTH, script: process.argv[1] };
+		process.env.PI_CODING_AGENT_DIR = root;
+		delete process.env.PI_SUBAGENT_DEPTH;
+		const mainModel = makeModel("provider", "main");
+		const workerModel = makeModel("provider", "worker");
+		await writeFile(configPath, JSON.stringify({
+			...DEFAULT_CONFIG,
+			worker: { model: "provider/worker", thinking: "low" },
+			verifier: { model: "main" },
+		}), "utf8");
+		const child = join(root, "child.mjs");
+		await writeFile(child, `
+const send = (e) => process.stdout.write(JSON.stringify(e) + "\\n");
+process.stdin.setEncoding("utf8");
+let buf = "";
+process.stdin.on("data", (c) => {
+	buf += c;
+	for (let i; (i = buf.indexOf("\\n")) >= 0; ) {
+		const cmd = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
+		if (cmd.type !== "prompt") continue;
+		send({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } });
+		send({ type: "agent_start" });
+		send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" } });
+		send({ type: "agent_settled", aborted: false });
+	}
+});`, "utf8");
+		process.argv[1] = child;
+		let shortcutHandler: ((ctx: ExtensionContext) => Promise<void>) | undefined;
+		const shutdownHandlers: Array<(event: any, ctx: any) => Promise<any>> = [];
+		let capturedActions: SubagentsPanelActions | undefined;
+		const pi = {
+			on: (ev: string, fn: any) => { if (ev === "session_shutdown") shutdownHandlers.push(fn); },
+			registerCommand: () => undefined,
+			registerShortcut: (key: string, s: { handler: (ctx: ExtensionContext) => Promise<void> }) => { if (key === "alt+s") shortcutHandler = s.handler; },
+			registerMessageRenderer: () => undefined,
+			registerEntryRenderer: () => undefined,
+			registerTool: () => undefined,
+			getActiveTools: () => ["read"],
+			getAllTools: () => [],
+			sendMessage: () => undefined,
+		} as unknown as ExtensionAPI;
+		t.after(async () => {
+			process.argv[1] = prev.script;
+			for (const h of shutdownHandlers) await h({}, { mode: "print", ui: {} });
+			monitor.clear();
+			if (prev.agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = prev.agentDir;
+			if (prev.depth === undefined) delete process.env.PI_SUBAGENT_DEPTH; else process.env.PI_SUBAGENT_DEPTH = prev.depth;
+			await rm(subagentsRoot, { recursive: true, force: true });
+			await rm(root, { recursive: true, force: true });
+		});
+		registerExtension(pi);
+		assert.ok(shortcutHandler);
+		const nonGitCwd = join(root, "non-git-workspace");
+		await mkdir(nonGitCwd, { recursive: true });
+		const ctx = {
+			cwd: nonGitCwd, mode: "tui", hasUI: true, model: mainModel, scopedModels: [],
+			modelRegistry: { getAvailable: () => [mainModel, workerModel] },
+			ui: {
+				notify: () => undefined,
+				custom: async (factory: any) => {
+					const comp = factory({ requestRender() {} }, plainTheme, mockKeys, () => undefined);
+					capturedActions = (comp as any).actions;
+					comp.dispose();
+				},
+			},
+		} as unknown as ExtensionContext;
+		await shortcutHandler(ctx);
+		assert.ok(capturedActions);
+
+		// Worker is pinned to provider/worker at low thinking: Follow main resolves to provider/main, while the saved worker row is "default" at low thinking.
+		const workerOptions = await capturedActions.listModels("worker");
+		assert.equal(workerOptions[0]?.value, "provider/main", "non-saved Follow main pins to main instead of collapsing to default");
+		assert.equal(workerOptions[1]?.value, "default", "the saved pinned model is the default row");
+		assert.match(workerOptions[1]?.label ?? "", /\(current\)$/u);
+		assert.deepEqual(workerOptions[1]?.thinking, ["low"], "the saved row displays its configured thinking level");
+
+		// Verifier is set to "main": Follow worker resolves to provider/worker, while Follow main is "default" (current).
+		const verifierOptions = await capturedActions.listModels("verifier");
+		assert.equal(verifierOptions[0]?.value, "provider/worker", "non-saved Follow worker pins to worker's model");
+		assert.equal(verifierOptions[1]?.value, "default", "Verifier Follow main ('main') is recognized as the saved default");
+		assert.match(verifierOptions[1]?.label ?? "", /Follow main.*\(current\)$/u);
+
+		// Dispatching a new worker from Alt+S in a non-Git folder falls back automatically to shared instead of failing worktree creation.
+		const startedMsg = await capturedActions.dispatch({ agent: "worker", task: "Touch note.txt" });
+		assert.match(String(startedMsg), /^Started #\d+ worker\.$/u);
 	});
 });

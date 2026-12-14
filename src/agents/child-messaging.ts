@@ -34,11 +34,11 @@ export default function (pi: ExtensionAPI): void {
 		exposure: "model-only",
 		executionMode: "sequential",
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-		description: 'Message the parent main agent ("main"), list live sibling subagent runs ("peers"), or message a live sibling run directly ("#<id>").',
+		description: 'Non-blocking coordination bridge: message the parent main agent ("main") when you need mid-run direction, list live sibling subagent runs ("peers"), or steer a live sibling run ("#<id>"). Never use it for routine progress updates or your final result.',
 		promptSnippet: 'Message main ("main"), list live sibling runs ("peers"), or message a live sibling ("#<id>")',
 		parameters: Type.Object({
 			to: reqStr('Target: "main" to message the parent main agent, "peers" to list live sibling subagent runs, or "#<id>" (e.g. "#2") to message a live sibling run.'),
-			message: optStr('Concise question, progress update, or coordination message (required unless to is "peers").'),
+			message: optStr('Concise question, blocker, or sibling coordination message (required unless to is "peers").'),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const to = params.to.trim();

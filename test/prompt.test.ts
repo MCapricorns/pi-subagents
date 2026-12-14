@@ -53,14 +53,15 @@ describe("renderSections", () => {
 			assert.equal(directive.split(role.description).length - 1, 1);
 			assert.ok(!directive.includes(role.systemPrompt));
 		}
-		assert.match(directive, /Main stays on planning, judgment, review, and the final answer; dispatch `researcher` before planning on unfamiliar code, `worker` once paths and acceptance criteria are clear, and `verifier` for an independent read-only review of finished edits\./u);
+		assert.match(directive, /Main stays on planning, judgment, review, and the final answer; dispatch `researcher` before planning on unfamiliar code, `worker` once paths and acceptance criteria are clear, and `verifier` for an independent read-only review of finished edits\. Prefer subagents over main-agent tools for multi-file exploration, bounded implementation, tests\/docs, and check fixes\./u);
 		assert.match(directive, /Do it in main instead for direct answers, user-facing design choices, explicit "do it yourself" requests, reading 1–2 known files, quick 1–2 file tweaks, tightly coupled changes, or anything cheaper to do than to brief\./u);
 		assert.match(directive, /### Briefs/u);
 		assert.match(directive, /Worker: `Owned paths:` \(guards overlapping edits\), out-of-scope limits, acceptance criteria, checks to run\. Keep related edits with their tests in one worker\./u);
-		assert.match(directive, /Research or verification: question, sources, what it decides; name the runs, diffs, or files to inspect\./u);
+		assert.match(directive, /Research or verification: question, sources, what it decides; name exact files \(and any result or patch paths\) to inspect — read-only roles have no Git or run lookup\./u);
 		assert.match(directive, /Batch with `\{ tasks \}` only for genuinely independent phases \(separate questions or disjoint files\); sequence dependent steps\./u);
 		assert.match(directive, /### Runs/u);
-		assert.match(directive, /Pick the cheapest next step: continue a finished run with `subagent_message` when it already holds the context \(a fix-up, a re-check, a follow-up in the same workspace\); start a new run only for a different deliverable, role, or workspace\./u, "the prompt tells the model how to choose between continuing and starting");
+		assert.match(directive, /After dispatching, work only on files no run owns, or end your turn without tool calls; don't poll/u);
+		assert.match(directive, /Pick the cheapest next step: continue a completed run with `subagent_message` when it already holds the context \(a fix-up, a re-check, a follow-up in the same workspace\); start a new run only for a different deliverable, role, or workspace\./u, "the prompt tells the model how to choose between continuing and starting");
 		assert.match(directive, /Children cannot see your text replies\. To change or correct direction for a live run, call `subagent_message` in that turn\. Check failures with `subagent_status` before re-briefing or taking over\./u);
 		assert.match(directive, /### Review\n- Read each result as soon as it arrives \(don't wait for siblings\)\. Main owns the plan, review, and final checks; treat worker "done" as a handoff, not approval — verify the diff, callers, acceptance criteria, and check evidence yourself or with a `verifier` run\. Reuse child findings and passing checks while code is unchanged; never redo or re-delegate finished work\./u);
 		assert.doesNotMatch(directive, /codemode|Swarm|swarm/iu);
@@ -121,7 +122,6 @@ describe("renderSections", () => {
 		// Seven runs are live (running, queued, interrupting, settling, stopping); five of them are listed and two are counted as omitted.
 		for (const id of [11, 14, 15, 17]) assert.match(directive, new RegExp(`#${id} `, "u"));
 		assert.match(directive, /Dispatch slots: 0\/5 free/u);
-		assert.match(directive, /2 more active leases omitted/u);
 		assert.match(directive, /2 more active leases omitted/u);
 		assert.match(directive, /#13 worker \(settling\)/u, "a settling run stays visible so the model knows its result is imminent");
 		assert.doesNotMatch(directive, /#18 |#19 /u, "the overflow runs are only counted");

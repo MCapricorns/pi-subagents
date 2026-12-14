@@ -1,5 +1,19 @@
 # Changelog
 
+## 7.0.37
+
+- **Worktree, retention, and lease-guard fixes:**
+  - **Serialize concurrent worktree staging & diffing under the repo lock:** `git add -N` and `git diff` during worktree finalization now run inside `withRepoLock`, eliminating a Windows `.git/objects` loose-object race (`Permission denied` creating the empty blob) when multiple worktrees finish concurrently.
+  - **Reclaim settled follow-up session directories on schedule and under disk budgets:** forked `pi-subagent-session-*` directories are no longer pinned in `protectedPathsOf` after settlement, so they expire after 30 minutes or under the 256 MB/project and 512 MB/total caps while active runs remain protected.
+  - **Preserve inherited write leases on `subagent_message` follow-ups:** continuing a completed `worker` now reserves its `Owned paths:` in the same turn and carries `scopeTask` onto the follow-up thread so short follow-up briefs keep the worker's files leased against overlapping edits.
+- **`Alt+S` panel & `/subagents-setup` fixes:**
+  - **Accurate `Follow main` / `Follow worker` routing and thinking preview:** only the saved `(current)` row maps to `"default"` (displaying its effective thinking level); non-saved `Follow main` and `Follow worker` rows now pin to the live main or worker model instead of silently falling back to the saved setting, and `verifier` configured to `Follow main` (`"main"`) stays marked `(current)` in both `/subagents-setup` and `Alt+S`.
+  - **Search box `j`/`k` typing & multi-chunk bracketed paste:** disabled vim `j`/`k` navigation inside the `Alt+S` model search input so model names containing `j` or `k` (`kimi`, `deepseek`, `haiku`, `grok`) filter normally; unified multi-chunk bracketed-paste tracking across the `Alt+S` composer, `Alt+S` picker, and `/subagents-setup` picker (including split end markers).
+  - **Non-Git `Alt+S` launches & mid-picker state races:** new workers started from `Alt+S` now enable `automaticIsolation` (falling back to `shared` outside committed Git repos), and runs that fail or settle while the model picker is open start a clean new run in that role instead of messaging the dead `runId`.
+- **Subagent prompts, dispatch schemas, and code cleanup:**
+  - **Sharpened delegation & child-bridge prompts:** `<subagents>` stays single-sourced (removing duplicate `subagent` `promptGuidelines`), instructs main to pass exact file/result/patch paths to read-only roles (since `researcher` and `verifier` have no Git or `subagent_status`), clarifies non-blocking child `subagent_message` usage without routine progress-ping wakes, preserves multi-line briefs while remapping stale worktree `referencedFiles` in summary follow-ups, surfaces observed `delivered`/`dropped` state on `subagent_status` `last steering`, and rejects whitespace-only `model` pins.
+  - **Codebase deduplication & dead-code removal:** unified `buildRoleModelPickerItems`, `isSteerableThread`, and `createPasteTracker`; simplified `summarizeRoleSpend` and `monitor.touch()`; removed unused `explicitLabel`, `pruneMonitor`, dead thinking-override branches, and 14 needlessly exported internal types.
+
 ## 7.0.36
 
 - **Bug fixes from code audit:**

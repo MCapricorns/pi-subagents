@@ -13,7 +13,7 @@ import { ensureDefaultConfig } from "./setup.ts";
 const WIDGET_ID = "pi-subagents", SEP = " · ", PKG_URL = new URL("../../package.json", import.meta.url);
 export const MAX_VISIBLE_WIDGET_TASKS = 4;
 export type IdleEscapeContext = Pick<ExtensionContext, "mode" | "isIdle"> & { ui: Pick<ExtensionContext["ui"], "setEditorComponent"> & Partial<Pick<ExtensionContext["ui"], "getEditorComponent">> };
-export type IdleEscapeHandler = (editor: EditorComponent) => boolean;
+type IdleEscapeHandler = (editor: EditorComponent) => boolean;
 type EscapableEditor = EditorComponent & { onEscape?: () => void; isShowingAutocomplete?: () => boolean };
 type ThemeColor = "error" | "warning" | "accent" | "success" | "dim";
 const installedEscapeUis = new WeakSet<object>();
