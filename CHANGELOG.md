@@ -1,5 +1,13 @@
 # Changelog
 
+## 7.0.39
+
+- **Delegation guidance is visible again in a `codemode`-only setup:** the `subagent` tool regains a `promptGuidelines` entry so Pi renders the preference for multi-file exploration, bounded implementation, tests/docs, check fixes, and read-only review in the top-of-prompt `<rules>` section; `<subagents>` now tells main to decide whether to delegate before reading code, states `subagent` is called directly at top level, never inside `codemode` scripts, notes that `subagent_status` and `subagent_message` also work from scripts, and asks main to read only cited lines when checking a child.
+- **Per-task model and thinking overrides:** each `subagent({ tasks })` item accepts `model` and `thinking`, matching single-run pins, including merged overlapping workers and schema validation.
+- **On-demand lookup tools:** `subagent_status` and `subagent_message` now register inactive with direct exposure; the first run activates them (`runtime.activateRunTools`), so sessions that never delegate declare only `subagent`, and `codemode` scripts can call them once loaded.
+- **Provider-aware unavailable-model hints:** when a pinned model is unavailable, the error names an available model with the same id on another provider instead of switching silently, or reports `/scoped-models` exclusions as before.
+- **Docs and SDK:** README gains an optional `AGENTS.md` delegation-policy block and a model-tiering tip; Pi SDK dependencies move to 1.10 (`@earendil-works/pi-*` dev `1.10.0`, peer `>=1.10.0`).
+
 ## 7.0.38
 
 - **`maxConcurrent` is now configurable from `/subagents-setup`:** the menu gains a **Dispatch slots** row (after the three roles) that shows the current value and opens a picker for `1..32` (the saved value marked `✓`, the default `8` marked `(default)`), plus **Reset to default (8)**. Previously the slot limit could only be changed by editing `pi-subagents.json` by hand. The new value applies immediately: raising it also releases runs waiting for a slot, lowering it affects runs that have not acquired a slot yet.

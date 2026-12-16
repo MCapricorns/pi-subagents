@@ -352,6 +352,46 @@ describe("duplicate dispatch", () => {
 	});
 });
 
+describe("parallel task model overrides", () => {
+	it("passes per-task model and thinking overrides and keeps top-level model single-run only", async () => {
+		const calls: any[] = [];
+		let tool: any;
+		const pi = {
+			on: () => undefined, getActiveTools: () => ["subagent"], getAllTools: () => [],
+			registerTool: (value: any) => { tool = value; }, sendMessage: () => undefined,
+		} as unknown as ExtensionAPI;
+		const runtime = createRuntime(pi, uniqueConfigPath());
+		registerSubagentTool(pi, runtime, {
+			setEnvironment() {},
+			async startBackground(...args: any[]) { const runId = calls.length + 1; calls.push(args); return { runId, exitCode: -1, agent: args[0], task: args[1] }; },
+			makeDetails: (mode: "single" | "parallel") => (results: any[]) => ({ mode, results }),
+		} as any);
+		const ctx = { cwd: process.cwd(), scopedModels: [], modelRegistry: { getAvailable: () => [] }, ui: { notify: () => undefined } };
+		try {
+			const res = await tool.execute("call-models", { tasks: [
+				{ agent: "researcher", task: "Map the dispatch path", model: "fixture/fast", thinking: "low" },
+				{ agent: "worker", task: "Implement the change", model: "fixture/strong" },
+				{ agent: "verifier", task: "Review the change" },
+			] }, new AbortController().signal, () => undefined, ctx);
+			assert.equal(res.details.results.length, 3);
+			assert.deepEqual(calls.map((c) => [c[0], c[4]?.modelOverride, c[4]?.thinkingOverride]), [
+				["researcher", "fixture/fast", "low"],
+				["worker", "fixture/strong", undefined],
+				["verifier", undefined, undefined],
+			]);
+			calls.length = 0;
+			await tool.execute("call-models-thinking", { tasks: [{ agent: "worker", task: "Batch task", model: "fixture/batch" }], thinking: "high" }, new AbortController().signal, () => undefined, ctx);
+			assert.deepEqual(calls.map((c) => [c[0], c[4]?.modelOverride, c[4]?.thinkingOverride]), [["worker", "fixture/batch", undefined]], "a batch-level thinking value never leaks into a per-task model pin");
+			await assert.rejects(tool.execute("call-models-2", { tasks: [{ agent: "researcher", task: "Other" }], model: "fixture/fast" }, new AbortController().signal, () => undefined, ctx), /model applies to a single run only; omit it for a batch and set it per task instead/u);
+			await assert.rejects(tool.execute("call-models-3", { tasks: [{ agent: "researcher", task: "Other", model: "   " }] }, new AbortController().signal, () => undefined, ctx), /tasks\[0\]\.model must contain at least one non-whitespace character/u);
+		} finally {
+			await runtime.shutdown();
+			monitor.clear();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
+		}
+	});
+});
+
 describe("internal model handoff prompts", () => {
 	it("keeps retained work while guarding against a changed workspace", () => {
 		const prompt = buildResumePrompt("Fix the cache race", "the selected model failed");

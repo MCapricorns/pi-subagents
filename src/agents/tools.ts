@@ -24,7 +24,7 @@ const renderTitle = (theme: Theme, label: string, accent: string) => theme.fg("t
 export const defaultIsolationMode = (agentName: string, requested?: IsolationMode): IsolationMode => requested ?? (isReadOnlyRole(agentName) ? "shared" : "worktree");
 
 const agentSchema = (description: string) => stringEnum(BUILTIN_AGENT_NAMES, { description });
-const TaskItem = Type.Object({ agent: agentSchema("Role for this task."), task: reqStr("Self-contained brief; the child sees none of this conversation."), cwd: optStr("Working directory, relative to batch cwd."), isolation: optEnum(["shared", "worktree"] as const, "Overrides batch isolation for this task.") });
+const TaskItem = Type.Object({ agent: agentSchema("Role for this task."), task: reqStr("Self-contained brief; the child sees none of this conversation."), cwd: optStr("Working directory, relative to batch cwd."), isolation: optEnum(["shared", "worktree"] as const, "Overrides batch isolation for this task."), model: Type.Optional(reqStr("Pin this task's run to a specific provider/model-id instead of the role default.")), thinking: optEnum(THINKING_LEVELS, "Thinking level for this task's pinned model (ignored without model).") });
 const SubagentParams = Type.Object({
 	agent: Type.Optional(agentSchema("Role for a single run (default mode).")), task: Type.Optional(reqStr("Self-contained brief; the child sees none of this conversation.")),
 	tasks: Type.Optional(Type.Array(TaskItem, { minItems: 1, maxItems: MAX_CONCURRENT_SUBAGENTS_LIMIT, description: `Independent runs (separate questions or disjoint files), up to maxConcurrent (default ${DEFAULT_MAX_CONCURRENT_SUBAGENTS}); omit top-level \`agent\` and \`task\`.` })),
@@ -35,7 +35,7 @@ const SubagentParams = Type.Object({
 	thinking: optEnum(THINKING_LEVELS, "Thinking level for the pinned model (ignored without model)."),
 });
 
-interface PreparedDispatchTask { index: number; agent: string; task: string; cwd: string; isolation?: IsolationMode }
+interface PreparedDispatchTask { index: number; agent: string; task: string; cwd: string; isolation?: IsolationMode; model?: string; thinking?: ThinkingLevel }
 function parallelAdmissionConflict(tasks: readonly PreparedDispatchTask[], runtime: SubagentRuntime, maxConcurrent: number): string | undefined {
 	if (tasks.length > maxConcurrent) return `requested ${tasks.length} tasks, exceeding the per-call limit of ${maxConcurrent} (maxConcurrent in pi-subagents.json). Batch at most ${maxConcurrent} independent tasks per call.`;
 	for (let i = 0; i < tasks.length; i++) for (let j = i + 1; j < tasks.length; j++) if (findDuplicateDispatch([{ id: tasks[i]!.index, agentName: tasks[i]!.agent, task: tasks[i]!.task, cwd: tasks[i]!.cwd, state: "queued" }], tasks[j]!.task, tasks[j]!.cwd)) return `deterministic duplicate between tasks[${tasks[i]!.index}] and tasks[${tasks[j]!.index}]; merge them into one brief or make them disjoint.`;
@@ -64,7 +64,8 @@ async function mergeOverlappingWorkers(tasks: PreparedDispatchTask[]): Promise<{
 	for (const [root, members] of groups) {
 		if (members.length === 1) { result.push(members[0]!); continue; }
 		const paths = [...(pathsByRoot.get(root) ?? [])];
-		result.push({ index: root, agent: "worker", cwd: members[0]!.cwd, isolation: members.some((m) => m.isolation === "shared") ? "shared" : undefined, task: formatMergedWorkerTask(members.map((m) => m.task), paths) });
+		const picked = members.find((m) => m.model !== undefined);
+		result.push({ index: root, agent: "worker", cwd: members[0]!.cwd, isolation: members.some((m) => m.isolation === "shared") ? "shared" : undefined, ...(picked?.model ? { model: picked.model } : {}), ...(picked?.thinking ? { thinking: picked.thinking } : {}), task: formatMergedWorkerTask(members.map((m) => m.task), paths) });
 		notes.push(`Merged ${members.slice(1).map((m) => `tasks[${m.index}]`).join(", ")} into tasks[${root}]: they write ${paths.join(", ")} outside separate worktrees, so one worker owns them.`);
 	}
 	return { tasks: result, notes };
@@ -81,21 +82,25 @@ export function registerSubagentTool(pi: ExtensionAPI, runtime: SubagentRuntime,
 	const { startBackground, makeDetails } = core;
 	pi.registerTool({
 		name: "subagent", label: "Subagent", exposure: "model-only", executionMode: "parallel",
-		description: `Start background \`researcher\`, \`worker\`, or \`verifier\` runs. Pass \`{ agent, task }\` for one run or \`{ tasks }\` for a batch of independent runs (up to \`maxConcurrent\`, default ${DEFAULT_MAX_CONCURRENT_SUBAGENTS}). Returns a receipt immediately; results arrive automatically.`,
+		description: `Start background \`researcher\`, \`worker\`, or \`verifier\` runs. Pass \`{ agent, task }\` for one run or \`{ tasks }\` for a batch of independent runs (up to \`maxConcurrent\`, default ${DEFAULT_MAX_CONCURRENT_SUBAGENTS}); \`model\`/\`thinking\` pin one run or one \`tasks\` item. Returns a receipt immediately; results arrive automatically.`,
 		promptSnippet: "Delegate research, bounded edits/checks, or a read-only review to background subagents",
+		promptGuidelines: ["Prefer `subagent` over main-agent tools for multi-file exploration, bounded implementation, tests/docs, check fixes, or reviewing finished edits; default to a single { agent, task } run."],
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 		parameters: SubagentParams,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			try {
 				if (params.model !== undefined && !params.model.trim()) throw new Error("model must contain at least one non-whitespace character. No runs were started.");
 				const { agent, task, tasks } = params;
-				if (tasks !== undefined && params.model !== undefined) throw new Error("model applies to a single run only; omit it for a batch. No runs were started.");
+				if (tasks !== undefined && params.model !== undefined) throw new Error("model applies to a single run only; omit it for a batch and set it per task instead. No runs were started.");
 				if (tasks !== undefined && (!tasks.length || agent !== undefined || task !== undefined)) throw new Error("Provide a non-empty tasks array for a batch and omit top-level agent and task. No runs were started.");
 				if (tasks === undefined && (agent === undefined || task === undefined)) throw new Error("Provide { agent, task } for a single run or { tasks: [...] } for a batch. No runs were started.");
 				const mode = tasks === undefined ? "single" : "parallel", baseCwd = resolve(ctx.cwd, params.cwd ?? ".");
-				const prepared: PreparedDispatchTask[] = (tasks ?? [{ agent: agent!, task: task! }]).map((i, idx) => ({ index: idx, agent: i.agent, task: i.task, cwd: resolve(baseCwd, i.cwd ?? "."), isolation: i.isolation ?? params.isolation }));
+				const items: Array<{ agent: string; task: string; cwd?: string; isolation?: IsolationMode; model?: string; thinking?: ThinkingLevel }> = tasks ?? [{ agent: agent!, task: task! }];
+				const prepared: PreparedDispatchTask[] = items.map((i, idx) => ({ index: idx, agent: i.agent, task: i.task, cwd: resolve(baseCwd, i.cwd ?? "."), isolation: i.isolation ?? params.isolation, ...(i.model !== undefined ? { model: i.model.trim() } : {}), ...(i.thinking !== undefined ? { thinking: i.thinking } : {}) }));
 				const blank = prepared.find((i) => !i.task.trim());
 				if (blank) throw new Error(`${mode === "single" ? "task" : `tasks[${blank.index}].task`} must contain at least one non-whitespace character. No runs were started.`);
+				const blankModel = prepared.find((i) => i.model !== undefined && !i.model.trim());
+				if (blankModel) throw new Error(`${mode === "single" ? "model" : `tasks[${blankModel.index}].model`} must contain at least one non-whitespace character. No runs were started.`);
 				const wait = params.wait ?? (ctx.hasUI === false), config = await loadConfig(runtime.configPath);
 				if (signal?.aborted) throw new Error("Subagent dispatch cancelled before any run started.");
 				let launch: { tasks: PreparedDispatchTask[]; notes: string[] } = { tasks: prepared, notes: [] };
@@ -106,7 +111,10 @@ export function registerSubagentTool(pi: ExtensionAPI, runtime: SubagentRuntime,
 				}
 				core.setEnvironment({ ctx, config, agents: loadBuiltinAgents() });
 				const baselineCache = launch.tasks.length > 1 ? new Map<string, string>() : undefined, pinnedModel = params.model?.trim();
-				const results = await Promise.all(launch.tasks.map((i) => startBackground(i.agent, i.task, i.cwd, defaultIsolationMode(i.agent, i.isolation), { deliveryRoute: wait ? "await" : "background", automaticIsolation: i.isolation === undefined, baselineCache, ...(pinnedModel ? { modelOverride: pinnedModel, thinkingOverride: params.thinking } : {}) })));
+				const results = await Promise.all(launch.tasks.map((i) => {
+					const modelOverride = i.model?.trim() || pinnedModel, thinkingOverride = i.thinking ?? (mode === "single" ? params.thinking : undefined);
+					return startBackground(i.agent, i.task, i.cwd, defaultIsolationMode(i.agent, i.isolation), { deliveryRoute: wait ? "await" : "background", automaticIsolation: i.isolation === undefined, baselineCache, ...(modelOverride ? { modelOverride, thinkingOverride } : {}) });
+				}));
 				// Release this call's same-turn reservation before a wait-mode await; the finally covers the rest.
 				if (wait) releasePendingDispatch(runtime, toolCallId);
 				const ids = results.flatMap((r) => (r.exitCode === -1 && r.runId !== undefined ? [r.runId] : []));
@@ -237,7 +245,8 @@ export async function sendSubagentMessage(
 }
 
 export function registerLookupTools(pi: ExtensionAPI, runtime: SubagentRuntime, dispatchCore?: DispatchCore): void {
-	const meta = { exposure: "model-only" as const, executionMode: "parallel" as const };
+	// Direct tools so codemode scripts can call them; inactive until the first run starts (runtime.activateRunTools), keeping sessions that never delegate lean.
+	const meta = { exposure: "direct" as const, executionMode: "parallel" as const, defaultActive: false };
 	pi.registerTool({
 		...meta, name: "subagent_status", label: "Subagent Status",
 		description: "List runs, or pass an exact id to see one run's progress, failure, and retained result. Do not poll — results arrive automatically.",

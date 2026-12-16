@@ -122,6 +122,7 @@ export function createBackgroundDispatcher({ runtime, getEnvironment, finishRun,
 			...(startOptions.resumeSession ?? {}), finalizeIsolation: async () => undefined,
 		};
 		runtime.threads.set(runId, thread);
+		runtime.activateRunTools();
 		const setWaiting = (owners: readonly WriteOwner[]) => { thread.waitingFor = formatWriteWait(owners); monitor.setActivity(runId, `waiting for ${thread.waitingFor}`); };
 		const initialOwners = writeOwnersToWait(runtime, writeOwners, isolation === "worktree");
 		if (initialOwners.length) setWaiting(initialOwners);

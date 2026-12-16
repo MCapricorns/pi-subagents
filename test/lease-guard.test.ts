@@ -455,12 +455,12 @@ describe("runtime lease guard", () => {
 	it("merges same-turn overlapping workers, keeps worktree pairs parallel, and queues behind live owners", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-lease-writers-"));
 		const h = makeHarness(root);
-		const launched: Array<{ task: string; isolation: string }> = [];
+		const launched: Array<{ task: string; isolation: string; model?: string; thinking?: string }> = [];
 		const core = {
 			setEnvironment() {},
 			makeDetails: (mode: "single" | "parallel") => (results: any[]) => ({ mode, results }),
-			async startBackground(agentName: string, task: string, cwd: string, isolation: string) {
-				launched.push({ task, isolation });
+			async startBackground(agentName: string, task: string, cwd: string, isolation: string, options?: { modelOverride?: string; thinkingOverride?: string }) {
+				launched.push({ task, isolation, model: options?.modelOverride, thinking: options?.thinkingOverride });
 				const id = 50 + launched.length;
 				h.runtime.threads.set(id, makeThread(id, agentName as "worker", task, cwd, "running"));
 				return { agent: agentName, task, runId: id, exitCode: -1, messages: [], stderr: "", usage: emptyUsage() };
@@ -486,6 +486,18 @@ describe("runtime lease guard", () => {
 			assert.equal(launched[1]!.task, "Map callers of the cache");
 			assert.match(merged.content[0].text, /Accepted 2 subagent runs/u);
 			assert.match(merged.content[0].text, /Merged tasks\[2\] into tasks\[0\]: they write src\/cache\.ts outside separate worktrees/u);
+			reset();
+
+			// A merged worker keeps the first pinned model with its own thinking; another member's thinking never attaches to it.
+			await subagent.execute("b1-merged-model", {
+				tasks: [
+					{ agent: "worker", task: "Fix cache logic in src/cache.ts", model: "fixture/first" },
+					{ agent: "worker", task: "Add docstrings to src/cache.ts", model: "fixture/second", thinking: "low" },
+				],
+			}, new AbortController().signal, undefined, ctx);
+			assert.equal(launched.length, 1);
+			assert.equal(launched[0]!.model, "fixture/first");
+			assert.equal(launched[0]!.thinking, undefined, "a merged worker never combines one member's model with another member's thinking");
 			reset();
 
 			// A directory scope merges with a file inside it; an explicit shared member keeps the merged run shared,

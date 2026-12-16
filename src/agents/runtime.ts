@@ -14,7 +14,7 @@ import { BackgroundTaskQueue, canChangeRunMessageState, type RunControl, type Ru
 import { clearThreadLease } from "./guard.ts";
 
 export const CANCELLATION_STATS_ENTRY = "subagent-cancellation-stats";
-const COMPLETION_DEBOUNCE_MS = 150, COMPLETION_MAX_WAIT_MS = 1_000, CONTROL_QUIESCE_TIMEOUT_MS = 20_000;
+const COMPLETION_DEBOUNCE_MS = 150, COMPLETION_MAX_WAIT_MS = 1_000, CONTROL_QUIESCE_TIMEOUT_MS = 20_000, RUN_TOOL_NAMES = ["subagent_status", "subagent_message"] as const;
 const PENDING_STOP_RECOVERY_ERROR = "integration had not finished when the run was stopped";
 
 interface CompletionBatcher<T> { push(item: T): void; flush(): void; dispose(): T[] }
@@ -35,7 +35,7 @@ export type RunMessageSource = "main" | "user" | "sibling" | "panel";
  */
 export interface RunMessage { id: string; kind: RunMessageKind; source: RunMessageSource; sentAt: number; text: string; state: RunMessageState; note?: string; runId?: number }
 export interface SubagentRuntime {
-	configPath: string; backgroundQueue: BackgroundTaskQueue; getActiveTools: () => string[]; getToolInfos: () => ToolInfo[];
+	configPath: string; backgroundQueue: BackgroundTaskQueue; getActiveTools: () => string[]; getToolInfos: () => ToolInfo[]; activateRunTools: () => void;
 	sessionActive: boolean; suppressCompletions: boolean; readonly isCompacting: boolean;
 	discardCompletions: (preserveDeferred?: boolean) => void; deferPendingCompletions: () => number;
 	deferRunDelivery: (runId: number) => boolean; releaseRunDelivery: (runId: number) => void;
@@ -106,6 +106,16 @@ export function createRuntime(pi: ExtensionAPI, configPath: string): SubagentRun
 
 	const runtime: SubagentRuntime = {
 		configPath, backgroundQueue, getActiveTools: () => pi.getActiveTools(), getToolInfos: () => pi.getAllTools(),
+		activateRunTools: () => {
+			try {
+				if (typeof pi.setActiveTools !== "function") return;
+				const active = pi.getActiveTools?.();
+				if (!Array.isArray(active)) return;
+				const registered = new Set((pi.getAllTools?.() ?? []).map((tool) => tool.name));
+				const missing = RUN_TOOL_NAMES.filter((name) => registered.has(name) && !active.includes(name));
+				if (missing.length) pi.setActiveTools([...active, ...missing]);
+			} catch {}
+		},
 		sessionActive: true, suppressCompletions: false, get isCompacting() { return compactionInFlight; },
 		recordCancellation: (runIds, stats) => {
 			if (!runIds.length) return;

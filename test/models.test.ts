@@ -148,4 +148,18 @@ describe("setup model catalog", () => {
 		assert.equal(picker[0]?.saved, true);
 		assert.equal(picker[1]?.value, CURRENT_MAIN_MODEL);
 	});
+
+	it("suggests an available same-id model on another provider without silently switching", () => {
+		const main = model("test", "main");
+		const azure = model("azure", "gpt-5.4");
+		const openrouter = model("openrouter", "gpt-5.4");
+		const ctx = { model: main, scopedModels: [], modelRegistry: { getAvailable: () => [main, azure, openrouter] } } as unknown as ExtensionContext;
+		const researcher = loadBuiltinAgents().find((agent) => agent.name === "researcher")!;
+		const config = { ...DEFAULT_CONFIG, researcher: { model: "azure-openai-responses/gpt-5.4", thinking: "medium" as const } };
+		const route = resolveDispatchModelRoute(researcher, config, ctx);
+		assert.equal(route.agent.model, undefined, "a pinned ref is never silently switched to an available provider");
+		assert.match(route.error ?? "", /researcher model azure-openai-responses\/gpt-5\.4 is unavailable in this session/u);
+		assert.match(route.error ?? "", /azure\/gpt-5\.4/u);
+		assert.match(route.error ?? "", /openrouter\/gpt-5\.4/u);
+	});
 });

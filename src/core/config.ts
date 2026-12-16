@@ -152,10 +152,14 @@ export function availableModelsInScope(ctx: ModelContext): readonly Model<Api>[]
 	return models.filter((m) => scoped.has(modelRef(m)));
 }
 export const findModelByRef = (models: readonly Model<Api>[], ref?: string): Model<Api> | undefined => { const n = cleanRef(ref); return n ? models.find((m) => modelRef(m) === n) : undefined; };
-const unavailableModelHint = (ref: string, ctx: ModelContext): string =>
-	ctx.scopedModels.length > 0 && findModelByRef(ctx.modelRegistry.getAvailable(), ref)
-		? "it is excluded by /scoped-models. Update /scoped-models or run /subagents-setup to pick another model."
+const unavailableModelHint = (ref: string, ctx: ModelContext): string => {
+	if (ctx.scopedModels.length > 0 && findModelByRef(ctx.modelRegistry.getAvailable(), ref)) return "it is excluded by /scoped-models. Update /scoped-models or run /subagents-setup to pick another model.";
+	const slash = ref.indexOf("/"), id = slash > 0 ? ref.slice(slash + 1) : "";
+	const alternatives = id ? [...new Set(availableModelsInScope(ctx).filter((m) => m.id === id && modelRef(m) !== ref).map(modelRef))].sort() : [];
+	return alternatives.length
+		? `a model with the same id is available as ${alternatives.slice(0, 2).map((alt) => `\`${alt}\``).join(" or ")}; pick it in /subagents-setup or pass that exact ref.`
 		: "sign in with /login, check your API key or /scoped-models, or run /subagents-setup to pick another model.";
+};
 export function resolveAgentModelRoute(input: AgentModelRouteInput): ResolvedAgentModelRoute {
 	const sel = cleanRef(input.selectedRef), avail = input.availableRefs ? new Set(input.availableRefs.map((r) => r.trim()).filter(Boolean)) : undefined;
 	const ok = sel && (!avail || avail.has(sel)) ? sel : undefined;

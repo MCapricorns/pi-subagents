@@ -57,6 +57,9 @@ it("validates schemas and metadata for all 3 registered tools through the Pi SDK
 	const overCeiling = Array.from({ length: MAX_CONCURRENT_SUBAGENTS_LIMIT + 1 }, (_, i) => ({ agent: "worker", task: `T${i}` }));
 	assert.throws(() => validate("subagent", { tasks: overCeiling }), /tasks:/u);
 	assert.deepEqual(validate("subagent", { ...task, model: "fixture/strong", thinking: "high" }), { ...task, model: "fixture/strong", thinking: "high" });
+	assert.deepEqual(validate("subagent", { tasks: [{ ...task, model: "fixture/strong", thinking: "high" }, { agent: "researcher", task: "Map it" }] }), { tasks: [{ ...task, model: "fixture/strong", thinking: "high" }, { agent: "researcher", task: "Map it" }] });
+	assert.throws(() => validate("subagent", { tasks: [{ ...task, model: "   " }] }), /tasks\.0\.model:/u);
+	assert.throws(() => validate("subagent", { tasks: [{ ...task, thinking: "sideways" }] }), /tasks\.0\.thinking:/u);
 	assert.throws(() => validate("subagent", { ...task, model: "   " }), /model:/u);
 	assert.throws(() => validate("subagent", { ...task, thinking: "sideways" }), /thinking:/u);
 

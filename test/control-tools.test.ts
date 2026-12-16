@@ -19,6 +19,7 @@ type RegisteredTool = {
 	exposure?: string;
 	executionMode?: string;
 	annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
+	defaultActive?: boolean;
 	execute: (toolCallId: string, params: any, signal: AbortSignal, onUpdate: (update: unknown) => void, ctx: any) => Promise<any>;
 };
 
@@ -95,20 +96,49 @@ function attachRunning(control: RunControl, attempt: AttemptControl): void {
 	control.updateAttemptPhase(token, "running");
 }
 
+describe("on-demand lookup tools", () => {
+	it("loads status and message when the first run starts and never re-sets active tools", async () => {
+		const root = await mkdtemp(join(tmpdir(), "pi-subagents-activate-"));
+		let active = ["read", "subagent"];
+		const calls: string[][] = [];
+		const pi = {
+			getActiveTools: () => [...active],
+			getAllTools: () => [{ name: "subagent" }, { name: "subagent_status" }, { name: "subagent_message" }],
+			setActiveTools: (names: string[]) => { active = [...names]; calls.push(active); },
+			on: () => undefined,
+			sendMessage: () => undefined,
+		} as unknown as ExtensionAPI;
+		const runtime = createRuntime(pi, join(root, "config.json"));
+		try {
+			runtime.activateRunTools();
+			assert.deepEqual(active, ["read", "subagent", "subagent_status", "subagent_message"]);
+			assert.equal(calls.length, 1);
+			runtime.activateRunTools();
+			assert.equal(calls.length, 1, "active tools are left untouched once loaded");
+		} finally {
+			await runtime.shutdown();
+			await rm(getSubagentsRoot(runtime.configPath), { recursive: true, force: true });
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("subagent_status", () => {
 	it("registers status and message controls with accurate single-run wait semantics", async () => {
 		const { runtime, tools } = harness();
 		try {
 			assert.deepEqual([...tools.keys()].sort(), ["subagent_message", "subagent_status"]);
 			const status = tools.get("subagent_status")!;
-			assert.equal(status.exposure, "model-only");
+			assert.equal(status.exposure, "direct");
+			assert.equal(status.defaultActive, false);
 			assert.equal(status.executionMode, "parallel");
 			assert.equal(status.annotations?.readOnlyHint, true);
 			assert.equal(status.annotations?.destructiveHint, false);
 			assert.doesNotMatch((status as any).promptSnippet ?? "", /outside codemode/u);
 			assert.doesNotMatch((status as any).description ?? "", /codemode/u);
 			const message = tools.get("subagent_message")!;
-			assert.equal(message.exposure, "model-only");
+			assert.equal(message.exposure, "direct");
+			assert.equal(message.defaultActive, false);
 			assert.equal(message.executionMode, "parallel");
 			assert.doesNotMatch((message as any).promptSnippet ?? "", /outside codemode/u);
 			assert.doesNotMatch((message as any).description ?? "", /codemode/u);

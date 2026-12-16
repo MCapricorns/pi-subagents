@@ -36,10 +36,14 @@ release.
 
 ## Prompt calibration invariants
 
-- Pi surfaces delegation guidance through tool `promptSnippet` in
-  `src/agents/tools.ts` and the `<subagents>` directive in `src/agents/roles.ts`
-  (kept under the `2900`-character budget enforced by `test/prompt.test.ts`).
-  The directive does not vary with Pi's codemode setting.
+- Pi surfaces delegation guidance through tool `promptSnippet` and
+  `promptGuidelines` in `src/agents/tools.ts` and the `<subagents>` directive in
+  `src/agents/roles.ts` (kept under the `2900`-character budget enforced by
+  `test/prompt.test.ts`). The delegation preference lives in the `subagent`
+  guideline so it appears at the top of the prompt (`<rules>`); the directive
+  carries role routing, the overuse limits, and a mode-independent rule that
+  `subagent` is called directly (never inside `codemode`), while
+  `subagent_status` and `subagent_message` also work from scripts.
 - State each behavioural rule once. The "children cannot see your text replies"
   rule, for example, lives only in `<subagents>`; `subagent_message` carries no
   duplicate `promptGuidelines`, and receipts (`BACKGROUND_RECEIPT_TAIL`) stay
@@ -51,6 +55,15 @@ release.
   tightly coupled changes. The next step after a result is the cheapest one:
   continue the run with `subagent_message` when it holds the context, start a
   new run only for a different deliverable, role, or workspace.
+
+## Tool exposure invariants
+
+- `subagent` is `exposure: "model-only"` and always declared while active;
+  `codemode` scripts cannot call it.
+- `subagent_status` and `subagent_message` are `exposure: "direct"` with
+  `defaultActive: false`. `runtime.activateRunTools()` activates them when a
+  session starts its first run, so sessions that never delegate declare only
+  `subagent`; once active, codemode scripts can call them too.
 
 ## Release on green
 

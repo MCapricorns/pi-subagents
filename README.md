@@ -56,13 +56,31 @@ Read-only roles re-filter their active tools inside the child process, so a stee
 
 | Tool | Purpose |
 | --- | --- |
-| `subagent({ agent, task })`<br/>`subagent({ tasks })` | Start one run or a batch of independent runs (up to `maxConcurrent`, default `8`). Optional `model` + `thinking` pin a single run; `isolation` (`"worktree"` \| `"shared"`) overrides defaults; `wait: true` blocks until the first run finishes in interactive mode (or all runs in print/JSON). |
+| `subagent({ agent, task })`<br/>`subagent({ tasks })` | Start one run or a batch of independent runs (up to `maxConcurrent`, default `8`). Optional `model` + `thinking` pin a single run or any `tasks` item; `isolation` (`"worktree"` \| `"shared"`) overrides defaults; `wait: true` blocks until the first run finishes in interactive mode (or all runs in print/JSON). |
 | `subagent_message({ id, message, context?, wait?, model?, thinking? })` | **Steer** a running or queued/starting run (starting messages buffer automatically), or **continue** a completed run in the same role and workspace (`context: "auto"` \| `"session"` \| `"summary"`). Optional `model` + `thinking` override a follow-up run's model. |
 | `subagent_status({ id? })` | List session runs or inspect one run's progress, failure, observed last-steering state, and retained result artifact. Results arrive automatically—no polling needed. |
 
 Children also get a model-only, non-blocking `subagent_message({ to, message? })` over a nonce-authenticated RPC bridge (`"main"`, `"peers"`, or `"#<id>"`) for mid-run direction and sibling coordination.
 
-A stable, prefix-cache-friendly prompt section teaches main the roles, when to stay in main, how to write briefs, and when to continue vs. start a new run.
+`subagent` is declared as a model-only tool and called directly at top level. `subagent_status` and `subagent_message` are direct tools: `codemode` scripts can also call them, and they register inactive and load on demand when the session starts its first run, so a session that never delegates declares only `subagent` besides Pi's own tools.
+
+A stable, prefix-cache-friendly prompt section teaches main the roles, when to stay in main, how to write briefs, and when to continue vs. start a new run. A top-level tool guideline prefers `subagent` for substantive legwork; the directive tells main to decide whether to delegate before reading code, calls `subagent` directly at top level (never inside `codemode`), notes that `subagent_status` and `subagent_message` also work from scripts, and asks main to read only cited lines when checking a child.
+
+### Stronger delegation policy (optional)
+
+If your model still does too much itself, paste this policy into your project's `AGENTS.md` (adapted from the measured delegation block in [nicobailon/pi-subagents](https://github.com/nicobailon/pi-subagents)):
+
+```markdown
+## Delegation
+- Decide whether to delegate before you read any code.
+- Broad searches (where something is handled, every caller of a function): launch a `researcher`, parallel for independent questions.
+- A change touching more than three files: launch a `worker` with the goal; don't read those files first.
+- Independent parts: one `tasks` entry each.
+- A quick lookup in one file or a one-line edit: do it yourself.
+- Fresh-context review of finished edits: launch a `verifier`.
+- Don't redo a subagent's work to check it; read only the lines its report cites.
+- You keep the decisions and write the final answer.
+```
 
 ## Interactive UI & controls
 
@@ -96,7 +114,8 @@ A stable, prefix-cache-friendly prompt section teaches main the roles, when to s
 ```
 
 - **Defaults:** `researcher` and `worker` follow the main model at `medium` thinking; `verifier` follows `worker` at its **strongest** supported thinking level. Omitted roles use their defaults.
-- **Fail-closed routing:** if a pinned model (or the worker model that `verifier` follows) becomes unavailable, that role pauses and surfaces `[unavailable]` instead of silently falling back to main. Roles following main—and explicit pins targeting the main model—stay usable even when `/scoped-models` hides main from the picker.
+- **Model tiering:** for best results pin `researcher` and `worker` to a cheaper fast model and `verifier` to a stronger one (`/subagents-setup` or `Alt+S`); otherwise all roles follow main.
+- **Fail-closed routing:** if a pinned model (or the worker model that `verifier` follows) becomes unavailable, that role pauses and surfaces `[unavailable]` instead of silently falling back to main; when the same model id is available on another signed-in provider, the error names that reference instead of switching silently. Roles following main—and explicit pins targeting the main model—stay usable even when `/scoped-models` hides main from the picker.
 - **Dispatch slots (`maxConcurrent`):** integer `1..32` (default `8`; larger values clamp to `32`, invalid values fall back to `8`). Sets both concurrent execution slots and the maximum batch size for `subagent({ tasks })`. Change it in `/subagents-setup` → **Dispatch slots** or edit the file directly; the new value applies immediately (raising it also releases runs waiting for a slot).
 - **Silent upgrades:** older config versions upgrade in place on first read while preserving valid settings. Invalid JSON, newer schema versions, or malformed role values fail closed until repaired via `/subagents-setup`.
 
